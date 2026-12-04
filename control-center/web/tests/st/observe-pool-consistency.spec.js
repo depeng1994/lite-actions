@@ -24,8 +24,13 @@ test("unauthenticated visitors cannot see authenticated observe-only pools on #/
 });
 
 test("newly added observe-only pool renders consistent row hierarchy, styling, and controls on #/cluster", async ({ page }) => {
+  await page.setViewportSize({ width: 1920, height: 1080 });
   await loginAsSuper(page);
   await page.goto("/#/cluster");
+
+  const clusterMainBox = await page.locator("main.standard-view").boundingBox();
+  expect(clusterMainBox).not.toBeNull();
+  expect(clusterMainBox.width).toBe(1920);
 
   const rows = page.locator(".cluster-table tbody tr");
   const standardGroupLink = rows
