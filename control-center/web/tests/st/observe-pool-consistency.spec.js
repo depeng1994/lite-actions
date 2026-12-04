@@ -70,6 +70,7 @@ test("newly added observe-only pool renders consistent row hierarchy, styling, a
     await expect(row).toContainText("qrun 超时: 当前生效 30min（日 30m / 夜 22:00-8:00 120m）");
     await expect(row.getByRole("button", { name: "配置超时" })).toBeVisible();
   }
+  expect((await observeIdleGroupRow.boundingBox()).height).toBeLessThanOrEqual(52);
 
   // Verify Pool-level and Node-level QrunPolicyDialog scopes.
   await observePoolRow.getByRole("button", { name: "配置超时" }).click();

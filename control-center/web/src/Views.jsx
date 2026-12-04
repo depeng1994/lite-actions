@@ -638,7 +638,7 @@ function ClusterControls({ target, state, config, open }) {
   </div>;
 }
 
-export function ResourceStatus({ health, configStatus, node, group, quarantined = false, observeOnly = false }) {
+export function ResourceStatus({ health, configStatus, node, group, quarantined = false, observeOnly = false, children }) {
   const occupancy = node && group ? groupOccupancy(node, group) : null;
   return <div className="resource-status">
     <Tag tone={health.tone}>{health.status}</Tag>
@@ -647,6 +647,7 @@ export function ResourceStatus({ health, configStatus, node, group, quarantined 
     {quarantined && <Tag tone="red">已隔离</Tag>}
     {occupancy === "external" && <Tag tone="amber">{occupancyLabels.external}</Tag>}
     {occupancy === "unknown" && <Tag tone="gray">{occupancyLabels.unknown}</Tag>}
+    {children}
   </div>;
 }
 
@@ -770,9 +771,10 @@ function ClusterRow({ target, status, nodes, config, canManage, open, showResour
     <td>{node ? <span className="mono">{displayNodeHost(node)}</span> : <span className="subtle">—</span>}</td>
     <td>{group ? `${groupCardCount(node, group)} 卡` : node ? `${node.cards} 卡 · ${node.groups.length} 组` : `${nodes.length} 节点 · ${nodes.reduce((sum, member) => sum + member.cards, 0)} 卡`}</td>
     <td>
-      <ResourceStatus health={health} configStatus={status} quarantined={quarantined} node={node} group={group} observeOnly={observeOnly} />
-      {qrunSummary && <small className="subtle">qrun 超时: {qrunSummary}</small>}
-      {showNodeQrun && qrunOnlyState && <small className="subtle" title={QRUN_ONLY_TOOLTIP}>qrun only: {qrunOnlyState.summary}</small>}
+      <ResourceStatus health={health} configStatus={status} quarantined={quarantined} node={node} group={group} observeOnly={observeOnly}>
+        {qrunSummary && <small className="subtle">qrun 超时: {qrunSummary}</small>}
+        {showNodeQrun && qrunOnlyState && <small className="subtle" title={QRUN_ONLY_TOOLTIP}>qrun only: {qrunOnlyState.summary}</small>}
+      </ResourceStatus>
     </td>
     <td className="subtle mono" title={group ? "该设备组上一次查到全部配置卡的时间" : "成员中最近一次查到配置卡的时间"}>{lastSeenDateTime(health.lastSeen)}</td>
     {canManage && <td>{observeOnly
