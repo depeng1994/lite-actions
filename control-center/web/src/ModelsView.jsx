@@ -276,7 +276,7 @@ export function ModelsView({
   const clientOnlyFiltered = filters.status === "active" || activeColumnFilters > 0;
   const totalHistory = clientOnlyFiltered ? historicalMatches.length : historyTotal;
 
-  return <main className="standard-view models-view">
+  return <main className="standard-view">
     <div className="page-heading">
       <div><h1>代码仓任务看板</h1><p>按当前队列顺序查看 Workflow，展开可查看子用例和实际分配。</p></div>
     </div>

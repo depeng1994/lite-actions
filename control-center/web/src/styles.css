@@ -315,8 +315,7 @@ code, .mono { font-family: var(--mono); font-size: .94em; letter-spacing: -.25px
 .queue-table th:nth-child(3) { width: 21%; }
 .queue-table .cell-title { font-size: 17px; }
 
-.standard-view { padding: 33px 30px 50px; max-width: 1720px; margin-inline: auto; }
-.models-view { width: 100%; max-width: none; }
+.standard-view { padding: 33px 30px 50px; }
 .page-heading, .section-heading { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
 .page-heading { margin-bottom: 23px; }
 .page-heading p, .section-heading p { color: var(--muted); margin-top: 7px; }
