@@ -65,10 +65,13 @@ test("newly added observe-only pool renders consistent row hierarchy, styling, a
   const observeWeight = await observeGroupLink.evaluate((el) => getComputedStyle(el).fontWeight);
   expect(observeWeight).toBe(standardWeight);
 
+  const standardRowBox = await rows.filter({ hasText: "192.0.2.1:22 设备组 0–1" }).boundingBox();
   for (const row of [observePoolRow, observeIdleGroupRow, observeBusyGroupRow]) {
     await expect(row.locator(".resource-status")).toContainText("仅观测");
     await expect(row).toContainText("qrun 超时: 当前生效 30min（日 30m / 夜 22:00-8:00 120m）");
     await expect(row.getByRole("button", { name: "配置超时" })).toBeVisible();
+    const rowBox = await row.boundingBox();
+    expect(Math.abs(rowBox.height - standardRowBox.height)).toBeLessThanOrEqual(1);
   }
 
   // Verify Pool-level and Node-level QrunPolicyDialog scopes.
