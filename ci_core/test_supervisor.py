@@ -983,6 +983,7 @@ class TestSupervisor:
                     allowed_uid=(os.getuid() if self._launcher is not None else None),
                     enforce_peercred=self.enforce_peercred,
                     protected_baseline_root=self.main_root,
+                    execution_code_dir=code_dir,
                     quarantine_enabled=self.quarantine_enabled,
                     runs_provider=self.get_cached_runs,
                 )

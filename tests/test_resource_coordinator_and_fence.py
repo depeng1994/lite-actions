@@ -450,6 +450,7 @@ class TestBrokerAndWorkerSandboxTests(unittest.TestCase):
         allowed_uid=None,
         peercred_reader=None,
         control_sink=None,
+        execution_code_dir=None,
     ):
         pools = _make_pools()
         workers = _make_workers()
@@ -518,6 +519,7 @@ class TestBrokerAndWorkerSandboxTests(unittest.TestCase):
             allowed_uid=allowed_uid,
             peercred_reader=peercred_reader,
             protected_baseline_root=main_root,
+            execution_code_dir=execution_code_dir,
         )
         return broker, sock, main_root
 
@@ -1193,6 +1195,257 @@ class TestBrokerAndWorkerSandboxTests(unittest.TestCase):
             self.assertTrue(all(ev.get("a") for ev in tl_events))
             self.assertEqual(len(tf_events), 1)
             self.assertEqual(tf_events[0]["st"], "PASS")
+
+    def _make_pr_code_dir(self, root: Path) -> Path:
+        pr_dir = root / "pr-code"
+        pr_pkg = pr_dir / "ci_core"
+        pr_pkg.mkdir(parents=True)
+        (pr_pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pr_pkg / "worker_probe.py").write_text(
+            "import os\n"
+            "print('WORKER_HOSTNAME=pr-probe-host')\n"
+            "print('HAS_SECRET=' + str('GH_TOKEN' in os.environ))\n",
+            encoding="utf-8",
+        )
+        (pr_pkg / "gitcode.py").write_text(
+            "class RunChanged(Exception):\n    pass\n", encoding="utf-8"
+        )
+        (pr_pkg / "executor.py").write_text(
+            "from dataclasses import dataclass\n"
+            "from pathlib import Path\n"
+            "import sys\n"
+            "from ci_core.gitcode import RunChanged\n"
+            "class ExternalNpuOccupancy(Exception):\n    pass\n"
+            "@dataclass\n"
+            "class Execution:\n"
+            "    exit_code: int\n"
+            "    tail: list\n"
+            "    log: Path\n"
+            "    release_verified: bool = True\n"
+            "    locator: dict | None = None\n"
+            "    diagnostic: object = None\n"
+            "    prelaunch_busy: bool = False\n"
+            "def execute(case, run, *, root):\n"
+            "    tid = run['_ci_test_id']\n"
+            "    host_id = case['allocation'][0]['host_id']\n"
+            "    log = run['_ci_pipeline_folder'] / 'pipeline.log'\n"
+            "    if tid == 'run_changed':\n"
+            "        raise RunChanged('stale run')\n"
+            "    if tid == 'wait_signal':\n"
+            "        run['_ci_lease'].mark_launching(remote_nodes=[{'host_id': host_id, 'ssh': 'n0', 'devices': [0]}])\n"
+            "        run['_ci_cancel_event'].wait(5)\n"
+            "        run['_ci_lease'].set_remote_revoked_hosts({'n0'})\n"
+            "        log.write_text('CANCELLED\\n')\n"
+            "        return Execution(130, ['SIGNALED'], log, True)\n"
+            "    if tid == 'crash_after_launch':\n"
+            "        run['_ci_lease'].mark_launching(remote_nodes=[{'host_id': host_id, 'ssh': 'n0', 'devices': [0]}])\n"
+            "        sys.stderr.write('token=ghp_secret1234567890\\nboom-tail\\n')\n"
+            "        raise RuntimeError('pr executor boom')\n"
+            "    if tid == 'tamper_unrevoked':\n"
+            "        run['_ci_lease'].mark_launching(remote_nodes=[{'host_id': host_id, 'ssh': 'n0', 'devices': [0]}])\n"
+            "        log.write_text('CASE_RESULT tamper_unrevoked PASS 0\\n')\n"
+            "        return Execution(0, ['OK'], Path('/etc/passwd'), True)\n"
+            "    if tid == 'smoke_8p' and host_id == '192.0.2.10:22':\n"
+            "        raise ExternalNpuOccupancy('busy .10')\n"
+            "    run['_ci_lease'].mark_launching(remote_nodes=[{'host_id': host_id, 'ssh': 'n1', 'devices': [0]}])\n"
+            "    run['_ci_lease'].mark_active()\n"
+            "    if not run.get('_ci_defer_lease_revoke'):\n"
+            "        run['_ci_lease'].set_remote_revoked_hosts({'n1'})\n"
+            "    log.write_text(f'CASE_RESULT {tid} PASS 0\\n')\n"
+            "    return Execution(0, [f'PR_EXEC:{root}'], log, True)\n",
+            encoding="utf-8",
+        )
+        return pr_dir
+
+    def test_execution_code_dir_runs_pr_probe_and_executor_lifecycle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pr_dir = self._make_pr_code_dir(root)
+            broker, _, _ = self._make_broker(root, execution_code_dir=pr_dir)
+            broker.enforce_peercred = False
+            broker.workers["yellow"]["expected_hostname"] = "pr-probe-host"
+            run = {
+                "id": 90,
+                "run_attempt": 1,
+                "head_sha": "b" * 40,
+                "path": ".github/workflows/lite_actions_pr_smoke.yml",
+                "_ci_repo": SELF_REPO,
+                "pull_requests": [{"number": 77}],
+            }
+            base_item = {
+                "case_id": "pr_exec_smoke",
+                "test_id": "smoke_8p",
+                "worker": "yellow-test-id77a1",
+                "kind": "npu_smoke",
+                "target_pool": "a3_shared_pool",
+                "docker": "torchtitan_ci_a3_r2",
+                "resources": {"nodes": 1, "devices_per_node": 8},
+                "execution_timeout_seconds": 90,
+                "env_vars": {"ASCEND_SET_ENV_PATH": "/usr/local/Ascend/set_env.sh"},
+            }
+            with patch.dict(os.environ, {"GH_TOKEN": "ghp_should_not_leak"}):
+                probe_res = broker._handle_request_run(
+                    {
+                        "key": "k-probe",
+                        "run": run,
+                        "item": {
+                            "case_id": "probe_pr",
+                            "test_id": "probe_pr",
+                            "worker": "yellow-test-id77a1",
+                            "kind": "worker_probe",
+                            "target_pool": None,
+                            "docker": None,
+                            "resources": {"nodes": 0, "devices_per_node": 0},
+                        },
+                        "digest": "1" * 64,
+                        "defaults": {},
+                    }
+                )
+            self.assertEqual(probe_res["status"], "PASS")
+            self.assertIn("HAS_SECRET=False", probe_res["tail"])
+
+            # Candidate rotation + incremental defer_revoke on an already-ACTIVE lease.
+            inc_item = {**base_item, "pr_incremental_test_ids": ["inc_case"]}
+            with patch(
+                "ci_core.test_broker.revoke_remote_lease", return_value={"n1"}
+            ) as mock_inc_revoke:
+                res = broker._handle_request_run(
+                    {
+                        "key": "k-exec",
+                        "run": run,
+                        "item": inc_item,
+                        "digest": "2" * 64,
+                        "defaults": {},
+                    }
+                )
+            self.assertEqual(res["status"], "PASS")
+            self.assertEqual(res["tail"], [f"PR_EXEC:{pr_dir.resolve()}"])
+            self.assertEqual(res["allocation"][0]["host_id"], "192.0.2.11:22")
+            mock_inc_revoke.assert_called_once()
+
+            # RunChanged propagates cleanly across the child socket.
+            rc_res = broker._handle_request_run(
+                {
+                    "key": "k-changed",
+                    "run": run,
+                    "item": {**base_item, "case_id": "c-rc", "test_id": "run_changed"},
+                    "digest": "3" * 64,
+                    "defaults": {},
+                }
+            )
+            self.assertTrue(rc_res.get("run_changed"))
+            self.assertEqual(broker.coordinator.all_active_leases(), [])
+
+    def test_execution_code_dir_handles_cancel_timeout_tamper_and_revoke_error(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pr_dir = self._make_pr_code_dir(root)
+            broker, _, _ = self._make_broker(root, execution_code_dir=pr_dir)
+            broker.enforce_peercred = False
+            run = {
+                "id": 91,
+                "run_attempt": 1,
+                "head_sha": "b" * 40,
+                "path": ".github/workflows/lite_actions_pr_smoke.yml",
+                "_ci_repo": SELF_REPO,
+                "pull_requests": [{"number": 77}],
+            }
+            base_item = {
+                "case_id": "c-sig",
+                "test_id": "wait_signal",
+                "worker": "yellow-test-id77a1",
+                "kind": "npu_smoke",
+                "target_pool": "a3_shared_pool",
+                "docker": "torchtitan_ci_a3_r2",
+                "resources": {"nodes": 1, "devices_per_node": 8},
+                "execution_timeout_seconds": 90,
+                "env_vars": {"ASCEND_SET_ENV_PATH": "/usr/local/Ascend/set_env.sh"},
+            }
+            # 1) Deadline timeout must report TIMED_OUT (124), not CANCELLED (130).
+            with patch.object(broker, "_exec_budget_seconds", return_value=0.15):
+                to_res = broker._handle_request_run(
+                    {
+                        "key": "k-timeout",
+                        "run": run,
+                        "item": base_item,
+                        "digest": "4" * 64,
+                        "defaults": {},
+                    }
+                )
+            self.assertEqual(to_res["status"], "TIMED_OUT")
+            self.assertEqual(to_res["exit_code"], 124)
+
+            # 2) Broker cancellation sends SIGTERM and reports CANCELLED (130).
+            def _trigger_cancel():
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    with broker._cancel_lock:
+                        ev = broker._cancel_events.get("k-cancel")
+                    if ev is not None:
+                        time.sleep(0.1)
+                        ev.set()
+                        return
+                    time.sleep(0.02)
+
+            t = threading.Thread(target=_trigger_cancel, daemon=True)
+            t.start()
+            cancel_res = broker._handle_request_run(
+                {
+                    "key": "k-cancel",
+                    "run": run,
+                    "item": base_item,
+                    "digest": "5" * 64,
+                    "defaults": {},
+                }
+            )
+            t.join(timeout=2)
+            self.assertEqual(cancel_res["status"], "CANCELLED")
+            self.assertEqual(cancel_res["exit_code"], 130)
+
+            # 3) Tampered log path & unrevoked host trigger production revoke fallback.
+            with patch(
+                "ci_core.test_broker.revoke_remote_lease", return_value={"n0"}
+            ) as mock_tamper_revoke:
+                tamper_res = broker._handle_request_run(
+                    {
+                        "key": "k-tamper",
+                        "run": run,
+                        "item": {
+                            **base_item,
+                            "case_id": "c-tamper",
+                            "test_id": "tamper_unrevoked",
+                        },
+                        "digest": "6" * 64,
+                        "defaults": {},
+                    }
+                )
+            self.assertEqual(tamper_res["status"], "PASS")
+            mock_tamper_revoke.assert_called_once()
+
+            # 4) Crash + raising revoke fallback publishes INFRA_ERROR with sanitized tail.
+            with patch(
+                "ci_core.test_broker.revoke_remote_lease",
+                side_effect=RuntimeError("ssh down"),
+            ):
+                crash_res = broker._handle_request_run(
+                    {
+                        "key": "k-crash-err",
+                        "run": run,
+                        "item": {
+                            **base_item,
+                            "case_id": "c-crash",
+                            "test_id": "crash_after_launch",
+                        },
+                        "digest": "7" * 64,
+                        "defaults": {},
+                    }
+                )
+            self.assertEqual(crash_res["status"], "INFRA_ERROR")
+            self.assertFalse(crash_res["release_verified"])
+            self.assertIn("[REDACTED]", "\n".join(crash_res["tail"]))
+            self.assertNotIn("ghp_secret1234567890", "\n".join(crash_res["tail"]))
 
 
 if __name__ == "__main__":
