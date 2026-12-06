@@ -24,6 +24,7 @@ from pathlib import Path
 from ci_core.config import execution_pools
 from ci_core.contract import PRELAUNCH_BUSY_EXIT, RANK_DISPATCH_MARKER
 from ci_core.contract import REPO as MODEL_REPO
+from ci_core.logs import sanitized_lines
 from ci_core.registry import SELECTOR
 from ci_core.scheduler import validate_allocation
 
@@ -255,9 +256,20 @@ def stage(
     cache_dir = f"{posixpath.dirname(base)}/.archive-cache"
     checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
     cache_file = f"{cache_dir}/{sha}.{checksum[:12]}.tar.gz"
-    ssh(
-        host,
-        f"mkdir -p {q(base)} && mkdir {q(dest)} && mkdir {q(dest + '/repo')} && mkdir -p {q(cache_dir)}",
+
+    def checked_step(phase, command):
+        result = ssh(host, command, check=False)
+        if result.returncode:
+            detail = next(iter(sanitized_lines([result.stderr or ""])), "")[:140]
+            raise RuntimeError(f"{phase}: exit={result.returncode} {detail}".rstrip())
+
+    # A late occupancy requeue can return to this node with the same case
+    # identity. Only prelaunch workspaces can be staged again.
+    checked_step(
+        "prepare workspace",
+        f"mkdir -p -- {q(dest)} {q(cache_dir)} && cd {q(dest)} && "
+        "if test -e job.intent || test -e run.log; then "
+        "echo 'workspace already launched' >&2; exit 1; fi",
     )
     from ci_core.transport import run as transport_run
 
@@ -289,8 +301,8 @@ def stage(
             except RuntimeError as exc:
                 if attempt or "exit=255" not in str(exc):
                     raise
-    ssh(
-        host,
+    checked_step(
+        "verify archive",
         "test "
         + q(checksum)
         + ' = "$(sha256sum '
@@ -309,11 +321,12 @@ def stage(
             )
         except (RuntimeError, OSError, subprocess.TimeoutExpired):
             pass
-    ssh(
-        host,
-        f"cd {q(dest)} && tar -xzf source.tar.gz -C repo && "
-        f"printf '%s\\n' {q(sha)} > source_sha.txt && "
-        "test -f repo/tests/integration_tests/__init__.py",
+    checked_step(
+        "extract archive",
+        f"cd {q(dest)} && rm -f -- source_sha.txt && "
+        "rm -rf -- repo && mkdir repo && tar -xzf source.tar.gz -C repo && "
+        "test -f repo/tests/integration_tests/__init__.py && "
+        f"printf '%s\\n' {q(sha)} > source_sha.txt",
     )
     print(f"STAGED: {node['host_id']} SHA={sha[:12]} dir={dest}", flush=True)
     return dest
@@ -968,7 +981,9 @@ def run(
                 try:
                     dirs[node["host_id"]] = future.result()
                 except Exception as exc:
-                    errors.append((node["host_id"], type(exc).__name__))
+                    errors.append(node["host_id"])
+                    detail = f"{type(exc).__name__}: {exc}"
+                    print(f"STAGING_ERROR host={node['host_id']} {detail}", flush=True)
             if errors:
                 raise RuntimeError(f"staging failed: {errors}")
     if case.get("native_source"):

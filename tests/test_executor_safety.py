@@ -428,7 +428,7 @@ class TestTransientSshRetry(unittest.TestCase):
                     raise subprocess.TimeoutExpired(["ssh"], timeout)
                 return subprocess.CompletedProcess(["ssh"], 0, stdout="", stderr="")
 
-            def fake_ssh(host, cmd, timeout=90):
+            def fake_ssh(host, cmd, timeout=90, check=True):
                 if cmd.startswith("test -f "):
                     raise RuntimeError("cache miss")
                 self.assertTrue(
@@ -471,7 +471,7 @@ class TestTransientSshRetry(unittest.TestCase):
             def fake_transport_run(host, cmd, *, timeout=90, check=True, stdin=None):
                 raise AssertionError("upload should be skipped on verified cache hit")
 
-            def fake_ssh(host, cmd, timeout=90):
+            def fake_ssh(host, cmd, timeout=90, check=True):
                 seen_cmds.append(cmd)
                 return subprocess.CompletedProcess(["ssh"], 0, stdout="", stderr="")
 

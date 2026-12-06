@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from contextlib import ExitStack, redirect_stdout
@@ -99,6 +100,11 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
             task = definition("dispatch_smoke_16p", kind="npu_smoke", nodes=2)
             task.ngpu = 8
             service = Service([task], root)
+            archive_path = root / "source.tar.gz"
+            with tarfile.open(archive_path, "w:gz") as archive:
+                archive.addfile(tarfile.TarInfo("tests/integration_tests/__init__.py"))
+            remote_root = root / "remote"
+            popen = subprocess.Popen
             busy = {hosts[0]: 123456}
             kills, rank_launches, dispatcher_calls = [], [], []
             stage_injected = False
@@ -120,7 +126,15 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
                     + A3_FOOTER
                 )
 
-            def transport(host, command, **kwargs):
+            def transport(host, command, *, timeout=90, check=True, stdin=None):
+                if command.startswith("cat > "):
+                    return subprocess.run(
+                        ["bash", "-c", command],
+                        stdin=stdin,
+                        timeout=timeout,
+                        capture_output=True,
+                        check=check,
+                    )
                 host = host.split("/")[0]
                 if command.startswith("python3 -c "):
                     import shlex
@@ -143,19 +157,34 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
 
             def stage(node, base, archive, sha, test_case):
                 nonlocal stage_injected
+                dest = real_stage(node, base, archive, sha, test_case)
                 if node["host_id"] == hosts[1] and not stage_injected:
                     self.assertEqual(kills, [(hosts[0], 123456)])
                     busy[hosts[1]] = 234567
                     stage_injected = True
-                print(f"STAGED: {node['host_id']}", flush=True)
-                return f"{base}/node{node['position']}"
+                return dest
 
-            def rank_ssh(host, command, **kwargs):
+            real_stage = ssh_runner.stage
+
+            def rank_ssh(host, command, *, timeout=90, check=True):
+                if "entrypoint launch" not in command:
+                    result = subprocess.run(
+                        ["bash", "-c", command],
+                        timeout=timeout,
+                        text=True,
+                        capture_output=True,
+                    )
+                    if check and result.returncode:
+                        raise RuntimeError(result.stderr.strip())
+                    return result
                 self.assertFalse(busy, "rank launch while a foreign task owns NPU")
+                self.assertFalse(list(remote_root.glob("*/node*/repo/leftover.py")))
                 rank_launches.append(host)
                 return SimpleNamespace(returncode=0)
 
             def dispatcher(command, stdout, **kwargs):
+                if command[0] == "bash":
+                    return popen(command, stdout=stdout, **kwargs)
                 dispatcher_calls.append(command)
                 with (
                     patch.object(sys, "argv", ["ssh_runner", *command[4:]]),
@@ -191,7 +220,8 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
                 patch("ci_core.transport.run", side_effect=transport),
                 patch("ci_core.executor.broadcast_job", return_value=[]),
                 patch("ci_core.executor.subprocess.Popen", side_effect=dispatcher),
-                patch.object(ssh_runner, "model_archive", return_value=service.archive),
+                patch.object(ssh_runner, "DEST_ROOT", str(remote_root)),
+                patch.object(ssh_runner, "model_archive", return_value=archive_path),
                 patch.object(ssh_runner, "stage", side_effect=stage),
                 patch.object(ssh_runner, "ssh", side_effect=rank_ssh),
                 patch.object(ssh_runner, "verify", return_value=0),
@@ -236,6 +266,9 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
                 assert_requeued(pump())
                 cancel_owned.assert_not_called()
                 self.assertEqual(len(dispatcher_calls), 1)
+                staged = list(remote_root.glob("*/node*/repo"))
+                self.assertEqual(len(staged), 2)
+                (staged[0] / "leftover.py").touch()
                 # Persistent occupancy on the next lease exhausts the bounded
                 # reclaim loop. It must also requeue, not emit a false FAIL.
                 persistent = True
