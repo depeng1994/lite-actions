@@ -127,6 +127,7 @@ class Service(GitHubClient):
         ]
         with tarfile.open(self.archive, "w:gz") as archive:
             write_catalog(archive, rows)
+            archive.addfile(tarfile.TarInfo("tests/integration_tests/__init__.py"))
         self.add_run(20)
 
     def add_run(self, ident, *, attempt=1):

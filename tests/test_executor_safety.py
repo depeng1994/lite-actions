@@ -428,7 +428,7 @@ class TestTransientSshRetry(unittest.TestCase):
                     raise subprocess.TimeoutExpired(["ssh"], timeout)
                 return subprocess.CompletedProcess(["ssh"], 0, stdout="", stderr="")
 
-            def fake_ssh(host, cmd, timeout=90):
+            def fake_ssh(host, cmd, timeout=90, check=True):
                 if cmd.startswith("test -f "):
                     raise RuntimeError("cache miss")
                 self.assertTrue(
@@ -471,7 +471,7 @@ class TestTransientSshRetry(unittest.TestCase):
             def fake_transport_run(host, cmd, *, timeout=90, check=True, stdin=None):
                 raise AssertionError("upload should be skipped on verified cache hit")
 
-            def fake_ssh(host, cmd, timeout=90):
+            def fake_ssh(host, cmd, timeout=90, check=True):
                 seen_cmds.append(cmd)
                 return subprocess.CompletedProcess(["ssh"], 0, stdout="", stderr="")
 
@@ -488,6 +488,44 @@ class TestTransientSshRetry(unittest.TestCase):
 
         self.assertEqual(dest, "/tmp/base/node0")
         self.assertTrue(any(expected_sha256 in cmd for cmd in seen_cmds))
+
+    def test_stage_refuses_launched_workspace_and_sanitizes_stderr(self):
+        import subprocess
+        from unittest.mock import patch
+
+        from ci_core import ssh_runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "src.tar.gz"
+            archive.write_bytes(b"payload")
+            dest = root / "base" / "node0"
+            dest.mkdir(parents=True)
+            (dest / "run.log").write_text("keep-log\n")
+
+            def fake_ssh(host, cmd, timeout=90, check=True):
+                result = subprocess.run(
+                    ["bash", "-c", cmd], text=True, capture_output=True
+                )
+                stderr = "\nWarning: Permanently added host\n" + result.stderr
+                return subprocess.CompletedProcess(
+                    ["ssh"], result.returncode, stdout=result.stdout, stderr=stderr
+                )
+
+            with patch("ci_core.ssh_runner.ssh", side_effect=fake_ssh):
+                with self.assertRaises(RuntimeError) as ctx:
+                    ssh_runner.stage(
+                        {"host_id": "h1", "ssh": "h1", "position": 0},
+                        str(root / "base"),
+                        archive,
+                        "abc123def456",
+                    )
+
+            self.assertIn(
+                "prepare workspace: exit=1 workspace already launched",
+                str(ctx.exception),
+            )
+            self.assertEqual((dest / "run.log").read_text(), "keep-log\n")
 
     def test_owned_processes_gone_retries_on_timeout(self):
         import subprocess
