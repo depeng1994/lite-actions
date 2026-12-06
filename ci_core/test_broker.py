@@ -982,9 +982,16 @@ class TestBrokerServer:
 
     def _ensure_remote_lease_revoked(self, lease) -> bool:
         expected = self._expected_remote_hosts(lease)
-        nodes = list(lease.remote_nodes or ())
-        known = {n["ssh"] for n in nodes if isinstance(n, dict) and n.get("ssh")}
-        for host in sorted(expected - known):
+        already = set(lease._revoked_hosts or ())
+        if expected.issubset(already):
+            return True
+        nodes = [
+            n
+            for n in (lease.remote_nodes or ())
+            if isinstance(n, dict) and n.get("ssh") and n["ssh"] not in already
+        ]
+        known = {n["ssh"] for n in nodes}
+        for host in sorted(expected - already - known):
             nodes.append({"ssh": host})
         try:
             revoked = revoke_remote_lease(
@@ -1000,8 +1007,9 @@ class TestBrokerServer:
                 "remote lease revoke fallback failed for %s", lease.lease_id
             )
             return False
-        lease.set_remote_revoked_hosts(revoked)
-        return expected.issubset(revoked)
+        merged = already | set(revoked)
+        lease.set_remote_revoked_hosts(merged)
+        return expected.issubset(merged)
 
     def _exec_budget_seconds(self, leased_case: dict) -> float:
         return float(
@@ -1131,7 +1139,9 @@ class TestBrokerServer:
                     _kill_pg(signal.SIGKILL)
                     proc.wait(timeout=5)
                 if proc.stderr is not None:
-                    while select.select([proc.stderr], [], [], 0)[0]:
+                    for _ in range(32):
+                        if not select.select([proc.stderr], [], [], 0)[0]:
+                            break
                         chunk = os.read(proc.stderr.fileno(), 4096)
                         if not chunk:
                             break
@@ -1147,9 +1157,9 @@ class TestBrokerServer:
                     raise RunChanged(msg)
                 raise RuntimeError(msg or "PR executor error")
             try:
-                log_path = Path(terminal["log"]).resolve()
+                log_path = Path(terminal.get("log")).resolve()
                 log_path.relative_to(log_dir)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OSError):
                 log_path = default_log
             release_verified = bool(terminal["release_verified"])
             if not subrun.get("_ci_defer_lease_revoke") and lease.state in {
