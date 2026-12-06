@@ -260,7 +260,12 @@ def stage(
     def checked_step(phase, command):
         result = ssh(host, command, check=False)
         if result.returncode:
-            detail = next(iter(sanitized_lines([result.stderr or ""])), "")[:140]
+            lines = [
+                line.strip()
+                for line in sanitized_lines([result.stderr or ""])
+                if line.strip()
+            ]
+            detail = (lines[-1] if lines else "")[:140]
             raise RuntimeError(f"{phase}: exit={result.returncode} {detail}".rstrip())
 
     # A late occupancy requeue can return to this node with the same case
@@ -311,7 +316,7 @@ def stage(
     )
     if not cache_hit:
         try:
-            cache_tmp = f"{cache_dir}/.{sha}.{os.getpid()}.tmp"
+            cache_tmp = f"{cache_dir}/.{sha}.{os.getpid()}.{node['position']}.tmp"
             ssh(
                 host,
                 f"cp {q(dest + '/source.tar.gz')} {q(cache_tmp)} && "
@@ -982,7 +987,11 @@ def run(
                     dirs[node["host_id"]] = future.result()
                 except Exception as exc:
                     errors.append(node["host_id"])
-                    detail = f"{type(exc).__name__}: {exc}"
+                    detail = " ".join(
+                        line.strip()
+                        for line in sanitized_lines([f"{type(exc).__name__}: {exc}"])
+                        if line.strip()
+                    )[:200]
                     print(f"STAGING_ERROR host={node['host_id']} {detail}", flush=True)
             if errors:
                 raise RuntimeError(f"staging failed: {errors}")

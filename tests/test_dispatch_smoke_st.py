@@ -5,7 +5,6 @@ import json
 import os
 import subprocess
 import sys
-import tarfile
 import tempfile
 import unittest
 from contextlib import ExitStack, redirect_stdout
@@ -100,9 +99,6 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
             task = definition("dispatch_smoke_16p", kind="npu_smoke", nodes=2)
             task.ngpu = 8
             service = Service([task], root)
-            archive_path = root / "source.tar.gz"
-            with tarfile.open(archive_path, "w:gz") as archive:
-                archive.addfile(tarfile.TarInfo("tests/integration_tests/__init__.py"))
             remote_root = root / "remote"
             popen = subprocess.Popen
             busy = {hosts[0]: 123456}
@@ -127,14 +123,11 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
                 )
 
             def transport(host, command, *, timeout=90, check=True, stdin=None):
-                if command.startswith("cat > "):
-                    return subprocess.run(
-                        ["bash", "-c", command],
-                        stdin=stdin,
-                        timeout=timeout,
-                        capture_output=True,
-                        check=check,
-                    )
+                if "entrypoint launch" in command:
+                    self.assertFalse(busy, "rank launch while a foreign task owns NPU")
+                    self.assertFalse(list(remote_root.glob("*/node*/repo/leftover.py")))
+                    rank_launches.append(host)
+                    return SimpleNamespace(returncode=0)
                 host = host.split("/")[0]
                 if command.startswith("python3 -c "):
                     import shlex
@@ -153,7 +146,18 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
                     return SimpleNamespace(
                         returncode=0, stdout=table(busy.get(host)), stderr=""
                     )
-                raise AssertionError((host, command[:80]))
+                result = subprocess.run(
+                    ["bash", "-c", command],
+                    stdin=stdin,
+                    timeout=timeout,
+                    text=stdin is None,
+                    capture_output=True,
+                )
+                if check and result.returncode:
+                    raise RuntimeError(
+                        f"SSH operation failed: exit={result.returncode}"
+                    )
+                return result
 
             def stage(node, base, archive, sha, test_case):
                 nonlocal stage_injected
@@ -165,22 +169,6 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
                 return dest
 
             real_stage = ssh_runner.stage
-
-            def rank_ssh(host, command, *, timeout=90, check=True):
-                if "entrypoint launch" not in command:
-                    result = subprocess.run(
-                        ["bash", "-c", command],
-                        timeout=timeout,
-                        text=True,
-                        capture_output=True,
-                    )
-                    if check and result.returncode:
-                        raise RuntimeError(result.stderr.strip())
-                    return result
-                self.assertFalse(busy, "rank launch while a foreign task owns NPU")
-                self.assertFalse(list(remote_root.glob("*/node*/repo/leftover.py")))
-                rank_launches.append(host)
-                return SimpleNamespace(returncode=0)
 
             def dispatcher(command, stdout, **kwargs):
                 if command[0] == "bash":
@@ -221,9 +209,8 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
                 patch("ci_core.executor.broadcast_job", return_value=[]),
                 patch("ci_core.executor.subprocess.Popen", side_effect=dispatcher),
                 patch.object(ssh_runner, "DEST_ROOT", str(remote_root)),
-                patch.object(ssh_runner, "model_archive", return_value=archive_path),
+                patch.object(ssh_runner, "model_archive", return_value=service.archive),
                 patch.object(ssh_runner, "stage", side_effect=stage),
-                patch.object(ssh_runner, "ssh", side_effect=rank_ssh),
                 patch.object(ssh_runner, "verify", return_value=0),
                 patch.object(ssh_runner, "cancel") as cancel_owned,
                 patch.object(ssh_runner, "owned_processes_gone"),
