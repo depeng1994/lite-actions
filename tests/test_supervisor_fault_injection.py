@@ -223,7 +223,7 @@ class SupervisorFaultInjectionTests(unittest.TestCase):
             self.assertIn(target, ctrl.registered)
             self.assertEqual(
                 sup._brokers[target].execution_code_dir,
-                Path(sup._read_ledger()["workers"][target]["code_dir"]),
+                Path(sup._read_ledger()["workers"][target]["code_dir"]).resolve(),
             )
 
             alloc = [{"host_id": "192.0.2.10:22", "devices": [0, 1]}]

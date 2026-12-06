@@ -68,27 +68,30 @@ FORBIDDEN_OVERRIDE_KEYS = frozenset(
 _EXEC_CHILD_SCRIPT = """\
 import json, pathlib, signal, socket, sys, threading
 sock = socket.socket(fileno=int(sys.argv[1]))
+reader = sock.makefile("r", encoding="utf-8")
 def recv_line():
-    buf = b""
-    while b"\\n" not in buf:
-        chunk = sock.recv(65536)
-        if not chunk:
-            raise RuntimeError("broker control socket closed")
-        buf += chunk
-    return buf.split(b"\\n", 1)[0].decode("utf-8")
+    line = reader.readline()
+    if not line:
+        raise RuntimeError("broker control socket closed")
+    return line
 def rpc(op, **kw):
     sock.sendall((json.dumps({"op": op, **kw}, separators=(",", ":")) + "\\n").encode())
     recv_line()
 req = json.loads(recv_line())
 class _LeaseProxy:
-    def __init__(self, lease_id):
+    def __init__(self, lease_id, state, remote_nodes):
         self.lease_id = lease_id
-        self.state = "RESERVED"
-        self.remote_nodes = []
+        self.state = state
+        self.remote_nodes = list(remote_nodes)
     def mark_launching(self, remote_nodes=None, *, remote_hosts=None):
         self.state = "LAUNCHING"
-        self.remote_nodes = list(remote_nodes or [])
-        rpc("mark_launching", remote_nodes=self.remote_nodes, remote_hosts=list(remote_hosts or []))
+        if remote_nodes is not None:
+            self.remote_nodes = list(remote_nodes)
+        rpc(
+            "mark_launching",
+            remote_nodes=(None if remote_nodes is None else list(remote_nodes)),
+            remote_hosts=(None if remote_hosts is None else list(remote_hosts)),
+        )
     def mark_active(self):
         self.state = "ACTIVE"
         rpc("mark_active")
@@ -101,7 +104,7 @@ from ci_core.gitcode import RunChanged
 subrun = dict(req["subrun"])
 subrun["_ci_pipeline_folder"] = pathlib.Path(subrun["_ci_pipeline_folder"])
 subrun["_ci_cancel_event"] = cancel
-subrun["_ci_lease"] = _LeaseProxy(req["lease_id"])
+subrun["_ci_lease"] = _LeaseProxy(req["lease_id"], req["lease_state"], req["remote_nodes"])
 try:
     res = execute(req["case"], subrun, root=pathlib.Path(req["root"]))
     rpc(
@@ -329,7 +332,9 @@ class TestBrokerServer:
         self.peercred_reader = peercred_reader
         self.protected_baseline_root = Path(protected_baseline_root or self.main_root)
         self.execution_code_dir = (
-            Path(execution_code_dir) if execution_code_dir is not None else None
+            Path(execution_code_dir).resolve()
+            if execution_code_dir is not None
+            else None
         )
         self.quarantine_enabled = quarantine_enabled
         self.runs_provider = runs_provider
@@ -960,6 +965,7 @@ class TestBrokerServer:
             if probe_script.is_file():
                 return subprocess.run(
                     [sys.executable, "-I", str(probe_script), "snapshot"],
+                    env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
                     capture_output=True,
                     text=True,
                     timeout=90,
@@ -967,18 +973,40 @@ class TestBrokerServer:
                 )
         return probe_worker()
 
+    def _expected_remote_hosts(self, lease) -> set[str]:
+        return {
+            n["ssh"]
+            for n in (lease.remote_nodes or ())
+            if isinstance(n, dict) and n.get("ssh")
+        } | set(lease.remote_hosts or ())
+
     def _ensure_remote_lease_revoked(self, lease) -> bool:
-        revoked = revoke_remote_lease(
-            {
-                "lease_id": lease.lease_id,
-                "remote_nodes": lease.remote_nodes,
-                "remote_lease_dir": remote_lease_dir(),
-            },
-            check_npu=False,
-        )
+        expected = self._expected_remote_hosts(lease)
+        nodes = list(lease.remote_nodes or ())
+        known = {n["ssh"] for n in nodes if isinstance(n, dict) and n.get("ssh")}
+        for host in sorted(expected - known):
+            nodes.append({"ssh": host})
+        try:
+            revoked = revoke_remote_lease(
+                {
+                    "lease_id": lease.lease_id,
+                    "remote_nodes": nodes,
+                    "remote_lease_dir": remote_lease_dir(),
+                },
+                check_npu=False,
+            )
+        except Exception:
+            logging.exception(
+                "remote lease revoke fallback failed for %s", lease.lease_id
+            )
+            return False
         lease.set_remote_revoked_hosts(revoked)
-        expected = {n["ssh"] for n in lease.remote_nodes if n.get("ssh")}
         return expected.issubset(revoked)
+
+    def _exec_budget_seconds(self, leased_case: dict) -> float:
+        return float(
+            max(int(leased_case.get("execution_timeout_seconds") or 300) + 900, 1200)
+        )
 
     def _run_execution(
         self, leased_case: dict, subrun: dict, *, lease, cancel: threading.Event
@@ -987,6 +1015,8 @@ class TestBrokerServer:
         if code_dir is None or not (code_dir / "ci_core/executor.py").is_file():
             return execute(leased_case, subrun, root=self.main_root)
 
+        log_dir = Path(subrun["_ci_pipeline_folder"]).resolve()
+        default_log = log_dir / "pipeline.log"
         payload = {
             "case": leased_case,
             "subrun": {
@@ -996,6 +1026,8 @@ class TestBrokerServer:
             },
             "root": str(code_dir),
             "lease_id": lease.lease_id,
+            "lease_state": lease.state,
+            "remote_nodes": list(lease.remote_nodes or ()),
         }
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
         env["PYTHONPATH"] = str(code_dir)
@@ -1004,6 +1036,20 @@ class TestBrokerServer:
         terminal: dict | None = None
         timed_out = False
         stderr_buf = bytearray()
+
+        def _append_stderr(chunk: bytes) -> None:
+            stderr_buf.extend(chunk)
+            if len(stderr_buf) > 16384:
+                del stderr_buf[:-16384]
+
+        def _kill_pg(sig: int) -> None:
+            if proc is None:
+                return
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                pass
+
         try:
             proc = subprocess.Popen(
                 [
@@ -1022,63 +1068,59 @@ class TestBrokerServer:
                 start_new_session=True,
             )
             child_sock.close()
-            parent_sock.sendall(
-                (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
-            )
-            deadline = time.monotonic() + max(
-                int(leased_case.get("execution_timeout_seconds") or 300) + 900, 1200
-            )
-            kill_at: float | None = None
-            buf = b""
-            watch = [parent_sock, proc.stderr]
-            while parent_sock in watch:
-                now = time.monotonic()
-                if kill_at is None and (cancel.is_set() or now >= deadline):
-                    timed_out = not cancel.is_set() and now >= deadline
-                    try:
-                        os.killpg(proc.pid, signal.SIGTERM)
-                    except ProcessLookupError:
-                        pass
-                    kill_at = now + 90.0
-                elif kill_at is not None and now >= kill_at:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    break
-                ready, _, _ = select.select(watch, [], [], 0.2)
-                if proc.stderr in ready:
-                    chunk = os.read(proc.stderr.fileno(), 4096)
-                    if not chunk:
-                        watch.remove(proc.stderr)
-                    elif len(stderr_buf) < 16384:
-                        stderr_buf.extend(chunk[: 16384 - len(stderr_buf)])
-                if parent_sock in ready:
-                    chunk = parent_sock.recv(65536)
-                    if not chunk:
+            try:
+                parent_sock.sendall(
+                    (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+                )
+                deadline = time.monotonic() + self._exec_budget_seconds(leased_case)
+                kill_at: float | None = None
+                buf = b""
+                watch = [parent_sock, proc.stderr]
+                while parent_sock in watch:
+                    now = time.monotonic()
+                    if kill_at is None and (cancel.is_set() or now >= deadline):
+                        timed_out = not cancel.is_set() and now >= deadline
+                        _kill_pg(signal.SIGTERM)
+                        kill_at = now + 90.0
+                    elif kill_at is not None and now >= kill_at:
+                        _kill_pg(signal.SIGKILL)
                         break
-                    buf += chunk
-                    while b"\n" in buf:
-                        raw_line, buf = buf.split(b"\n", 1)
-                        msg = json.loads(raw_line.decode("utf-8"))
-                        op = msg.get("op")
-                        if op == "mark_launching":
-                            lease.mark_launching(
-                                remote_nodes=msg.get("remote_nodes"),
-                                remote_hosts=msg.get("remote_hosts"),
-                            )
-                            parent_sock.sendall(b"ok\n")
-                        elif op == "mark_active":
-                            lease.mark_active()
-                            parent_sock.sendall(b"ok\n")
-                        elif op == "set_revoked":
-                            lease.set_remote_revoked_hosts(msg.get("hosts") or ())
-                            parent_sock.sendall(b"ok\n")
-                        elif op in {"result", "error"}:
-                            terminal = msg
-                            parent_sock.sendall(b"ok\n")
-                            watch.remove(parent_sock)
+                    ready, _, _ = select.select(watch, [], [], 0.2)
+                    if proc.stderr in ready:
+                        chunk = os.read(proc.stderr.fileno(), 4096)
+                        if not chunk:
+                            watch.remove(proc.stderr)
+                        else:
+                            _append_stderr(chunk)
+                    if parent_sock in ready:
+                        chunk = parent_sock.recv(65536)
+                        if not chunk:
                             break
+                        buf += chunk
+                        while b"\n" in buf:
+                            raw_line, buf = buf.split(b"\n", 1)
+                            msg = json.loads(raw_line.decode("utf-8"))
+                            op = msg.get("op")
+                            if op == "mark_launching":
+                                if lease.state != "ACTIVE":
+                                    lease.mark_launching(
+                                        remote_nodes=msg.get("remote_nodes"),
+                                        remote_hosts=msg.get("remote_hosts"),
+                                    )
+                            elif op == "mark_active":
+                                lease.mark_active()
+                            elif op == "set_revoked":
+                                lease.set_remote_revoked_hosts(msg.get("hosts") or ())
+                            elif op in {"result", "error"}:
+                                terminal = msg
+                                watch.remove(parent_sock)
+                            else:
+                                raise ValueError(f"unknown executor rpc op: {op!r}")
+                            parent_sock.sendall(b"ok\n")
+                            if terminal is not None:
+                                break
+            except (OSError, ValueError, KeyError) as exc:
+                logging.warning("PR executor control channel ended early: %s", exc)
         finally:
             child_sock.close()
             parent_sock.close()
@@ -1086,16 +1128,14 @@ class TestBrokerServer:
                 try:
                     proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                    _kill_pg(signal.SIGKILL)
                     proc.wait(timeout=5)
                 if proc.stderr is not None:
-                    if len(stderr_buf) < 16384:
-                        stderr_buf.extend(
-                            proc.stderr.read(16384 - len(stderr_buf)) or b""
-                        )
+                    while select.select([proc.stderr], [], [], 0)[0]:
+                        chunk = os.read(proc.stderr.fileno(), 4096)
+                        if not chunk:
+                            break
+                        _append_stderr(chunk)
                     proc.stderr.close()
 
         if terminal is not None:
@@ -1106,11 +1146,29 @@ class TestBrokerServer:
                 if terminal.get("kind") == "RunChanged":
                     raise RunChanged(msg)
                 raise RuntimeError(msg or "PR executor error")
+            try:
+                log_path = Path(terminal["log"]).resolve()
+                log_path.relative_to(log_dir)
+            except (TypeError, ValueError):
+                log_path = default_log
+            release_verified = bool(terminal["release_verified"])
+            if not subrun.get("_ci_defer_lease_revoke") and lease.state in {
+                "LAUNCHING",
+                "ACTIVE",
+            }:
+                expected = self._expected_remote_hosts(lease)
+                if not expected.issubset(lease._revoked_hosts or set()):
+                    release_verified = (
+                        self._ensure_remote_lease_revoked(lease) and release_verified
+                    )
+            exit_code = (
+                124 if timed_out and not cancel.is_set() else int(terminal["exit_code"])
+            )
             return Execution(
-                int(terminal["exit_code"]),
+                exit_code,
                 list(terminal.get("tail") or ()),
-                Path(terminal["log"]),
-                bool(terminal["release_verified"]),
+                log_path,
+                release_verified,
                 terminal.get("locator"),
                 None,
                 prelaunch_busy=bool(terminal.get("prelaunch_busy", False)),
@@ -1130,12 +1188,7 @@ class TestBrokerServer:
         tail = stderr_lines or [
             f"PR executor process exited unexpectedly (rc={proc.returncode if proc else rc})"
         ]
-        return Execution(
-            rc,
-            tail,
-            Path(subrun["_ci_pipeline_folder"]) / "pipeline.log",
-            revoked_ok,
-        )
+        return Execution(rc, tail, default_log, revoked_ok)
 
     def _handle_request_run(self, payload: dict) -> dict:
         if any(k in payload for k in FORBIDDEN_OVERRIDE_KEYS):
