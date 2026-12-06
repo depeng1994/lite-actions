@@ -221,6 +221,10 @@ class SupervisorFaultInjectionTests(unittest.TestCase):
             out = sup.handle_deploy(gh, run, deploy_item)
             self.assertEqual(out["status"], "PASS")
             self.assertIn(target, ctrl.registered)
+            self.assertEqual(
+                sup._brokers[target].execution_code_dir,
+                Path(sup._read_ledger()["workers"][target]["code_dir"]),
+            )
 
             alloc = [{"host_id": "192.0.2.10:22", "devices": [0, 1]}]
             lease = coord.acquire(
