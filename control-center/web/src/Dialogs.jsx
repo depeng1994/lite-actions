@@ -425,7 +425,7 @@ export function ResourceDetail({ id, target, blockStart, cases, nodes, config, c
     status={status} close={close} action={action}>
     <TaskDetailColumn title="配置">
       <Details entries={[
-        ["备注", config.notes?.[clusterNoteKey(target)]],
+        ...(config.notes?.[clusterNoteKey(target)] ? [["备注", config.notes[clusterNoteKey(target)]]] : []),
         ...(observeOnly ? [["调度模式", "仅观测（不接受 Lite Actions 调度）"]] : []),
         ...(node?.observeOnly && (node.qrunRuntime || node.qrunPolicy)
           ? [["qrun-next 超时", formatQrunPolicySummary(node.qrunPolicy, node.qrunRuntime)]]
