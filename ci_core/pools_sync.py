@@ -4,8 +4,20 @@ import copy
 import hashlib
 import json
 
+from ci_core import transport
 from ci_core.config import checked_pools
 from ci_core.resources import resource_keys
+
+# 排空即标准下线（停 NPU Collector / Qrun Only 与 Root Workspace 自动拉起并停容器），恢复调度时反向拉起。
+HOST_ACTIONS = {
+    "DRAIN": "systemctl disable --now npu-collector 2>/dev/null;"
+    " docker inspect root-workspace >/dev/null 2>&1 || exit 0;"
+    " docker update --restart=no root-workspace && docker stop root-workspace",
+    "RESUME": "systemctl enable --now npu-collector 2>/dev/null;"
+    " docker inspect root-workspace >/dev/null 2>&1 || exit 0;"
+    " docker update --restart=unless-stopped root-workspace"
+    " && docker start root-workspace",
+}
 
 
 def removed_groups(worker, old, new):
@@ -131,6 +143,23 @@ def verify(worker, workers, old, envelope, command):
         doc["sha256"] = hashlib.sha256(effective_json.encode()).hexdigest()
     if unavailable:
         doc["unavailable_nodes"] = unavailable
+    action = HOST_ACTIONS.get(command.get("drain_action"))
+    if action and command.get("drain_target"):
+        owner, scope, pool, host, _ = json.loads(command["drain_target"])
+        for node in (
+            new[pool]["nodes"] if owner == worker and scope != "device_group" else []
+        ):
+            if host in (None, node["host_id"]):
+                try:
+                    transport.run(
+                        node.get("host_ssh") or node["ssh"], action, timeout=120
+                    )
+                except Exception as error:
+                    # 排空失败则不回 APPLIED，沿用 RESOURCE_NOT_DRAINED 门禁阻止删除；恢复为尽力而为。
+                    if command["drain_action"] == "DRAIN":
+                        raise ValueError(
+                            f"HOST_ACTION_FAILED: {node['host_id']}: {reason(error)}"
+                        )
     return doc
 
 

@@ -70,6 +70,8 @@ test("newly added observe-only pool renders consistent row hierarchy, styling, a
     await expect(row.locator(".resource-status")).toContainText("仅观测");
     await expect(row).toContainText("qrun 超时: 当前生效 30min（日 30m / 夜 22:00-8:00 120m）");
     await expect(row.getByRole("button", { name: "配置超时" })).toBeVisible();
+    await expect(row.getByRole("button", { name: "排空删除" })).toBeVisible();
+    await expect(row.getByRole("button", { name: "暂停" })).toHaveCount(0);
     const rowBox = await row.boundingBox();
     expect(Math.abs(rowBox.height - standardRowBox.height)).toBeLessThanOrEqual(1);
   }

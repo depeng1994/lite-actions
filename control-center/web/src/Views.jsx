@@ -623,7 +623,7 @@ export function PoolsView({ nodes, cases, timelineCases, config, go, live, rende
   </main>;
 }
 
-function ClusterControls({ target, state, config, open }) {
+function ClusterControls({ target, state, config, open, withPause = true }) {
   const own = state;
   const pending = config.pending;
   const paused = own === "暂停" || own === "排空中";
@@ -631,7 +631,7 @@ function ClusterControls({ target, state, config, open }) {
   const label = paused ? "恢复调度" : "暂停";
   const Icon = action === "暂停" ? Pause : Play;
   return <div className="cluster-actions">
-    <button className="button small" disabled={Boolean(pending) || (!own && state != null)} onClick={() => open({ type: "config", target, action })}><Icon size={14} />{label}</button>
+    {withPause && <button className="button small" disabled={Boolean(pending) || (!own && state != null)} onClick={() => open({ type: "config", target, action })}><Icon size={14} />{label}</button>}
     <button className={`button small ${own === "排空中" ? "danger-subtle" : ""}`} disabled={Boolean(pending) || (!own && state != null)} onClick={() => open({ type: "config", target, action: own === "排空中" ? "删除" : "排空" })}>
       <Trash size={14} />{own === "排空中" ? "删除" : "排空删除"}
     </button>
@@ -787,6 +787,7 @@ function ClusterRow({ target, status, nodes, config, canManage, open, showResour
             onToggle={() => toggleQrunOnly?.(policyTarget, !qrunOnlyState.checked)}
           />
           <button className="button small" disabled={Boolean(config.pending)} onClick={() => open({ type: "qrun-policy", target: policyTarget, policy: currentPolicy })}>配置超时</button>
+          <ClusterControls target={target} state={status} config={config} open={open} withPause={false} />
         </div>
       : <ClusterControls target={target} state={status} config={config} open={open} />}</td>}
   </tr>;

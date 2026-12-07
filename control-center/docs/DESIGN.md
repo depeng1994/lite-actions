@@ -1385,6 +1385,7 @@ lite-actions/
      - 管理员对 Pool / Node / DeviceGroup 发起 `POST /admin/cluster/preview` & `/publish`（`operation.op = "DRAIN"`）；
      - 预览返回受影响设备组、跨机组合、当前活动租约（`active_leases`）及**只能落在该目标上的排队用例**（`drain_cancel_tasks`）；
      - 确认发布后在同事务内：① 发布 `revision N+1` 将目标置为暂停调度（Pool 写 `enabled: false`，节点/设备组写 `paused: true`）；② 写入 `cluster_drain_targets` 标记排空中；③ 下发 `SYNC_CONFIG`（带 `drain_cancel_keys` 使唯一依赖该目标的排队用例以 `CANCELLED` 结束并回报平台，活动租约继续沿用分配快照自然跑完）。
+     - 所属 Worker 在校验该 `SYNC_CONFIG` 时（`pools_sync.verify`，节点/整池范围）对目标主机执行标准下线：`systemctl disable --now npu-collector`、`docker update --restart=no root-workspace`、`docker stop root-workspace`；失败则回执 `FAILED`、不推进 `applied_rev`，删除继续被 `RESOURCE_NOT_DRAINED` 拦截。`RESUME` 尽力反向恢复。仅观测池同样提供「排空删除」。
      - 页面待 Worker 回执生效后展示黄色「排空中」标签，并同时提供「恢复」（取消排空）和「删除」（第二步）入口。
    - **退出排空 `RESUME`**：对处于 `cluster_drain_targets` 的目标执行 `RESUME`，在发布 `revision N+1` 恢复调度的同时删除其 `cluster_drain_targets` 记录（不解除既有隔离）。
    - **第二步 `DELETE_POOL / DELETE_NODE / DELETE_DEVICE_GROUP`（强门禁）**：

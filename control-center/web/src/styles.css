@@ -395,6 +395,7 @@ th[aria-sort] .column-sort, th[aria-sort] .column-sort svg, .column-sort:hover {
 .revision-updated { margin-left: auto; color: var(--muted); font-size: 13px; }
 .cluster-table { min-width: 720px; }
 .cluster-table td { padding-block: 7px; }
+.cluster-table :is(th, td) { padding-inline: 12px; }
 .resource-status { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .resource-status .tag { margin: 0; }
 .cluster-table .resource-status { column-gap: 8px; }
