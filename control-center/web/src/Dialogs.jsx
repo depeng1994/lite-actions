@@ -337,7 +337,8 @@ export function buildScopedOperation(op, target, extra = {}) {
 }
 
 export function buildClusterOperation(target, action) {
-  const devices = target.group?.match(/\d+/g)?.map(Number);
+  const [lo, hi = lo] = target.group?.match(/\d+/g)?.map(Number) ?? [];
+  const devices = lo == null ? undefined : Array.from({length: hi - lo + 1}, (_, i) => lo + i);
   const scope = target.group ? "device_group" : target.node ? "node" : "pool";
   if (action === "暂停" || action === "恢复") {
     return {op: action === "暂停" ? "PAUSE" : "RESUME", scope, pool: target.pool, ...(target.node ? {host_id: target.node} : {}), ...(devices ? {devices} : {})};
