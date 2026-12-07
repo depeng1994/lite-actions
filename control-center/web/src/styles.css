@@ -502,6 +502,7 @@ th[aria-sort] .column-sort, th[aria-sort] .column-sort svg, .column-sort:hover {
   .queue-heading .text-button { font-size: 13px; }
 }
 
-.note-cell { min-width: 140px; max-width: 260px; cursor: text; }
-.note-text { white-space: pre-wrap; overflow-wrap: anywhere; }
-.note-input { width: 100%; box-sizing: border-box; font: inherit; padding: 3px 6px; border: 1px solid var(--accent); border-radius: 4px; background: var(--surface, #fff); color: inherit; }
+.cluster-table .note-cell { max-width: 220px; cursor: text; white-space: pre-wrap; overflow-wrap: anywhere; }
+.note-input { width: 100%; box-sizing: border-box; font: inherit; }
+.nowrap { white-space: nowrap; }
+.cluster-table .cluster-actions { flex-wrap: nowrap; }

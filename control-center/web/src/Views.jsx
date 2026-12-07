@@ -749,30 +749,19 @@ function poolQrunDisplay(poolPolicy, members) {
   return `${effectiveText}（${ruleText}）${poolPolicy && !allSynced ? " · 同步中…" : ""}`;
 }
 
-export const clusterNoteKey = (target) => JSON.stringify([target.pool, target.node || "", target.group || ""]);
+const clusterNoteKey = (target) => JSON.stringify([target.pool, target.node || "", target.group || ""]);
 
-function NoteCell({ target, note, saveNote }) {
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState("");
-  const [saving, setSaving] = useState(false);
-  const begin = () => { setDraft(note || ""); setEditing(true); };
+function NoteCell({ target, note = "", saveNote }) {
+  const [draft, setDraft] = useState(null);
   const commit = async () => {
-    if (saving) return;
-    if (draft.trim() === (note || "")) { setEditing(false); return; }
-    setSaving(true);
-    const ok = await saveNote(target, draft.trim());
-    setSaving(false);
-    if (ok) setEditing(false);
+    const value = draft.trim();
+    if (value === note || await saveNote(target, value)) setDraft(null);
   };
-  return <td className="note-cell" onDoubleClick={editing ? undefined : begin} title={editing ? undefined : "双击编辑备注"}>
-    {editing
-      ? <input className="note-input" autoFocus maxLength={200} value={draft} disabled={saving} aria-label="备注"
+  return <td className="note-cell" title="双击编辑备注" onDoubleClick={() => setDraft(note)}>
+    {draft === null ? note || <span className="subtle">—</span>
+      : <input className="note-input" autoFocus maxLength={200} value={draft} aria-label="备注"
           onChange={(event) => setDraft(event.target.value)} onBlur={commit}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") event.currentTarget.blur();
-            if (event.key === "Escape") { setDraft(note || ""); setEditing(false); }
-          }} />
-      : note ? <span className="note-text">{note}</span> : <span className="subtle note-empty">—</span>}
+          onKeyDown={(event) => { if (event.key === "Escape") setDraft(note); if (event.key === "Enter" || event.key === "Escape") event.currentTarget.blur(); }} />}
   </td>;
 }
 
@@ -797,7 +786,7 @@ function ClusterRow({ target, status, nodes, config, canManage, open, showResour
     </button></td>
     {canManage && <NoteCell target={target} note={config.notes?.[clusterNoteKey(target)]} saveNote={saveClusterNote} />}
     <td>{node ? <span className="mono">{displayNodeHost(node)}</span> : <span className="subtle">—</span>}</td>
-    <td>{group ? `${groupCardCount(node, group)} 卡` : node ? `${node.cards} 卡 · ${node.groups.length} 组` : `${nodes.length} 节点 · ${nodes.reduce((sum, member) => sum + member.cards, 0)} 卡`}</td>
+    <td className="nowrap">{group ? `${groupCardCount(node, group)} 卡` : node ? `${node.cards} 卡 · ${node.groups.length} 组` : `${nodes.length} 节点 · ${nodes.reduce((sum, member) => sum + member.cards, 0)} 卡`}</td>
     <td>
       <ResourceStatus health={health} configStatus={status} quarantined={quarantined} node={node} group={group} observeOnly={observeOnly}>
         {qrunSummary && <small className="subtle">qrun 超时: {qrunSummary}</small>}

@@ -500,18 +500,9 @@ export function App() {
     }
   };
 
-  const saveClusterNote = async (target, note) => {
-    if (!canManage || dataMode !== "live") return false;
-    try {
-      await clusterSetNote(target, note);
-      applySnapshot(await loadControlCenter(access));
-      refreshAudits();
-      return true;
-    } catch (error) {
-      notify(error.message);
-      return false;
-    }
-  };
+  const saveClusterNote = (target, note) => clusterSetNote(target, note)
+    .then(() => loadControlCenter(access)).then((snapshot) => { applySnapshot(snapshot); refreshAudits(); return true; })
+    .catch((error) => { notify(error.message); return false; });
 
   const rollbackCluster = async (targetRevision) => {
     if (!canManage || dataMode !== "live" || config.pending || targetRevision === config.desired) return;

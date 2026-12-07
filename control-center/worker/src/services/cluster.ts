@@ -548,6 +548,7 @@ export async function cluster(context: Context) {
       FROM pools_configs ORDER BY revision DESC LIMIT 50`),
       db.prepare("SELECT target_key,note FROM cluster_resource_notes")] : []),
   ]);
+  const notes = Object.fromEntries(((results[8]?.results ?? []) as {target_key: string; note: string}[]).map(row => [row.target_key, row.note]));
   const revision = results[0].results?.[0] as Revision | undefined;
   const allPools = JSON.parse(revision?.config_json ?? "{}") as Pools;
   const pools = Object.fromEntries(Object.entries(allPools).filter(([, pool]) => isPoolVisible(pool, context.principal)));
@@ -714,39 +715,30 @@ export async function cluster(context: Context) {
         ...(context.principal ? {error_msg: command?.error_msg ?? null} : {}),
       };
     }), ...(history ? {history} : {}),
-    ...(context.principal ? {notes: Object.fromEntries(((results[8]?.results ?? []) as {target_key: string; note: string}[])
-      .map(row => [row.target_key, row.note]))} : {}),
+    ...(context.principal ? {notes} : {}),
   };
 }
 
-const NOTE_MAX = 200;
-
-/** Admin-only: set (or clear with an empty string) the remark of one pool / node / device group. */
+/** Admin-only: set (or clear with an empty note) the remark of one pool / node / device group. */
 export async function setClusterNote(context: Context, input: Record<string, unknown>) {
-  const text = (value: unknown, name: string, max: number) => {
-    if (value === undefined || value === null || value === "") return "";
-    if (typeof value !== "string" || value.length > max) invalid(name);
-    return value as string;
-  };
-  const pool = text(input.pool, "pool", 100);
-  const host = text(input.host_id, "host_id", 200);
-  const group = text(input.group, "group", 100);
-  const note = text(input.note, "note", NOTE_MAX).trim();
+  const optional = (value: unknown, field: string, max: number) => value ? string(value, field, max) : "";
+  const pool = string(input.pool, "pool", 64, POOL);
+  const host = optional(input.host_id, "host_id", 21);
+  const group = optional(input.group, "group", 32);
+  const note = optional(input.note, "note", 600).trim();
   if (!pool || (group && !host)) invalid("target");
-  const current = await context.env.DB.prepare("SELECT config_json FROM pools_configs ORDER BY revision DESC LIMIT 1")
-    .first<string>("config_json");
-  const target = (JSON.parse(current ?? "{}") as Pools)[pool];
+  const config = JSON.parse(await context.env.DB.prepare("SELECT config_json FROM pools_configs ORDER BY revision DESC LIMIT 1")
+    .first<string>("config_json") ?? "{}") as Pools;
+  const target = Object.hasOwn(config, pool) ? config[pool] : undefined;
   if (!target || !isPoolVisible(target, context.principal) || (host && !target.nodes.some(node => node.host_id === host))) {
     throw new HttpError(404, "TARGET_NOT_FOUND");
   }
   const key = JSON.stringify([pool, host, group]);
-  await context.env.DB.batch([
-    note
-      ? context.env.DB.prepare(`INSERT INTO cluster_resource_notes(target_key,note,updated_by,updated_at) VALUES (?,?,?,?)
-          ON CONFLICT(target_key) DO UPDATE SET note=excluded.note,updated_by=excluded.updated_by,updated_at=excluded.updated_at`)
-        .bind(key, note, context.principal!.username, context.now)
-      : context.env.DB.prepare("DELETE FROM cluster_resource_notes WHERE target_key=?").bind(key),
-    await auditStatement(context, "CLUSTER_NOTE_SET", "configuration", key, {summary: {pool, host_id: host || null, group: group || null, note}}),
+  const db = context.env.DB;
+  await db.batch([
+    note ? db.prepare("REPLACE INTO cluster_resource_notes(target_key,note) VALUES (?,?)").bind(key, note)
+      : db.prepare("DELETE FROM cluster_resource_notes WHERE target_key=?").bind(key),
+    await auditStatement(context, "CLUSTER_NOTE_SET", "configuration", key, {summary: {note}}),
   ]);
-  return {target_key: key, note};
+  return {note};
 }

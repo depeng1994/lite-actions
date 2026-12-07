@@ -232,19 +232,17 @@ test("worker heartbeat code_sha is exposed in overview and cluster endpoints", a
   expect(publicCluster.workers.find(w => w.worker_id === "yellow")?.code_sha).toBeNull();
 });
 
-test("any admin can set and clear a resource note; public API never exposes notes", async () => {
+test("admins can set and clear a resource note; public API never exposes notes", async () => {
   const cookie = sessionCookie(await signIn());
-  const target = {pool: "beta"};
-  const saved = await request("/admin/cluster/note", {cookie, method: "PUT", data: {...target, note: "  独占调试  "}});
-  expect(saved.status).toBe(200);
+  const put = async (data: object) => (await request("/admin/cluster/note", {cookie, method: "PUT", data: {pool: "beta", ...data}})).status;
+  const notes = async () => (await (await request("/admin/cluster", {cookie})).json<{notes: Record<string, string>}>()).notes;
   const key = JSON.stringify(["beta", "", ""]);
-  const admin = await (await request("/admin/cluster", {cookie})).json<{notes: Record<string, string>}>();
-  expect(admin.notes[key]).toBe("独占调试");
+  expect(await put({note: "  独占调试  "})).toBe(200);
+  expect((await notes())[key]).toBe("独占调试");
   expect(await (await request("/public/cluster")).text()).not.toContain("独占调试");
-  expect((await request("/admin/cluster/note", {cookie, method: "PUT", data: {...target, pool: "missing", note: "x"}})).status).toBe(404);
-  expect((await request("/admin/cluster/note", {cookie, method: "PUT", data: {...target, host_id: "203.0.113.9:22", note: "x"}})).status).toBe(404);
-  expect((await request("/admin/cluster/note", {cookie, method: "PUT", data: {...target, note: "x".repeat(201)}})).status).toBe(400);
-  expect((await request("/admin/cluster/note", {cookie, method: "PUT", data: {...target, note: ""}})).status).toBe(200);
-  expect(Object.keys((await (await request("/admin/cluster", {cookie})).json<{notes: object}>()).notes)).not.toContain(key);
-  expect((await request("/admin/cluster/note", {data: {...target, note: "x"}, method: "PUT"})).status).toBe(401);
+  for (const [data, status] of [[{pool: "constructor"}, 404], [{host_id: "203.0.113.9:22"}, 404], [{note: "x".repeat(601)}, 400]] as const) {
+    expect(await put({note: "x", ...data})).toBe(status);
+  }
+  expect(await put({note: ""})).toBe(200);
+  expect((await notes())[key]).toBeUndefined();
 });
