@@ -3,6 +3,7 @@
 import hashlib
 import json
 import unittest
+from unittest import mock
 
 from ci_core import config, idle_probe, pools_sync, scheduler
 
@@ -90,6 +91,34 @@ class TestObserveOnlyPool(unittest.TestCase):
             "blue", workers, {}, envelope, {"revision": 2, "sha256": sha}
         )
         self.assertNotIn("unavailable_nodes", verified)
+
+    def test_drain_retires_target_host_and_failure_blocks_apply(self):
+        workers = {"blue": {"enabled": True}}
+        pools = _observe_only_pools()
+        pools["a5-private-blue"]["nodes"][0]["host_ssh"] = "a5-291-host"
+        raw = json.dumps(pools, ensure_ascii=False, separators=(",", ":"))
+        sha = hashlib.sha256(raw.encode()).hexdigest()
+        envelope = {"revision": 3, "sha256": sha, "config": pools, "config_json": raw}
+        host = "123.60.114.238:10291"
+
+        def drain(scope, action="DRAIN"):
+            target = json.dumps(["blue", scope, "a5-private-blue", host, None])
+            command = {"revision": 3, "sha256": sha, "drain_action": action}
+            pools_sync.verify(
+                "blue", workers, {}, envelope, command | {"drain_target": target}
+            )
+
+        with mock.patch.object(pools_sync.transport, "run") as run:
+            drain("device_group")
+            run.assert_not_called()
+            drain("node")
+            run.assert_called_once_with(
+                "a5-291-host", pools_sync.HOST_ACTIONS["DRAIN"], timeout=120
+            )
+            run.side_effect = RuntimeError("exit=255")
+            drain("node", "RESUME")
+            with self.assertRaisesRegex(ValueError, "HOST_ACTION_FAILED: " + host):
+                drain("node")
 
 
 if __name__ == "__main__":

@@ -93,8 +93,6 @@ test("quarantine blocks deletion in preview/publish and drain computes cancel ke
   await db.prepare(`INSERT INTO workers(worker_id,instance_id,applied_rev,code_sha,health_ok,active_count,queued_count,last_heartbeat_at,last_egress_used,updated_at)
     VALUES('blue','drain001',?, '',1,0,0,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET applied_rev=excluded.applied_rev`)
     .bind(drained.revision, 1, 0, 1).run();
-  // 排空发布同时下发 RETIRE_HOST；这里直接把主机下线回执置为 APPLIED，聚焦删除门禁本身。
-  await db.prepare("UPDATE host_retire_states SET status='APPLIED' WHERE host_id=?").bind(host).run();
   const pre = await (await request("/admin/cluster/preview", {cookie, data: {...payload, base_revision: drained.revision}})).json<ClusterPreview>();
   expect(pre.blocking_reasons ?? []).not.toContain("RESOURCE_NOT_DRAINED");
   const deletion = await (await request("/admin/cluster/publish", {cookie,
@@ -233,92 +231,3 @@ test("worker heartbeat code_sha is exposed in overview and cluster endpoints", a
   expect(publicCluster.workers.find(w => w.worker_id === "blue")?.code_sha).toBe(blueSha);
   expect(publicCluster.workers.find(w => w.worker_id === "yellow")?.code_sha).toBeNull();
 });
-
-test("observe-only drains enqueue a host retire command and delete waits for its receipt", async () => {
-  const cookie = sessionCookie(await signIn());
-  const now = Math.floor(Date.now() / 1000);
-  const blueToken = "worker-blue-retire-token";
-  const workerEnv = {...bindings, WORKER_BLUE_KEY_HASH: await hmac("test-pepper", blueToken)};
-  const headers = {Authorization: `Bearer ${blueToken}`};
-  const retireHost = "198.51.100.20:10290";
-  const rev0 = await db.prepare("SELECT MAX(revision) AS r FROM pools_configs").first<number>("r");
-  const addPool = {base_revision: rev0, operation: {op: "ADD_POOL", pool: "gamma", value: {
-    owner: "blue", type: "ascend-a5", enabled: false, observe_only: true, process_indexing: "card",
-    nodes: [{host_id: retireHost, ssh: "a5-290", node_ip: "198.51.100.20", network_interface: "eth0",
-      machine_fingerprint: "e".repeat(64), device_ids: [0, 1], allocation_groups: [{devices: [0, 1], verified: true}]}],
-  }}};
-  const added = await (await request("/admin/cluster/preview", {cookie, data: addPool})).json<ClusterPreview>();
-  const published = await (await request("/admin/cluster/publish", {cookie, data: {...addPool, preview_hash: added.preview_hash}})).json<ClusterSync>();
-
-  const drain = {base_revision: published.revision, operation: {op: "DRAIN", scope: "node", pool: "gamma", host_id: retireHost}};
-  const drainPreview = await (await request("/admin/cluster/preview", {cookie, data: drain})).json<ClusterPreview>();
-  expect(drainPreview.retire_hosts).toEqual([retireHost]);
-  const drained = await (await request("/admin/cluster/publish", {cookie, data: {...drain, preview_hash: drainPreview.preview_hash}})).json<ClusterSync>();
-  expect(drained.command_ids).toHaveLength(2);
-
-  const retireCommand = await db.prepare("SELECT cmd_id,payload_json FROM commands WHERE cmd_type='RETIRE_HOST' AND worker_id='blue' ORDER BY ordinal DESC")
-    .first<{cmd_id: string; payload_json: string}>();
-  expect(JSON.parse(retireCommand!.payload_json)).toMatchObject({
-    action: "retire", pool: "gamma", host_id: retireHost, revision: drained.revision,
-    hosts: [{host_id: retireHost, ssh: "a5-290"}],
-  });
-  expect(await db.prepare("SELECT status FROM host_retire_states WHERE host_id=?").bind(retireHost).first<string>("status")).toBe("PENDING");
-  const syncCommand = await db.prepare("SELECT cmd_id FROM commands WHERE cmd_type='SYNC_CONFIG' AND worker_id='blue' ORDER BY ordinal DESC")
-    .first<string>("cmd_id");
-  for (const status of ["ACKED", "APPLIED"]) {
-    expect((await request("/worker/command-receipts", {headers,
-      data: {cmd_id: syncCommand, status, rev: drained.revision, ts: now}}, workerEnv)).status).toBe(200);
-  }
-
-  const remove = {base_revision: drained.revision, operation: {op: "DELETE_NODE", pool: "gamma", host_id: retireHost}};
-  const pendingPreview = await (await request("/admin/cluster/preview", {cookie, data: remove})).json<ClusterPreview>();
-  expect(pendingPreview.blocking_reasons).toContain("HOST_RETIRE_PENDING");
-  expect((await request("/admin/cluster/publish", {cookie, data: {...remove, preview_hash: pendingPreview.preview_hash}})).status).toBe(409);
-
-  expect((await request("/worker/command-receipts", {headers, data: {cmd_id: retireCommand!.cmd_id, status: "ACKED", ts: now}}, workerEnv)).status).toBe(200);
-  expect((await request("/worker/command-receipts", {headers, data: {cmd_id: retireCommand!.cmd_id, status: "APPLIED",
-    hosts: [{h: retireHost, st: "APPLIED"}], ts: now}}, workerEnv)).status).toBe(200);
-  expect(await db.prepare("SELECT status FROM host_retire_states WHERE host_id=?").bind(retireHost).first<string>("status")).toBe("APPLIED");
-
-  const readyPreview = await (await request("/admin/cluster/preview", {cookie, data: remove})).json<ClusterPreview>();
-  expect(readyPreview.blocking_reasons ?? []).toEqual([]);
-  const removed = await (await request("/admin/cluster/publish", {cookie, data: {...remove, preview_hash: readyPreview.preview_hash}})).json<ClusterSync>();
-  const stored = JSON.parse((await db.prepare("SELECT config_json FROM pools_configs WHERE revision=?").bind(removed.revision).first<string>("config_json"))!);
-  expect(stored.gamma.nodes).toHaveLength(0);
-  expect(await db.prepare("SELECT count(*) AS n FROM host_retire_states WHERE host_id=?").bind(retireHost).first("n")).toBe(0);
-});
-
-test("failed host retire receipts block deletion until a later drain is retried", async () => {
-  const cookie = sessionCookie(await signIn());
-  const now = Math.floor(Date.now() / 1000);
-  const blueToken = "worker-blue-retire-failed-token";
-  const workerEnv = {...bindings, WORKER_BLUE_KEY_HASH: await hmac("test-pepper", blueToken)};
-  const headers = {Authorization: `Bearer ${blueToken}`};
-  const retireHost = "198.51.100.21:10291";
-  const rev0 = await db.prepare("SELECT MAX(revision) AS r FROM pools_configs").first<number>("r");
-  const addPool = {base_revision: rev0, operation: {op: "ADD_POOL", pool: "delta", value: {
-    owner: "blue", type: "ascend-a5", enabled: false, observe_only: true, process_indexing: "card",
-    nodes: [{host_id: retireHost, ssh: "a5-291", node_ip: "198.51.100.21", network_interface: "eth0",
-      machine_fingerprint: "f".repeat(64), device_ids: [0, 1], allocation_groups: [{devices: [0, 1], verified: true}]}],
-  }}};
-  const added = await (await request("/admin/cluster/preview", {cookie, data: addPool})).json<ClusterPreview>();
-  const published = await (await request("/admin/cluster/publish", {cookie, data: {...addPool, preview_hash: added.preview_hash}})).json<ClusterSync>();
-  const drain = {base_revision: published.revision, operation: {op: "DRAIN", scope: "node", pool: "delta", host_id: retireHost}};
-  const drainPreview = await (await request("/admin/cluster/preview", {cookie, data: drain})).json<ClusterPreview>();
-  const drained = await (await request("/admin/cluster/publish", {cookie, data: {...drain, preview_hash: drainPreview.preview_hash}})).json<ClusterSync>();
-  const syncCommand = await db.prepare("SELECT cmd_id FROM commands WHERE cmd_type='SYNC_CONFIG' AND worker_id='blue' ORDER BY ordinal DESC")
-    .first<string>("cmd_id");
-  for (const status of ["ACKED", "APPLIED"]) {
-    await request("/worker/command-receipts", {headers, data: {cmd_id: syncCommand, status, rev: drained.revision, ts: now}}, workerEnv);
-  }
-  const retireCommand = await db.prepare("SELECT cmd_id FROM commands WHERE cmd_type='RETIRE_HOST' AND worker_id='blue' ORDER BY ordinal DESC")
-    .first<string>("cmd_id");
-  await request("/worker/command-receipts", {headers, data: {cmd_id: retireCommand, status: "ACKED", ts: now}}, workerEnv);
-  await request("/worker/command-receipts", {headers, data: {cmd_id: retireCommand, status: "FAILED",
-    hosts: [{h: retireHost, st: "FAILED", err: "Permission denied"}], err: "Permission denied", ts: now}}, workerEnv);
-  expect(await db.prepare("SELECT status FROM host_retire_states WHERE host_id=?").bind(retireHost).first<string>("status")).toBe("FAILED");
-  const remove = {base_revision: drained.revision, operation: {op: "DELETE_NODE", pool: "delta", host_id: retireHost}};
-  const blocked = await (await request("/admin/cluster/preview", {cookie, data: remove})).json<ClusterPreview>();
-  expect(blocked.blocking_reasons).toContain("HOST_RETIRE_FAILED");
-});
-

@@ -653,13 +653,6 @@ export function ResourceStatus({ health, configStatus, node, group, quarantined 
 
 const QRUN_ONLY_TOOLTIP = "此场景下面会每10秒自动kill非Qrun拉起的进程，可以点击暂停和开始";
 
-export function hostRetireLabel(state) {
-  if (!state) return null;
-  if (state.status === "APPLIED") return { tone: "teal", label: "主机已下线" };
-  if (state.status === "FAILED") return { tone: "red", label: "主机下线失败" };
-  return { tone: "amber", label: "主机下线中" };
-}
-
 export function formatClusterOperationDetail(op) {
   if (!op?.op || !op.pool) return "";
   const target = `${op.pool}${op.host_id ? ` / ${op.host_id}` : " · 整池"}`;
@@ -779,7 +772,6 @@ function ClusterRow({ target, status, nodes, config, canManage, open, showResour
     <td>{group ? `${groupCardCount(node, group)} 卡` : node ? `${node.cards} 卡 · ${node.groups.length} 组` : `${nodes.length} 节点 · ${nodes.reduce((sum, member) => sum + member.cards, 0)} 卡`}</td>
     <td>
       <ResourceStatus health={health} configStatus={status} quarantined={quarantined} node={node} group={group} observeOnly={observeOnly}>
-        {(() => { const retire = hostRetireLabel(node?.hostRetire); return retire ? <Tag tone={retire.tone}>{retire.label}</Tag> : null; })()}
         {qrunSummary && <small className="subtle">qrun 超时: {qrunSummary}</small>}
         {showNodeQrun && qrunOnlyState && <small className="subtle" title={QRUN_ONLY_TOOLTIP}>qrun only: {qrunOnlyState.summary}</small>}
       </ResourceStatus>

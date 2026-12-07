@@ -459,8 +459,6 @@ class Router:
                 elif entry["cmd_type"] == "SYNC_CONFIG":
                     if not self.sync_pools(entry):
                         break
-                elif entry["cmd_type"] == "RETIRE_HOST":
-                    self.retire_hosts(entry)
                 else:
                     self.control.complete(command, "FAILED", err="UNSUPPORTED_COMMAND")
             except Exception as exc:
@@ -475,24 +473,6 @@ class Router:
                     "FAILED",
                     err=str(exc) if isinstance(exc, ValueError) else type(exc).__name__,
                 )
-
-    def retire_hosts(self, entry):
-        """排空即下线：在目标主机执行标准下线/恢复动作并回执。"""
-
-        from ci_core import host_retire
-
-        payload = entry.get("payload") or {}
-        action = payload.get("action", "retire")
-        result = host_retire.execute(action, payload.get("hosts") or [])
-        failed = [row for row in result["hosts"] if row["st"] != "APPLIED"]
-        extra = {}
-        if result["st"] != "APPLIED" and failed:
-            extra["err"] = ",".join(
-                row["h"] + ":" + str(row.get("err") or "FAILED") for row in failed
-            )[:200]
-        self.control.complete(
-            entry["cmd_id"], result["st"], hosts=result["hosts"], **extra
-        )
 
     def sync_pools(self, entry):
         from ci_core.control_client import ACTIVE, write_json

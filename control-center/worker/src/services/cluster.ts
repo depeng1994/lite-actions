@@ -4,7 +4,6 @@ import {auditStatement} from "./audit";
 import {pepper} from "./auth";
 import {aggregateHealth, type GroupRow, groups, isPoolVisible, overlaps, type Pool, type PoolGroup, type PoolNode, type Pools, projectDevice, type RawAllocation, type WorkerRow} from "./deviceState";
 import {hmac, safeHashEqual, sha256} from "../utils/crypto";
-import type {SqlStatement} from "../storage/sqlStore";
 import {nodeIdentity} from "../utils/mask";
 import {array, devices, hostId, integer, invalid, member, object, POOL, string} from "../utils/validate";
 
@@ -30,7 +29,6 @@ function configGroups(pools: Pools): ImpactGroup[] {
   })));
 }
 
-type RetireHost = {host_id: string; ssh: string};
 type DrainTarget = {
   worker_id: WorkerId;
   scope: "pool" | "node" | "device_group";
@@ -38,7 +36,6 @@ type DrainTarget = {
   host_id: string | null;
   devices: number[] | null;
   target_key: string;
-  hosts: RetireHost[];
 };
 
 function drainTarget(pools: Pools, input: Record<string, unknown>): DrainTarget {
@@ -51,10 +48,7 @@ function drainTarget(pools: Pools, input: Record<string, unknown>): DrainTarget 
   const host_id = scope === "pool" ? null : hostId(input.host_id);
   const devicesValue = scope === "device_group" ? devices(input.devices) : null;
   const target_key = JSON.stringify([pool.owner, scope, pool_name, host_id, devicesValue]);
-  // 只有整机（或整池）下线才停主机：删单个设备组时同机其他设备组仍在服役。
-  const hosts = scope === "device_group" ? [] : (host_id ? pool.nodes.filter(item => item.host_id === host_id) : pool.nodes)
-    .map(item => ({host_id: item.host_id, ssh: String(item.ssh || item.host_id)}));
-  return {worker_id: pool.owner, scope, pool_name, host_id, devices: devicesValue, target_key, hosts};
+  return {worker_id: pool.owner, scope, pool_name, host_id, devices: devicesValue, target_key};
 }
 
 function paused(value: Record<string, unknown>) {
@@ -423,13 +417,6 @@ async function plan(context: Context, input: Record<string, unknown>, rollback =
       .bind(target.worker_id).first<number>("applied_rev");
     if (!drainRow || (applied ?? 0) < drainRow.revision) blocking_reasons.push("RESOURCE_NOT_DRAINED");
     if (active_leases.length) blocking_reasons.push("ACTIVE_LEASES_REMAINING");
-    if (target.hosts.length) {
-      const states = await db.prepare("SELECT host_id,status FROM host_retire_states").all<{host_id: string; status: string}>();
-      const known = new Map((states.results ?? []).map(row => [row.host_id, row.status]));
-      const statuses = target.hosts.map(host => known.get(host.host_id) ?? "PENDING");
-      if (statuses.includes("FAILED")) blocking_reasons.push("HOST_RETIRE_FAILED");
-      else if (statuses.some(status => status !== "APPLIED")) blocking_reasons.push("HOST_RETIRE_PENDING");
-    }
     const targetGroups = configGroups(old).filter(group => group.pool_name === target.pool_name);
     const targetIndexes = target.scope === "pool" ? null : targetGroups.flatMap((group, index) => {
       if (target.scope === "node" && group.host_id === target.host_id) return [index];
@@ -471,8 +458,7 @@ async function plan(context: Context, input: Record<string, unknown>, rollback =
   const config_json = JSON.stringify(next);
   if (new TextEncoder().encode(config_json).length > 120000) invalid("configuration too large");
   const sha = await sha256(config_json);
-  const retire_hosts = target ? target.hosts.map(host => host.host_id) : [];
-  const edit = {base_revision, affected_groups, affected_combinations, active_leases, drain_cancel_tasks, retire_hosts};
+  const edit = {base_revision, affected_groups, affected_combinations, active_leases, drain_cancel_tasks};
   const preview_hash = await hmac(pepper(context), JSON.stringify([sha, edit]));
   const zones = ZONES.filter(zone => {
     if (isDrain && target?.worker_id === zone) return true;
@@ -502,32 +488,6 @@ async function publish(context: Context, edit: Edit) {
     : target && (edit.drainAction === "RESUME" || edit.drainAction === "DELETE")
       ? db.prepare("DELETE FROM cluster_drain_targets WHERE target_key=?").bind(target.target_key)
       : null;
-  // 排空即下线：把「停自动拉起 + 停 root-workspace」交给主机侧的 Worker 执行，
-  // 恢复调度时反向复活主机；DELETE 阶段要求这些动作已 APPLIED（见 plan() 门禁）。
-  const retireCommandId = target && target.hosts.length && (edit.drainAction === "DRAIN" || edit.drainAction === "RESUME")
-    ? "cmd_" + crypto.randomUUID() : null;
-  const retireMutations: SqlStatement[] = [];
-  if (target && retireCommandId) {
-    retireMutations.push(db.prepare(`INSERT INTO commands(cmd_id,worker_id,cmd_type,payload_json,status,created_by,created_at)
-      VALUES(?,?,'RETIRE_HOST',?,'PENDING',?,?)`).bind(retireCommandId, target.worker_id, JSON.stringify({
-      action: edit.drainAction === "DRAIN" ? "retire" : "revive",
-      revision, pool: target.pool_name, scope: target.scope, host_id: target.host_id,
-      devices: target.devices, target_key: target.target_key, hosts: target.hosts,
-    }), actor, context.now));
-    for (const host of target.hosts) {
-      retireMutations.push(edit.drainAction === "DRAIN"
-        ? db.prepare(`INSERT INTO host_retire_states(host_id,worker_id,pool_name,cmd_id,status,detail_json,requested_by,requested_at,updated_at)
-            VALUES(?,?,?,?,'PENDING',NULL,?,?,?)
-            ON CONFLICT(host_id) DO UPDATE SET worker_id=excluded.worker_id,pool_name=excluded.pool_name,cmd_id=excluded.cmd_id,
-              status='PENDING',detail_json=NULL,requested_by=excluded.requested_by,requested_at=excluded.requested_at,updated_at=excluded.updated_at`)
-          .bind(host.host_id, target.worker_id, target.pool_name, retireCommandId, actor, context.now, context.now)
-        : db.prepare("DELETE FROM host_retire_states WHERE host_id=?").bind(host.host_id));
-    }
-  } else if (target && edit.drainAction === "DELETE") {
-    for (const host of target.hosts) {
-      retireMutations.push(db.prepare("DELETE FROM host_retire_states WHERE host_id=?").bind(host.host_id));
-    }
-  }
   const diffSummary = {
     ...edit.preview,
     ...(edit.operationSummary ? {operation: edit.operationSummary} : {}),
@@ -542,7 +502,6 @@ async function publish(context: Context, edit: Edit) {
       JSON.stringify({revision, sha256: edit.sha, drain_action: edit.drainAction,
         drain_target: target?.target_key ?? null, drain_cancel_keys: edit.drain.get(zone) ?? []}), actor, context.now)),
     ...(drainMutation ? [drainMutation] : []),
-    ...retireMutations,
     await auditStatement(context, edit.rollbackFrom ? "ROLLBACK_CLUSTER" : "PUBLISH_CLUSTER", "configuration", String(revision),
       {
         summary: {
@@ -557,7 +516,7 @@ async function publish(context: Context, edit: Edit) {
     throw error;
   });
   if (status[0].meta.changes !== 1) throw new HttpError(409, "REVISION_CONFLICT");
-  return {revision, sha256: edit.sha, command_ids: [...command_ids, ...(retireCommandId ? [retireCommandId] : [])]};
+  return {revision, sha256: edit.sha, command_ids};
 }
 
 export async function clusterEdit(context: Context, input: Record<string, unknown>, mode: "preview" | "publish" | "rollback") {
@@ -587,7 +546,6 @@ export async function cluster(context: Context) {
     db.prepare("SELECT pool_name,host_id,qrun_effective_timeout_sec,qrun_policy_json,qrun_only,reported_at FROM host_runtime_states"),
     ...(context.principal ? [db.prepare(`SELECT revision,sha256,created_at,created_by,rollback_from_rev,diff_summary_json
       FROM pools_configs ORDER BY revision DESC LIMIT 50`)] : []),
-    ...(context.principal ? [db.prepare("SELECT host_id,status,detail_json,updated_at FROM host_retire_states")] : []),
   ]);
   const revision = results[0].results?.[0] as Revision | undefined;
   const allPools = JSON.parse(revision?.config_json ?? "{}") as Pools;
@@ -616,14 +574,6 @@ export async function cluster(context: Context) {
     }];
   }));
   const probeMap = new Map(observations.map(row => [JSON.stringify([row.worker_id, row.pool_name, row.host_id, row.devices_json]), row]));
-  const retireRows = (results[8]?.results ?? []) as Array<{host_id: string; status: string; detail_json: string | null; updated_at: number}>;
-  const retireMap = new Map(retireRows.map(row => {
-    let detail: unknown = null;
-    if (row.detail_json) {
-      try { detail = JSON.parse(row.detail_json); } catch { detail = null; }
-    }
-    return [row.host_id, {status: row.status, updated_at: row.updated_at ?? null, detail}];
-  }));
 
   const isPoolDraining = (poolName: string) =>
     drains.some(row => row.scope === "pool" && row.pool_name === poolName);
@@ -674,7 +624,6 @@ export async function cluster(context: Context) {
             qrun_policy: node.qrun_policy ?? null,
             qrun_only: node.qrun_only ?? null,
             ...(qrunRuntime ? {qrun_runtime: qrunRuntime} : {}),
-            host_retire: retireMap.get(node.host_id) ?? null,
             allocation_groups,
           };
         });
