@@ -138,6 +138,8 @@ export function formatAllocation(item, detail = null, nodes = []) {
   return entries.map(({ host, group }) => (group ? `${host} ${group}` : host)).join("、");
 }
 
+export const clusterNoteKey = (target) => JSON.stringify([target.pool, target.node || "", target.group || ""]);
+
 export function targetFor(node, group) {
   const hostId = node.hostId || node.host_id || (node.ip && node.port ? `${node.ip}:${node.port}` : node.id);
   const labelHost = displayNodeHost(node);

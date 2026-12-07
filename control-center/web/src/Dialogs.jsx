@@ -1,6 +1,6 @@
 import { ArrowRight, ArrowSquareOut, ArrowUp, Check, Copy, Pause, ShieldCheck, StopCircle, Warning } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
-import { allocationEntries, clock, dateFormatter, dateTimeSecondFormatter, displayNodeHost, flagFor, impactOf, plannedTime, runs, workflowKey } from "./formal-data.js";
+import { allocationEntries, clock, clusterNoteKey, dateFormatter, dateTimeSecondFormatter, displayNodeHost, flagFor, impactOf, plannedTime, runs, workflowKey } from "./formal-data.js";
 import { Details, DialogActions, DialogClose, formatOccupantsTooltip, formatQrunOnlySummary, formatQrunPolicySummary, ResourceStatus, Status, Tag } from "./Views.jsx";
 import { lastSeenDateTime, resourceHealth } from "./resource-health.js";
 import { clusterPreview, getTaskDetail } from "./control-api.js";
@@ -425,7 +425,7 @@ export function ResourceDetail({ id, target, blockStart, cases, nodes, config, c
     status={status} close={close} action={action}>
     <TaskDetailColumn title="配置">
       <Details entries={[
-        ["节点地址", node && <code>{displayNodeHost(node)}</code>], ["设备 ID", target.group ?? node?.groups.join("、")],
+        ["备注", config.notes?.[clusterNoteKey(target)]],
         ...(observeOnly ? [["调度模式", "仅观测（不接受 Lite Actions 调度）"]] : []),
         ...(node?.observeOnly && (node.qrunRuntime || node.qrunPolicy)
           ? [["qrun-next 超时", formatQrunPolicySummary(node.qrunPolicy, node.qrunRuntime)]]
