@@ -1384,16 +1384,17 @@ lite-actions/
    - **第一步 `DRAIN`（预览 → 发布）**：
      - 管理员对 Pool / Node / DeviceGroup 发起 `POST /admin/cluster/preview` & `/publish`（`operation.op = "DRAIN"`）；
      - 预览返回受影响设备组、跨机组合、当前活动租约（`active_leases`）及**只能落在该目标上的排队用例**（`drain_cancel_tasks`）；
-     - 确认发布后在同事务内：① 发布 `revision N+1` 将目标置为暂停调度（Pool 写 `enabled: false`，节点/设备组写 `paused: true`）；② 写入 `cluster_drain_targets` 标记排空中；③ 下发 `SYNC_CONFIG`（带 `drain_cancel_keys` 使唯一依赖该目标的排队用例以 `CANCELLED` 结束并回报平台，活动租约继续沿用分配快照自然跑完）。
+     - 确认发布后在同事务内：① 发布 `revision N+1` 将目标置为暂停调度（Pool 写 `enabled: false`，节点/设备组写 `paused: true`）；② 写入 `cluster_drain_targets` 标记排空中；③ 下发 `SYNC_CONFIG`（带 `drain_cancel_keys` 使唯一依赖该目标的排队用例以 `CANCELLED` 结束并回报平台，活动租约继续沿用分配快照自然跑完）；④ 向所属 Worker 下发 `RETIRE_HOST`（`action: retire`），由 Worker 在目标主机执行标准下线：`docker update --restart=no root-workspace`（停 Root Workspace 自动拉起）、`systemctl disable --now npu-collector`（停 Qrun Only / NPU Collector 自动拉起）并把 qrun only 置 false、`docker stop root-workspace`，逐主机回执写入 `host_retire_states`；`RESUME` 反向下发 `action: revive` 恢复自动拉起并拉起容器。仅观测池与普通池走同一条链路。
      - 页面待 Worker 回执生效后展示黄色「排空中」标签，并同时提供「恢复」（取消排空）和「删除」（第二步）入口。
    - **退出排空 `RESUME`**：对处于 `cluster_drain_targets` 的目标执行 `RESUME`，在发布 `revision N+1` 恢复调度的同时删除其 `cluster_drain_targets` 记录（不解除既有隔离）。
    - **第二步 `DELETE_POOL / DELETE_NODE / DELETE_DEVICE_GROUP`（强门禁）**：
-     - `preview` 与 `publish` 严格检查 4 项前提，任一不满足则在预览返回 `blocking_reasons[]` 且发布返回 `409`：
+     - `preview` 与 `publish` 严格检查 5 项前提，任一不满足则在预览返回 `blocking_reasons[]` 且发布返回 `409`：
        1. 目标已存在于 `cluster_drain_targets` 且对应 Worker 已应用该排空版本（未排空返回 `409 RESOURCE_NOT_DRAINED`）；
-       2. 目标范围内 `active_leases.length === 0`（仍有活动租约返回 `409 ACTIVE_LEASES_REMAINING`）；
-       3. 目标范围内无剩余排队引用（`queue.length === 0`，否则返回 `409 QUEUED_TASKS_REMAINING`）；
-       4. 目标范围内无未解除隔离（`quarantined === 0`，否则返回 `409 NODE_QUARANTINED`，提示上主机运行 `reconcile.py`）。
-     - 4 项全部满足后发布 `revision N+2` 从配置中真正移除目标，清理对应 `cluster_drain_targets` 记录，并向 Worker 下发 `SYNC_CONFIG`；历史任务中的节点身份永久保留。
+       2. 目标主机的主机下线回执均为 `APPLIED`（未回执返回 `409 HOST_RETIRE_PENDING`，失败返回 `409 HOST_RETIRE_FAILED`，可重新排空重试）；
+       3. 目标范围内 `active_leases.length === 0`（仍有活动租约返回 `409 ACTIVE_LEASES_REMAINING`）；
+       4. 目标范围内无剩余排队引用（`queue.length === 0`，否则返回 `409 QUEUED_TASKS_REMAINING`）；
+       5. 目标范围内无未解除隔离（`quarantined === 0`，否则返回 `409 NODE_QUARANTINED`，提示上主机运行 `reconcile.py`）。
+     - 5 项全部满足后发布 `revision N+2` 从配置中真正移除目标，清理对应 `cluster_drain_targets` 与 `host_retire_states` 记录，并向 Worker 下发 `SYNC_CONFIG`；历史任务中的节点身份永久保留。
 
 #### 2. 改动文件与预计改动量
 

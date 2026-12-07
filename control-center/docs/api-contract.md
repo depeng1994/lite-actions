@@ -45,7 +45,7 @@
 | `GET /admin/workflow-priority-ops/:opId` | **v1.5 新增 (`REQ-17`)** | 分 Worker、Pool、任务类型返回 `SWAP_WORKFLOW` 受理/已应用/无变化/冲突/失败回执及受影响子用例新旧顺位。 |
 | `POST /admin/tasks/:taskUid/move-up` | 已移除 | 原 v1.1 case 级插队接口及 `MOVE_UP` 命令，已由 `/admin/workflows/move-up`（`SWAP_WORKFLOW`）替代并下线移除。 |
 | `GET /admin/commands/:cmdId` | 已落地 | 查询单条 Worker 命令状态及回执。 |
-| `POST /admin/cluster/preview` | v1.5 增强 (`REQ-18`) | `{base_revision, operation}` → `ClusterPreview`（差异、受影响组/跨机组合、排空取消用例、活动租约、`blocking_reasons[]`、`preview_hash`）。`operation.op` 支持 `PAUSE`、`RESUME`（同时支持退出排空态）、`DRAIN`（两步删除第一步：置暂停调度 + 标排空中 + 可选取消唯一依赖排队用例）、`ADD_POOL`/`ADD_NODE`/`ADD_DEVICE_GROUP`、`DELETE_POOL`/`DELETE_NODE`/`DELETE_DEVICE_GROUP`（两步删除第二步：强校验已排空且活动租约=0、排队引用=0、隔离=0，否则返回 `409 RESOURCE_NOT_DRAINED` / `NODE_QUARANTINED`）。 |
+| `POST /admin/cluster/preview` | v1.5 增强 (`REQ-18`) | `{base_revision, operation}` → `ClusterPreview`（差异、受影响组/跨机组合、排空取消用例、活动租约、`retire_hosts[]`、`blocking_reasons[]`、`preview_hash`）。`operation.op` 支持 `PAUSE`、`RESUME`（同时支持退出排空态）、`DRAIN`（两步删除第一步：置暂停调度 + 标排空中 + 下发 `RETIRE_HOST` 主机下线命令 + 可选取消唯一依赖排队用例）、`ADD_POOL`/`ADD_NODE`/`ADD_DEVICE_GROUP`、`DELETE_POOL`/`DELETE_NODE`/`DELETE_DEVICE_GROUP`（两步删除第二步：强校验已排空且主机下线回执 `APPLIED`、活动租约=0、排队引用=0、隔离=0，否则返回 `409 RESOURCE_NOT_DRAINED` / `HOST_RETIRE_PENDING` / `HOST_RETIRE_FAILED` / `NODE_QUARANTINED`）。 |
 | `POST /admin/cluster/publish` | v1.5 增强 (`REQ-18`) | `{base_revision, operation, preview_hash}` → `ClusterSync`（递增版本并向涉及 Worker 下发 `SYNC_CONFIG`；Pool 暂停/恢复统一写 `enabled: false/true`）。 |
 | `POST /admin/cluster/rollback` | 已落地 | `{base_revision, target_revision}` → `ClusterSync`（基于历史版本发布新 `revision`）。 |
 
@@ -56,8 +56,8 @@
 | 路径 | 请求与回包 |
 |---|---|
 | `POST /worker/heartbeat` | `{w,i,ts,rev,sha,ok,act,q,idle_ts,probe_ts?,eu}`，返回 `{ok,pending_commands,latest_revision,need_snapshot}`。稳态巡检无变化时以 `probe_ts`/`idle_ts` 刷新在线与空闲新鲜度，不额外写设备表。 |
-| `GET /worker/commands` | 返回 `{commands:[{cmd_id,cmd_type,payload}]}`，`cmd_type` 支持 `SYNC_CONFIG`、`SWAP_WORKFLOW`（v1.5）及兼容 `MOVE_UP`。读取不改状态。 |
-| `POST /worker/command-receipts` | `{cmd_id,status,rev?,pos?,pools?,err?,ts}`。`status` 支持 `ACKED`/`APPLIED`/`PARTIAL_APPLIED`/`NOOP`/`CONFLICT`/`FAILED`。当 `SYNC_CONFIG` 实机复核存在部分节点不可达/探针失败时，健康节点生效且失败节点本地隔离暂停，Worker 回报 `PARTIAL_APPLIED`（带 `rev` 与 `err` 不可达原因，更新 `applied_rev`，不再伪造 `APPLIED`；`err` 仅管理员可见，公开接口不泄露真实 IP）。`SWAP_WORKFLOW` 回执携带紧凑按池结果 `pools: [{p,k,st,c?}]`（整包 `< 2,000` B）。 |
+| `GET /worker/commands` | 返回 `{commands:[{cmd_id,cmd_type,payload}]}`，`cmd_type` 支持 `SYNC_CONFIG`、`SWAP_WORKFLOW`（v1.5）、`RETIRE_HOST`（排空/恢复时下发的主机标准下线与恢复，payload 为 `{action, revision, pool, scope, host_id, hosts:[{host_id, ssh}]}`）及兼容 `MOVE_UP`。读取不改状态。 |
+| `POST /worker/command-receipts` | `{cmd_id,status,rev?,pos?,pools?,hosts?,err?,ts}`（`RETIRE_HOST` 回执带 `hosts: [{h,st,err?}]`，`st` 取 `APPLIED`/`FAILED`/`SKIPPED`，逐主机更新 `host_retire_states`）。`status` 支持 `ACKED`/`APPLIED`/`PARTIAL_APPLIED`/`NOOP`/`CONFLICT`/`FAILED`。当 `SYNC_CONFIG` 实机复核存在部分节点不可达/探针失败时，健康节点生效且失败节点本地隔离暂停，Worker 回报 `PARTIAL_APPLIED`（带 `rev` 与 `err` 不可达原因，更新 `applied_rev`，不再伪造 `APPLIED`；`err` 仅管理员可见，公开接口不泄露真实 IP）。`SWAP_WORKFLOW` 回执携带紧凑按池结果 `pools: [{p,k,st,c?}]`（整包 `< 2,000` B）。 |
 | `POST /worker/events` | `{w,i,ev:[{s,t,ts,...}]}`，返回 `{ok,need_snapshot,expected_seq?}`。每包最多 6 条事件，按 `1,880` B 目标自动拆包。 |
 | `POST /worker/snapshots` | `{w,i,sid,p,n,seq,kind,items}`，返回 `{ok,complete}`。分片类型含 `task`、`lease`、`device`、`queue`（v1.5 含 `wf_order`），同快照共序号。 |
 | `GET /worker/configs/:revision` | `{revision,sha256,config,config_json}`，SHA-256 按 `config_json` UTF-8 字节计算，支持 `ETag`。 |

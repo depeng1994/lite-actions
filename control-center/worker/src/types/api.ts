@@ -218,6 +218,11 @@ export type ClusterOperation =
   | { op: "SET_OCCUPANCY_POLICY"; pool: string; host_id: string; occupancy_policy?: "wait" | "preempt"; value?: unknown }
   | { op: "SET_QRUN_POLICY"; scope: "pool" | "node"; pool: string; host_id?: string; qrun_policy?: QrunPolicy; value?: unknown }
   | { op: "SET_QRUN_ONLY"; scope: "pool" | "node"; pool: string; host_id?: string; qrun_only?: boolean; clear_node_overrides?: boolean; value?: unknown };
+export interface HostRetireState {
+  status: "PENDING" | "APPLIED" | "FAILED";
+  updated_at: number | null;
+  detail?: unknown;
+}
 export interface ClusterPreview {
   base_revision: number;
   preview_hash: string;
@@ -225,6 +230,8 @@ export interface ClusterPreview {
   drain_cancel_tasks: string[];
   active_leases: string[];
   blocking_reasons?: string[];
+  /** 本次排空/删除会执行「主机下线」的目标主机（host_id）。 */
+  retire_hosts?: string[];
 }
 export interface ClusterSync {
   revision: number;

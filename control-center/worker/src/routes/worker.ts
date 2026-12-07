@@ -1,7 +1,7 @@
 import {body, type Router, HttpError} from "../router";
 import {deregisterTestWorker, ingestEvents, ingestSnapshot} from "../services/ingest";
 import {
-  array, integer, isTestWorkerId, member, nullableInt, nullableString, object, POOL, REPO, RUN_ID,
+  array, hostId, integer, isTestWorkerId, member, nullableInt, nullableString, object, POOL, REPO, RUN_ID,
   SHA40, string, TEST_WORKER_ID, workerZoneOf,
 } from "../utils/validate";
 
@@ -60,8 +60,16 @@ export function workerRoutes(router: Router) {
         c: integer(row.c, "pool count", 0, 100000),
       };
     });
+    const hosts = data.hosts == null ? null : array(data.hosts, "hosts", 32).map(value => {
+      const row = object(value, "host receipt");
+      return {
+        h: hostId(row.h, "host"),
+        st: member(row.st, "host status", ["APPLIED", "FAILED", "SKIPPED"] as const),
+        ...(row.err == null ? {} : {err: string(row.err, "host error", 120)}),
+      };
+    });
     const result = {rev: nullableInt(data.rev, "revision"), pos: nullableInt(data.pos, "position"),
-      ...(pools ? {pools} : {})};
+      ...(pools ? {pools} : {}), ...(hosts ? {hosts} : {})};
     const error = nullableString(data.err, "error", 200);
     const {DB: db} = context.env;
     const command = await db.prepare("SELECT status,cmd_type,op_id,payload_json FROM commands WHERE cmd_id=? AND worker_id=?")
@@ -82,6 +90,14 @@ export function workerRoutes(router: Router) {
           id, context.workerId, command.status),
       ...(sync ? [db.prepare(`UPDATE workers SET applied_rev=MAX(applied_rev,?),updated_at=?
         WHERE worker_id=? AND changes()=1`).bind(result.rev, context.now, context.workerId)] : []),
+      ...(command.cmd_type === "RETIRE_HOST" && status !== "ACKED"
+        ? (hosts?.length
+            ? hosts.map(row => db.prepare(`UPDATE host_retire_states SET status=?,detail_json=?,updated_at=?
+                WHERE host_id=? AND cmd_id=?`).bind(row.st === "APPLIED" ? "APPLIED" : "FAILED",
+                JSON.stringify(row), context.now, row.h, id))
+            : [db.prepare("UPDATE host_retire_states SET status=?,detail_json=?,updated_at=? WHERE cmd_id=?")
+                .bind(status === "APPLIED" ? "APPLIED" : "FAILED", JSON.stringify(result), context.now, id)])
+        : []),
       ...(status !== "ACKED" && command.op_id ? [db.prepare(`UPDATE workflow_priority_ops SET status=(
         CASE
           WHEN EXISTS (SELECT 1 FROM commands WHERE op_id=? AND status IN ('PENDING','ACKED')) THEN 'PENDING'

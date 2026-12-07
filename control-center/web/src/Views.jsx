@@ -623,7 +623,7 @@ export function PoolsView({ nodes, cases, timelineCases, config, go, live, rende
   </main>;
 }
 
-function ClusterControls({ target, state, config, open }) {
+function ClusterControls({ target, state, config, open, withPause = true }) {
   const own = state;
   const pending = config.pending;
   const paused = own === "暂停" || own === "排空中";
@@ -631,7 +631,7 @@ function ClusterControls({ target, state, config, open }) {
   const label = paused ? "恢复调度" : "暂停";
   const Icon = action === "暂停" ? Pause : Play;
   return <div className="cluster-actions">
-    <button className="button small" disabled={Boolean(pending) || (!own && state != null)} onClick={() => open({ type: "config", target, action })}><Icon size={14} />{label}</button>
+    {withPause && <button className="button small" disabled={Boolean(pending) || (!own && state != null)} onClick={() => open({ type: "config", target, action })}><Icon size={14} />{label}</button>}
     <button className={`button small ${own === "排空中" ? "danger-subtle" : ""}`} disabled={Boolean(pending) || (!own && state != null)} onClick={() => open({ type: "config", target, action: own === "排空中" ? "删除" : "排空" })}>
       <Trash size={14} />{own === "排空中" ? "删除" : "排空删除"}
     </button>
@@ -652,6 +652,13 @@ export function ResourceStatus({ health, configStatus, node, group, quarantined 
 }
 
 const QRUN_ONLY_TOOLTIP = "此场景下面会每10秒自动kill非Qrun拉起的进程，可以点击暂停和开始";
+
+export function hostRetireLabel(state) {
+  if (!state) return null;
+  if (state.status === "APPLIED") return { tone: "teal", label: "主机已下线" };
+  if (state.status === "FAILED") return { tone: "red", label: "主机下线失败" };
+  return { tone: "amber", label: "主机下线中" };
+}
 
 export function formatClusterOperationDetail(op) {
   if (!op?.op || !op.pool) return "";
@@ -772,6 +779,7 @@ function ClusterRow({ target, status, nodes, config, canManage, open, showResour
     <td>{group ? `${groupCardCount(node, group)} 卡` : node ? `${node.cards} 卡 · ${node.groups.length} 组` : `${nodes.length} 节点 · ${nodes.reduce((sum, member) => sum + member.cards, 0)} 卡`}</td>
     <td>
       <ResourceStatus health={health} configStatus={status} quarantined={quarantined} node={node} group={group} observeOnly={observeOnly}>
+        {(() => { const retire = hostRetireLabel(node?.hostRetire); return retire ? <Tag tone={retire.tone}>{retire.label}</Tag> : null; })()}
         {qrunSummary && <small className="subtle">qrun 超时: {qrunSummary}</small>}
         {showNodeQrun && qrunOnlyState && <small className="subtle" title={QRUN_ONLY_TOOLTIP}>qrun only: {qrunOnlyState.summary}</small>}
       </ResourceStatus>
@@ -787,6 +795,7 @@ function ClusterRow({ target, status, nodes, config, canManage, open, showResour
             onToggle={() => toggleQrunOnly?.(policyTarget, !qrunOnlyState.checked)}
           />
           <button className="button small" disabled={Boolean(config.pending)} onClick={() => open({ type: "qrun-policy", target: policyTarget, policy: currentPolicy })}>配置超时</button>
+          <ClusterControls target={target} state={status} config={config} open={open} withPause={false} />
         </div>
       : <ClusterControls target={target} state={status} config={config} open={open} />}</td>}
   </tr>;

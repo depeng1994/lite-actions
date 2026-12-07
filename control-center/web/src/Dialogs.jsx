@@ -1,7 +1,7 @@
 import { ArrowRight, ArrowSquareOut, ArrowUp, Check, Copy, Pause, ShieldCheck, StopCircle, Warning } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
 import { allocationEntries, clock, dateFormatter, dateTimeSecondFormatter, displayNodeHost, flagFor, impactOf, plannedTime, runs, workflowKey } from "./formal-data.js";
-import { Details, DialogActions, DialogClose, formatOccupantsTooltip, formatQrunOnlySummary, formatQrunPolicySummary, ResourceStatus, Status, Tag } from "./Views.jsx";
+import { Details, DialogActions, DialogClose, formatOccupantsTooltip, formatQrunOnlySummary, formatQrunPolicySummary, hostRetireLabel, ResourceStatus, Status, Tag } from "./Views.jsx";
 import { lastSeenDateTime, resourceHealth } from "./resource-health.js";
 import { clusterPreview, getTaskDetail } from "./control-api.js";
 import { commandStatusLabel, commandStatusTone } from "./command-status.js";
@@ -324,6 +324,8 @@ const blockingReasonLabel = (code) => ({
   ACTIVE_LEASES_REMAINING: "仍有活动租约正在执行",
   QUEUED_TASKS_REMAINING: "仍有排队用例引用该资源",
   NODE_QUARANTINED: "存在未解除隔离的设备组，请先上主机运行 reconcile.py 处理",
+  HOST_RETIRE_PENDING: "主机尚未完成标准下线（停自动拉起、停 root-workspace），等待 Worker 回执",
+  HOST_RETIRE_FAILED: "主机下线动作失败，请查看主机回执后重新排空",
 }[code] || code);
 
 export function buildScopedOperation(op, target, extra = {}) {
@@ -370,6 +372,9 @@ export function ConfigDialog({ target, action, cases, nodes, config, live = fals
 
   const blockingReasons = serverPreview?.blocking_reasons || [];
   const blocked = loadingPreview || Boolean(previewError) || blockingReasons.length > 0;
+  const retireNode = (nodes || []).find((item) => item.hostId === target.node || item.id === target.nodeId || item.id === target.node);
+  const retire = retireNode?.hostRetire || null;
+  const retireState = hostRetireLabel(retire);
   const ref = impact.affectedNodes.find((node) => node.id === target.nodeId || node.id === target.node);
   const sibling = target.group && ref?.groups.find((group) => group !== target.group);
   return <Dialog title={`${action}${target.type}`} subtitle={`${target.worker} / ${target.pool} · ${target.label}`} close={close}>
@@ -380,6 +385,17 @@ export function ConfigDialog({ target, action, cases, nodes, config, live = fals
       </div></div>}
       {action === "恢复" && <div className="callout"><Check size={20} /><p>Worker 应用新版本后恢复资源候选资格。现有隔离状态继续生效。</p></div>}
       {action === "排空" && <div className="callout warning"><Warning size={20} /><p>先停止发放新租约，唯一依赖该目标的排队用例将被取消并回报平台，等待现有租约自然结束后再执行删除。</p></div>}
+      {action === "排空" && <div className="callout"><Check size={20} /><div>
+        <strong>排空同时执行主机标准下线</strong>
+        <p>Worker 在目标主机依次执行：① 停 Root Workspace 自动拉起（<span className="mono">docker update --restart=no</span>）；② 停 Qrun Only / NPU Collector 自动拉起（<span className="mono">systemctl disable --now npu-collector</span>）并把 qrun only 置 false；③ <span className="mono">docker stop root-workspace</span>。回执 APPLIED 后才允许删除。</p>
+      </div></div>}
+      {retire && <div className={retire.status === "FAILED" ? "callout warning" : "callout"}>
+        {retire.status === "FAILED" ? <Warning size={20} /> : <Check size={20} />}
+        <div>
+          <strong>主机下线{retireState ? `：${retireState.label}` : ""}</strong>
+          <p className="mono">{retireNode?.hostId || target.node}</p>
+        </div>
+      </div>}
       {loadingPreview && <p className="subtle">正在向控制面拉取影响预览…</p>}
       {previewError && <div className="callout warning"><Warning size={20} /><p>预览失败：{previewError}</p></div>}
       {blockingReasons.length > 0 && <div className="callout warning"><Warning size={20} /><div>
