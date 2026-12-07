@@ -490,7 +490,9 @@ class Router:
             extra["err"] = ",".join(
                 row["h"] + ":" + str(row.get("err") or "FAILED") for row in failed
             )[:200]
-        self.control.complete(entry["cmd_id"], result["st"], hosts=result["hosts"], **extra)
+        self.control.complete(
+            entry["cmd_id"], result["st"], hosts=result["hosts"], **extra
+        )
 
     def sync_pools(self, entry):
         from ci_core.control_client import ACTIVE, write_json

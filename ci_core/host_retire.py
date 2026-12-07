@@ -117,7 +117,9 @@ def parse_steps(output):
             code = int(parts[2])
         except ValueError:
             code = 1
-        steps.append({"step": parts[1], "rc": code, "detail": parts[3] if len(parts) > 3 else ""})
+        steps.append(
+            {"step": parts[1], "rc": code, "detail": parts[3] if len(parts) > 3 else ""}
+        )
     return steps
 
 
@@ -132,7 +134,9 @@ def execute(action, hosts, *, runner=None, timeout=180):
             continue
         ssh = str((entry or {}).get("ssh") or host_id).strip()
         rows.append(_run_one(ssh, host_id, action, run, timeout))
-    status = "APPLIED" if rows and all(row["st"] == "APPLIED" for row in rows) else "FAILED"
+    status = (
+        "APPLIED" if rows and all(row["st"] == "APPLIED" for row in rows) else "FAILED"
+    )
     return {"st": status, "hosts": rows}
 
 
