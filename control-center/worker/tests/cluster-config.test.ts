@@ -231,3 +231,20 @@ test("worker heartbeat code_sha is exposed in overview and cluster endpoints", a
   expect(publicCluster.workers.find(w => w.worker_id === "blue")?.code_sha).toBe(blueSha);
   expect(publicCluster.workers.find(w => w.worker_id === "yellow")?.code_sha).toBeNull();
 });
+
+test("any admin can set and clear a resource note; public API never exposes notes", async () => {
+  const cookie = sessionCookie(await signIn());
+  const target = {pool: "beta"};
+  const saved = await request("/admin/cluster/note", {cookie, method: "PUT", data: {...target, note: "  独占调试  "}});
+  expect(saved.status).toBe(200);
+  const key = JSON.stringify(["beta", "", ""]);
+  const admin = await (await request("/admin/cluster", {cookie})).json<{notes: Record<string, string>}>();
+  expect(admin.notes[key]).toBe("独占调试");
+  expect(await (await request("/public/cluster")).text()).not.toContain("独占调试");
+  expect((await request("/admin/cluster/note", {cookie, method: "PUT", data: {...target, pool: "missing", note: "x"}})).status).toBe(404);
+  expect((await request("/admin/cluster/note", {cookie, method: "PUT", data: {...target, host_id: "203.0.113.9:22", note: "x"}})).status).toBe(404);
+  expect((await request("/admin/cluster/note", {cookie, method: "PUT", data: {...target, note: "x".repeat(201)}})).status).toBe(400);
+  expect((await request("/admin/cluster/note", {cookie, method: "PUT", data: {...target, note: ""}})).status).toBe(200);
+  expect(Object.keys((await (await request("/admin/cluster", {cookie})).json<{notes: object}>()).notes)).not.toContain(key);
+  expect((await request("/admin/cluster/note", {data: {...target, note: "x"}, method: "PUT"})).status).toBe(401);
+});

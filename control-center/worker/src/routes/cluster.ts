@@ -1,5 +1,5 @@
 import {body, type Router} from "../router";
-import {cluster, clusterEdit} from "../services/cluster";
+import {cluster, clusterEdit, setClusterNote} from "../services/cluster";
 
 export function clusterRoutes(router: Router) {
   for (const access of ["public", "admin"]) {
@@ -9,4 +9,5 @@ export function clusterRoutes(router: Router) {
     router.add("POST", "/api/v1/admin/cluster/" + mode, async context =>
       Response.json(await clusterEdit(context, await body(context), mode)));
   }
+  router.add("PUT", "/api/v1/admin/cluster/note", async context => Response.json(await setClusterNote(context, await body(context))));
 }
