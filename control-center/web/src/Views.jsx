@@ -749,7 +749,23 @@ function poolQrunDisplay(poolPolicy, members) {
   return `${effectiveText}（${ruleText}）${poolPolicy && !allSynced ? " · 同步中…" : ""}`;
 }
 
-function ClusterRow({ target, status, nodes, config, canManage, open, showResource, node, group, observeOnly = false, toggleQrunOnly }) {
+const clusterNoteKey = (target) => JSON.stringify([target.pool, target.node || "", target.group || ""]);
+
+function NoteCell({ target, note = "", saveNote }) {
+  const [draft, setDraft] = useState(null);
+  const commit = async () => {
+    const value = draft.trim();
+    if (value === note || await saveNote(target, value)) setDraft(null);
+  };
+  return <td className="note-cell" title="双击编辑备注" onDoubleClick={() => setDraft(note)}>
+    {draft === null ? note || <span className="subtle">—</span>
+      : <input className="note-input" autoFocus maxLength={200} value={draft} aria-label="备注"
+          onChange={(event) => setDraft(event.target.value)} onBlur={commit}
+          onKeyDown={(event) => { if (event.key === "Escape") setDraft(note); if (event.key === "Enter" || event.key === "Escape") event.currentTarget.blur(); }} />}
+  </td>;
+}
+
+function ClusterRow({ target, status, nodes, config, canManage, open, showResource, node, group, observeOnly = false, toggleQrunOnly, saveClusterNote }) {
   const health = resourceHealth(node ? [node] : nodes, group);
   const quarantined = Boolean(group ? node.quarantinedGroups?.includes(group) : node?.quarantinedGroups?.length);
   const poolKey = poolId(target.worker, target.pool);
@@ -768,8 +784,9 @@ function ClusterRow({ target, status, nodes, config, canManage, open, showResour
     <td><button className={`resource-link ${group ? "group-link" : node ? "node-link" : ""}`} onClick={() => showResource(target)}>
       {group ? <><span className="mono">{displayNodeHost(node)}</span> 设备组 {group}</> : node ? <span className="mono">{displayNodeHost(node)}</span> : `Pool ${target.pool}`} <CaretRight size={13} />
     </button></td>
+    {canManage && <NoteCell target={target} note={config.notes?.[clusterNoteKey(target)]} saveNote={saveClusterNote} />}
     <td>{node ? <span className="mono">{displayNodeHost(node)}</span> : <span className="subtle">—</span>}</td>
-    <td>{group ? `${groupCardCount(node, group)} 卡` : node ? `${node.cards} 卡 · ${node.groups.length} 组` : `${nodes.length} 节点 · ${nodes.reduce((sum, member) => sum + member.cards, 0)} 卡`}</td>
+    <td className="nowrap">{group ? `${groupCardCount(node, group)} 卡` : node ? `${node.cards} 卡 · ${node.groups.length} 组` : `${nodes.length} 节点 · ${nodes.reduce((sum, member) => sum + member.cards, 0)} 卡`}</td>
     <td>
       <ResourceStatus health={health} configStatus={status} quarantined={quarantined} node={node} group={group} observeOnly={observeOnly}>
         {qrunSummary && <small className="subtle">qrun 超时: {qrunSummary}</small>}
@@ -804,7 +821,7 @@ function syncStatusBadge(workerInfo, appliedRevision, desiredRevision) {
   return { tone: "amber", label: "等待 Worker 应用" };
 }
 
-export function ClusterView({ config, nodes, clusterPools = [], clusterHistory = [], rollbackCluster, toggleQrunOnly, canManage, open, audit, renderResourceDetail }) {
+export function ClusterView({ config, nodes, clusterPools = [], clusterHistory = [], rollbackCluster, saveClusterNote, toggleQrunOnly, canManage, open, audit, renderResourceDetail }) {
   const [worker, setWorker] = useState("Blue");
   const [selected, setSelected] = useState(null);
   const scoped = nodes.filter((node) => node.worker === worker);
@@ -850,13 +867,13 @@ export function ClusterView({ config, nodes, clusterPools = [], clusterHistory =
     </div>
     <div className="table-scroll">
       <table className="data-table cluster-table">
-        <thead><tr><th>资源</th><th>节点地址</th><th>容量</th><th>状态</th><th>最近在线时间</th>{canManage && <th>操作</th>}</tr></thead>
+        <thead><tr><th>资源</th>{canManage && <th>备注</th>}<th>节点地址</th><th>容量</th><th>状态</th><th>最近在线时间</th>{canManage && <th>操作</th>}</tr></thead>
         <tbody>{pools.map((pool) => {
           const members = scoped.filter((node) => node.pool === pool);
           const target = { id: poolId(worker, pool), label: `${worker} / ${pool}`, worker, pool, type: "Pool" };
-          return <ClusterPool key={pool} target={target} members={members} config={config} open={open} canManage={canManage} showResource={setSelected} toggleQrunOnly={toggleQrunOnly} />;
+          return <ClusterPool key={pool} target={target} members={members} config={config} open={open} canManage={canManage} showResource={setSelected} toggleQrunOnly={toggleQrunOnly} saveClusterNote={saveClusterNote} />;
         })}
-        {!pools.length && <tr><td className="empty" colSpan={canManage ? 6 : 5}>暂无已配置资源</td></tr>}
+        {!pools.length && <tr><td className="empty" colSpan={canManage ? 7 : 5}>暂无已配置资源</td></tr>}
         </tbody>
       </table>
     </div>
@@ -886,9 +903,9 @@ export function ClusterView({ config, nodes, clusterPools = [], clusterHistory =
   </main>;
 }
 
-function ClusterPool({ target, members, config, canManage, open, showResource, toggleQrunOnly }) {
+function ClusterPool({ target, members, config, canManage, open, showResource, toggleQrunOnly, saveClusterNote }) {
   const observeOnly = Boolean(config.observeOnlyPools?.[target.id] || members.some((node) => node.observeOnly));
-  const properties = { config, canManage, open, showResource, observeOnly, toggleQrunOnly };
+  const properties = { config, canManage, open, showResource, observeOnly, toggleQrunOnly, saveClusterNote };
   return <>
     <ClusterRow {...properties} target={target} nodes={members} status={config.flags[target.id]} />
     {members.flatMap((node) => (node.groups.length

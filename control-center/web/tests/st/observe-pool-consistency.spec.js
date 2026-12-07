@@ -48,9 +48,9 @@ test("newly added observe-only pool renders consistent row hierarchy, styling, a
   await expect(rows.filter({ hasText: /8 卡 · 1 组/ })).toHaveCount(0);
 
   // Verify Pool row & group row geometry, typography, capacity text, and badges match the standard pool above.
-  await expect(observePoolRow.locator("td").nth(2)).toHaveText("2 节点 · 16 卡");
-  await expect(observeIdleGroupRow.locator("td").nth(2)).toHaveText("8 卡");
-  await expect(observeBusyGroupRow.locator("td").nth(2)).toHaveText("8 卡");
+  await expect(observePoolRow.locator("td").nth(3)).toHaveText("2 节点 · 16 卡");
+  await expect(observeIdleGroupRow.locator("td").nth(3)).toHaveText("8 卡");
+  await expect(observeBusyGroupRow.locator("td").nth(3)).toHaveText("8 卡");
 
   const standardBox = await standardGroupLink.boundingBox();
   const observeGroupLink = observeIdleGroupRow.locator(".resource-link");

@@ -14,6 +14,7 @@ import {
   cancellationDetail as apiCancellationDetail,
   clusterPreview,
   clusterPublish,
+  clusterSetNote,
   clusterRollback,
   createUser as apiCreateUser,
   deleteUser as apiDeleteUser,
@@ -499,6 +500,10 @@ export function App() {
     }
   };
 
+  const saveClusterNote = (target, note) => clusterSetNote(target, note)
+    .then(() => loadControlCenter(access)).then((snapshot) => { applySnapshot(snapshot); refreshAudits(); return true; })
+    .catch((error) => { notify(error.message); return false; });
+
   const rollbackCluster = async (targetRevision) => {
     if (!canManage || dataMode !== "live" || config.pending || targetRevision === config.desired) return;
     setConfig((previous) => ({...previous, pending: "rollback"}));
@@ -562,7 +567,7 @@ export function App() {
     nodes, clusterPools, clusterHistory, cases, timelineCases, config, queueVersion,
     history, historyLoading, historyLoaded: Boolean(historyPage), historyHasMore: Boolean(historyPage?.hasMore),
     historyTotal: historyPage?.historyTotal ?? 0, truncatedByCapacity, purgedNotice, loadMoreHistory,
-    rollbackCluster, toggleQrunOnly, canManage, access, open, go, audit, live: dataMode === "live",
+    rollbackCluster, saveClusterNote, toggleQrunOnly, canManage, access, open, go, audit, live: dataMode === "live",
   };
   const item = modal?.caseId && cases.find(({ id }) => id === modal.caseId);
   const run = modal?.runKey && runs.find((candidate) => workflowKey(candidate) === modal.runKey);

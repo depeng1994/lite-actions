@@ -231,3 +231,18 @@ test("worker heartbeat code_sha is exposed in overview and cluster endpoints", a
   expect(publicCluster.workers.find(w => w.worker_id === "blue")?.code_sha).toBe(blueSha);
   expect(publicCluster.workers.find(w => w.worker_id === "yellow")?.code_sha).toBeNull();
 });
+
+test("admins can set and clear a resource note; public API never exposes notes", async () => {
+  const cookie = sessionCookie(await signIn());
+  const put = async (data: object) => (await request("/admin/cluster/note", {cookie, method: "PUT", data: {pool: "beta", ...data}})).status;
+  const notes = async () => (await (await request("/admin/cluster", {cookie})).json<{notes: Record<string, string>}>()).notes;
+  const key = JSON.stringify(["beta", "", ""]);
+  expect(await put({note: "  独占调试  "})).toBe(200);
+  expect((await notes())[key]).toBe("独占调试");
+  expect(await (await request("/public/cluster")).text()).not.toContain("独占调试");
+  for (const [data, status] of [[{pool: "constructor"}, 404], [{host_id: "203.0.113.9:22"}, 404], [{note: "x".repeat(601)}, 400]] as const) {
+    expect(await put({note: "x", ...data})).toBe(status);
+  }
+  expect(await put({note: ""})).toBe(200);
+  expect((await notes())[key]).toBeUndefined();
+});

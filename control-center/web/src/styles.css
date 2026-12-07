@@ -502,3 +502,8 @@ th[aria-sort] .column-sort, th[aria-sort] .column-sort svg, .column-sort:hover {
   .queue-heading-main { gap: 8px; }
   .queue-heading .text-button { font-size: 13px; }
 }
+
+.cluster-table .note-cell { max-width: 220px; cursor: text; white-space: pre-wrap; overflow-wrap: anywhere; }
+.note-input { width: 100%; box-sizing: border-box; font: inherit; }
+.nowrap { white-space: nowrap; }
+.cluster-table .cluster-actions { flex-wrap: nowrap; }

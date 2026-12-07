@@ -203,7 +203,7 @@ function clusterViewConfig(cluster) {
     codeSha: worker.code_sha || null,
     lastHeartbeatAt: worker.last_heartbeat_at ?? null,
   }]));
-  return {desired: cluster?.revision || 0, applied, flags, observeOnlyPools, poolMeta, workerStatus, pending: null};
+  return {desired: cluster?.revision || 0, applied, flags, observeOnlyPools, poolMeta, workerStatus, notes: cluster?.notes || {}, pending: null};
 }
 
 function clusterPoolNames(cluster) {
@@ -420,6 +420,7 @@ export async function moveWorkflowUp(run, queueVersion) {
 }
 export async function priorityOpDetail(opId) { return request(`/admin/workflow-priority-ops/${encodeURIComponent(opId)}`); }
 export async function listAudits(limit = 50) { return request(`/admin/audits?limit=${limit}`); }
+export async function clusterSetNote(target, note) { return request("/admin/cluster/note", {method: "PUT", body: {pool: target.pool, host_id: target.node || "", group: target.group || "", note}}); }
 export async function clusterPreview(baseRevision, operation) { return request("/admin/cluster/preview", {method: "POST", body: {base_revision: baseRevision, operation}}); }
 export async function clusterPublish(baseRevision, operation, previewHash) { return request("/admin/cluster/publish", {method: "POST", body: {base_revision: baseRevision, operation, preview_hash: previewHash}}); }
 export async function clusterRollback(baseRevision, targetRevision) { return request("/admin/cluster/rollback", {method: "POST", body: {base_revision: baseRevision, target_revision: targetRevision}}); }
@@ -430,6 +431,6 @@ export async function deleteUser(userId) { return request(`/admin/users/${encode
 
 export const controlApi = {
   request, getTaskDetail, getSession, login, logout, cancelWorkflow, cancellationDetail,
-  moveWorkflowUp, priorityOpDetail, listAudits, clusterPreview, clusterPublish, clusterRollback,
+  moveWorkflowUp, priorityOpDetail, listAudits, clusterPreview, clusterPublish, clusterRollback, clusterSetNote,
   listUsers, createUser, resetUserKey, deleteUser, loadMoreHistory,
 };
