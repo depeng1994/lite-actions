@@ -41,7 +41,7 @@ from ci_core.permissions import (
     PRIVATE_FILE_MODE,
 )
 from ci_core.plan import verify_definition
-from ci_core.registry import validate_case_environment
+from ci_core.registry import DEFAULT_ASCEND_SETUPS, validate_case_environment
 from ci_core.reporting import case_passed, post, progress, report
 from ci_core.resources import ResourceBusy
 from ci_core.scheduler import candidates
@@ -881,9 +881,9 @@ class TestBrokerServer:
                     archive, item, defaults, repo=source_repo
                 )
             raw_env = dict(definition["env_vars"])
-        rules = (
-            self.workers[self.zone].get("case_environments", {}).get(case["docker"], {})
-        )
+        rules = self.workers[self.zone].get("case_environments", {}).get(case["docker"])
+        if rules is None:
+            rules = {"ASCEND_SET_ENV_PATH": list(DEFAULT_ASCEND_SETUPS)}
         keys = (
             ("ASCEND_SET_ENV_PATH", "HF_ASSETS_PATH")
             if item["kind"] == "train"

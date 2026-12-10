@@ -1331,15 +1331,21 @@ class Router:
                 if run.get("_ci_provider") == "gitcode":
                     self.client_for(run).validate_current(run)
                 raw_env = definition["env_vars"]
-            from ci_core.registry import validate_case_environment
+            from ci_core.registry import (
+                DEFAULT_ASCEND_SETUPS,
+                validate_case_environment,
+            )
 
             # The model selects values; only the deployment may authorize
             # ASCEND_SET_ENV_PATH and any explicitly constrained keys.
+            # A container the deployment does not list accepts the default toolkit setups.
             rules = (
                 self.workers[getattr(self, "zone", self.worker)]
                 .get("case_environments", {})
-                .get(case["docker"], {})
+                .get(case["docker"])
             )
+            if rules is None:
+                rules = {"ASCEND_SET_ENV_PATH": list(DEFAULT_ASCEND_SETUPS)}
             raw_env = dict(raw_env)
             keys = (
                 ("ASCEND_SET_ENV_PATH", "HF_ASSETS_PATH")

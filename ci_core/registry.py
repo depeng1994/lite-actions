@@ -17,6 +17,8 @@ SELECTOR = re.compile(r"[a-z][a-z0-9_]{0,79}\Z")
 
 
 ASSET_ENV_KEYS = ("ASCEND_SET_ENV_PATH", "HF_ASSETS_PATH", "CKPT_INIT_LOAD_PATH")
+# Toolkit setups accepted for a container that the deployment does not list.
+DEFAULT_ASCEND_SETUPS = ("/usr/local/Ascend/ascend-toolkit/set_env.sh",)
 RESERVED_RUNTIME_ENV = frozenset(
     (
         "NODE_IPS",

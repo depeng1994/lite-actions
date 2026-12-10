@@ -857,6 +857,134 @@ class GitCodeWorkflowTests(unittest.TestCase):
                         finally:
                             router.close()
 
+    def test_container_without_deployment_entry_runs_with_the_default_toolkit(self):
+        defaults = {
+            "worker": "blue",
+            "target_pool": "pool_blue",
+            "docker": "unlisted",
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_workspace(root)
+            pools = json.loads((root / "config/pools.json").read_text())
+            for node in pools["pool_blue"]["nodes"]:
+                node["environments"]["unlisted"] = node["environments"]["training"]
+            (root / "config/pools.json").write_text(json.dumps(pools))
+            gitcode = GitCodeClient("unused-token", "cann/torchtitan-npu")
+            default_setup = {
+                "ASCEND_SET_ENV_PATH": "/usr/local/Ascend/ascend-toolkit/set_env.sh"
+            }
+            for index, (env_vars, admitted) in enumerate(
+                (({}, True), ({"ASCEND_SET_ENV_PATH": "/other/set_env.sh"}, False))
+            ):
+                with self.subTest(env_vars=env_vars):
+                    run_id = f"run_unlisted_{index}"
+                    case = normalize(
+                        SimpleNamespace(
+                            test_name="smoke_unlisted",
+                            test_descr="unlisted",
+                            nnodes=1,
+                            ngpu=2,
+                            ci_kind="npu_smoke",
+                            ci_overrides={},
+                            timeout=90,
+                            env_vars=env_vars,
+                        ),
+                        defaults,
+                        0,
+                    )
+                    run = {
+                        "_ci_provider": "gitcode",
+                        "_ci_repo": gitcode.repo,
+                        "id": run_id,
+                        "run_attempt": 1,
+                        "head_sha": "f" * 40,
+                        "path": ".gitcode/workflows/dispatcher_smoke.yml",
+                        "event": "Manual",
+                        "status": "in_progress",
+                        "head_branch": "master",
+                        "actor": {"login": "maintainer"},
+                        "created_at": "2026-01-01T00:00:00Z",
+                        "name": "lite-ci-dispatcher-smoke",
+                        "run_number": 1,
+                    }
+                    plan = create_plan(
+                        [case],
+                        run_id=run["id"],
+                        attempt=1,
+                        sha=run["head_sha"],
+                        workflow="dispatcher_smoke.yml",
+                        defaults=defaults,
+                        repo=gitcode.repo,
+                        provider="gitcode",
+                    )
+                    comments = []
+                    with (
+                        patch.dict(
+                            os.environ,
+                            {
+                                "LITE_ACTIONS_GITCODE_ALLOWED_ACTORS": "maintainer",
+                                "LITE_ACTIONS_STATE_DIR": "",
+                                "LITE_ACTIONS_RESOURCE_LOCK_ROOT": str(root / "locks"),
+                            },
+                        ),
+                        patch.object(gitcode, "running_workflows", return_value=[run]),
+                        patch.object(gitcode, "ci_request", return_value=plan),
+                        patch.object(gitcode, "validate_current"),
+                        patch.object(
+                            gitcode,
+                            "workflow_status",
+                            return_value={"status": "in_progress", "run_attempt": 1},
+                        ),
+                        patch.object(
+                            gitcode,
+                            "commit_comments",
+                            side_effect=lambda *args, **kwargs: comments,
+                        ),
+                        patch.object(
+                            gitcode,
+                            "send_result",
+                            side_effect=lambda *a, **kw: {"id": 1},
+                        ),
+                        patch(
+                            "ci_core.router.execute",
+                            side_effect=lambda selected, current, **kw: (
+                                completed_execution(root, selected, current)
+                            ),
+                        ) as execute_mock,
+                    ):
+                        router = Router(
+                            root,
+                            "blue",
+                            MultiPlatformClient(None, {gitcode.repo: gitcode}),
+                            "reporter",
+                        )
+                        try:
+                            router.tick()
+                            for future, _, _ in list(router.active.values()):
+                                future.result(10)
+                            router.pump()
+                            router.flush()
+                            records = [
+                                record
+                                for key, record in router.state.read().items()
+                                if run_id in key
+                            ]
+                            self.assertEqual(len(records), 1)
+                            if admitted:
+                                self.assertEqual(records[0]["report"]["status"], "PASS")
+                                self.assertEqual(
+                                    execute_mock.call_args.args[0]["verified_env"],
+                                    default_setup,
+                                )
+                            else:
+                                execute_mock.assert_not_called()
+                                self.assertEqual(
+                                    records[0]["report"]["status"], "INFRA_ERROR"
+                                )
+                        finally:
+                            router.close()
+
     def test_train_case_without_init_ckpt_and_suite_dispatch_job_names(self):
         from ci_core.gitcode import source_dispatch
         from ci_core.registry import validate_case_environment
