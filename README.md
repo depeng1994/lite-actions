@@ -49,6 +49,10 @@ node. All nodes in a multi-node allocation must support the case kind before any
 lease is taken. The current `:154` deployment is smoke-only until its training
 assets are configured; DSV4 cases queue on the asset-ready `:153` node.
 
+The bound container can run as any user. A user other than root needs write access to
+`/mnt/share/ci_tests` and `/run/lite-actions-leases`, and the proof that no job process
+remains covers the processes of that user only; no lease cgroup is created without root.
+
 ## GitHub workflow and model cases
 
 For each repository explicitly listed in `LITE_ACTIONS_MODEL_REPOS`, the Worker

@@ -618,22 +618,22 @@ if (folder / 'job.intent').exists() and (folder / 'job.intent').read_text() == m
 
 def owned_processes_gone(node, dest, stamp):
     code = r"""
-import os
 from pathlib import Path
 import sys
 folder=Path(sys.argv[1]); marker=sys.argv[2]
-if os.geteuid()!=0: raise SystemExit('full PID visibility is required for NPU cleanup proof')
 if not (folder/'job.intent').exists() or (folder/'job.intent').read_text()!=marker:
     raise SystemExit('launch intent is unverified')
 finished=(folder/'exit_code.txt').exists()
 cleaned=(folder/'cleanup_verified.txt').exists() and (folder/'cleanup_verified.txt').read_text()==marker
 if not (finished or cleaned): raise SystemExit('completion/cleanup acknowledgement missing')
 tag=('LITE_CI_JOB_ID='+marker).encode()
+# The job runs as the user of this check, so a process whose environment this user
+# cannot read does not belong to it.
 for entry in Path('/proc').glob('[0-9]*'):
     try:
         if tag in (entry/'environ').read_bytes().split(b'\x00'):
             raise SystemExit('owned process remains')
-    except (FileNotFoundError,ProcessLookupError): pass
+    except (FileNotFoundError,ProcessLookupError,PermissionError): pass
 """
     import time
 

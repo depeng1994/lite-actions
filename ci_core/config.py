@@ -326,13 +326,11 @@ def execution_node(node, environment, *, start_if_stopped=False, on_event=None):
         emit("CONTAINER_START_OK", label)
     execution_ssh = host + "/" + container
     try:
-        uid = _run_node_probe(execution_ssh, "id -u", timeout=45).stdout.strip()
+        _run_node_probe(execution_ssh, "true", timeout=45)
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(
             f"CONTAINER_EXEC_CHECK_FAILED {label} error={type(exc).__name__}: {str(exc)[:80]}"
         ) from exc
-    if uid != "0":
-        raise ValueError(f"EXECUTION_PID_VISIBILITY_REQUIRED {label}")
     if start_if_stopped:
         emit("CONTAINER_READY", f"{label} image={env['image_id'][:19]}")
     return {**node, "ssh": execution_ssh}

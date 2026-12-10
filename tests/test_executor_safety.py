@@ -133,10 +133,10 @@ class ExecutorSafetyTests(unittest.TestCase):
                             raise RuntimeError("SSH operation failed: exit=1")
                         running = start_result == "running"
                         return SimpleNamespace(stdout=container)
-                    if command == "id -u":
+                    if command == "true":
                         self.assertTrue(running)
                         calls.append("exec")
-                        return SimpleNamespace(stdout="0")
+                        return SimpleNamespace(stdout="")
                     raise AssertionError(command)
 
                 def occupancy(host, command, **kwargs):
