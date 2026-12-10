@@ -78,10 +78,7 @@ class DistributedSmokeLaunchTests(unittest.TestCase):
                 )
 
 
-@unittest.skipUnless(
-    sys.platform == "linux" and os.geteuid() == 0,
-    "Requires root Linux PID visibility, exercised on the blue worker",
-)
+@unittest.skipUnless(sys.platform == "linux", "Exercised on the blue worker")
 class ProcessLifecycleTests(unittest.TestCase):
     def test_cancel_removes_detached_owned_children_and_preserves_unrelated_process(
         self,
