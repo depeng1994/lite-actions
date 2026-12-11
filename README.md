@@ -53,7 +53,11 @@ assets are configured; DSV4 cases queue on the asset-ready `:153` node.
 
 For each repository explicitly listed in `LITE_ACTIONS_MODEL_REPOS`, the Worker
 discovers GitHub workflows whose name starts with `lite-ci-`, regardless of the
-event that started them. The hosting platform controls who can trigger workflows.
+event that started them. The blue Worker also polls `cann-framework/vllm-cann-private`
+without being listed. That repository is private: the Worker fetches its tested
+commit with its GitHub token, never publishes the log of its cases to the public
+release of Blue, and the control center shows its runs to signed-in readers only.
+The hosting platform controls who can trigger workflows.
 The workflow's trusted preparation job publishes run- and attempt-bound
 `lite-ci-request-<attempt>` and `lite-ci-source-<attempt>` artifacts. The latter
 binds the selected commit or verified PR merge source to the controller, plan and

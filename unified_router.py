@@ -14,7 +14,11 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from ci_core.config import deployment, load_active_pools
-from ci_core.contract import configured_repos, is_valid_worker_id, parse_worker_identity
+from ci_core.contract import (
+    is_valid_worker_id,
+    parse_worker_identity,
+    polled_repositories,
+)
 from ci_core.egress_policy import Egress
 from ci_core.gitcode import GitCodeClient, MultiPlatformClient
 from ci_core.github import GitHubClient, MultiRepoGitHubClient, authorization
@@ -97,7 +101,7 @@ def main():
         is_test = True
         policy = Egress(a.worker_id, cfg)
         load_active_pools(ROOT, a.worker_id)
-        repos = tuple(hello.get("repos") or configured_repos())
+        repos = tuple(hello.get("repos") or polled_repositories(a.worker_id))
         lock_path = Path(state_dir) / "agent.lock"
     else:
         a.worker_id, cfg = deployment(a.worker_id)
@@ -105,7 +109,7 @@ def main():
         is_test = parse_worker_identity(a.worker_id)["is_test"]
         policy = Egress(a.worker_id, cfg)
         load_active_pools(ROOT, a.worker_id)
-        repos = configured_repos()
+        repos = polled_repositories(a.worker_id)
         lock_path = None
     if a.validate:
         print(f"Validated worker {a.worker_id} repositories: {', '.join(repos)}")

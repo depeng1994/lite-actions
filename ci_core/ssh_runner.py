@@ -7,6 +7,7 @@ model repository at the exact GitHub SHA. No GitHub credential reaches nodes.
 from __future__ import annotations
 
 import argparse
+import base64
 import fcntl
 import gzip
 import json
@@ -107,7 +108,28 @@ def model_archive(
     cache_dir.mkdir(parents=True, exist_ok=True)
     cached = cache_dir / f"{sha}.tar.gz"
     lock_path = cache_dir / f"{sha}.lock"
-    git_env = os.environ.copy()
+    # Nothing can answer a credential prompt here. A private repository is fetched with the
+    # token of the Worker, scoped to github.com so that it follows no redirect elsewhere.
+    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    if provider == "github":
+        token = git_env.get("LITE_ACTIONS_GITHUB_TOKEN")
+        if not token:
+            from ci_core.github import authorization
+
+            try:
+                token = authorization()
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                token = ""
+        if token:
+            config_count = int(git_env.get("GIT_CONFIG_COUNT", "0"))
+            git_env["GIT_CONFIG_COUNT"] = str(config_count + 1)
+            git_env[f"GIT_CONFIG_KEY_{config_count}"] = (
+                "http.https://github.com/.extraheader"
+            )
+            git_env[f"GIT_CONFIG_VALUE_{config_count}"] = (
+                "Authorization: Basic "
+                + base64.b64encode(f"x-access-token:{token}".encode()).decode()
+            )
     if provider == "gitcode":
         token = git_env.get("LITE_ACTIONS_GITCODE_TOKEN")
         if token:

@@ -208,10 +208,10 @@ def worker(zone, root, proxy):
             patch.object(unified_router, "deployment", return_value=(zone, cfg))
         )
         stack.enter_context(
-            patch.object(unified_router, "configured_repos", return_value=[REPO])
+            patch.object(unified_router, "polled_repositories", return_value=[REPO])
         )
         stack.enter_context(
-            patch("ci_core.router.configured_repos", return_value=[REPO])
+            patch("ci_core.router.polled_repositories", return_value=[REPO])
         )
         stack.enter_context(
             patch.object(unified_router, "authorization", return_value="fixture")

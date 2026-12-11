@@ -20,12 +20,13 @@ from ci_core.config import PoolDefaultError, load_active_pools, runtime_case
 from ci_core.contract import (
     LIFECYCLE_KINDS,
     PR_SMOKE_WORKFLOW,
+    PRIVATE_REPOS,
     REPO,
     SELF_REPO,
     SELF_WORKFLOW,
-    configured_repos,
     parse_plan,
     parse_worker_identity,
+    polled_repositories,
 )
 from ci_core.executor import ExternalNpuOccupancy, execute
 from ci_core.gitcode import RunChanged
@@ -267,9 +268,11 @@ class Router:
                 )
             )
             repos = (
-                tuple(deployment_config.get("repos") or configured_repos())
+                tuple(
+                    deployment_config.get("repos") or polled_repositories(self.worker)
+                )
                 if deployment_config
-                else configured_repos()
+                else polled_repositories(self.worker)
             )
             self.supervisor = TestSupervisor(
                 zone=self.zone,
@@ -1143,7 +1146,11 @@ class Router:
                     result["diagnostics"] = data.decode().splitlines()
                 else:
                     result["attachment_status"] = "unavailable"
-                    if self.release_logs:
+                    # A private repository never publishes the log of a case.
+                    if (
+                        self.release_logs
+                        and r["run"].get("_ci_repo") not in PRIVATE_REPOS
+                    ):
                         try:
                             result["attachment_ref"] = self.release_logs.deliver(
                                 key, data, truncated

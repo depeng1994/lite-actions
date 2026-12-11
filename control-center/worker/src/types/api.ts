@@ -152,6 +152,7 @@ export interface ModelRepo {
   repo: string;
   cancel_supported: boolean;
   repo_scope?: "组织仓" | "个人仓";
+  visibility?: "public" | "authenticated";
 }
 export interface ModelTab {
   slug: string;
