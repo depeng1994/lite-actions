@@ -152,17 +152,43 @@ def main():
                     None, os.environ.get("LITE_ACTIONS_GITCODE_REPOS", "").split(",")
                 )
             )
-            if gitcode_repos:
+            gitcode_clients = (
+                {
+                    repo: GitCodeClient(
+                        os.environ.get("LITE_ACTIONS_GITCODE_TOKEN"),
+                        repo,
+                        policy=policy,
+                    )
+                    for repo in gitcode_repos
+                }
+                if gitcode_repos
+                else {}
+            )
+            control_tasks = None
+            if (
+                cfg.get("control_center")
+                and not is_test
+                and os.environ.get("LITE_ACTIONS_CONTROL_TASKS_ENABLED", "true").lower()
+                != "false"
+            ):
+                control_token = os.environ.get("LITE_ACTIONS_CONTROL_TOKEN")
+                if control_token:
+                    from ci_core.control_tasks import ControlCenterTaskClient
+
+                    try:
+                        control_tasks = ControlCenterTaskClient(
+                            a.worker_id, cfg, control_token, policy=policy
+                        )
+                    except Exception as exc:
+                        logging.warning(
+                            "control center task polling deferred (%s)",
+                            type(exc).__name__,
+                        )
+            if gitcode_clients or control_tasks is not None:
                 client = MultiPlatformClient(
                     client,
-                    {
-                        repo: GitCodeClient(
-                            os.environ.get("LITE_ACTIONS_GITCODE_TOKEN"),
-                            repo,
-                            policy=policy,
-                        )
-                        for repo in gitcode_repos
-                    },
+                    gitcode_clients,
+                    control_tasks=control_tasks,
                 )
             if client is None:
                 raise ValueError("at least one source provider is required")
