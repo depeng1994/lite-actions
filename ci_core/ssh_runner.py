@@ -70,6 +70,342 @@ def ssh(
     return run(host, command, timeout=timeout, check=check)
 
 
+AGENT_ACTIONS = frozenset({"prepare", "run", "finalize", "cancel"})
+AGENT_BIN = re.compile(r"^[A-Za-z0-9_./-]{1,256}\Z")
+
+
+def agent_binary(node: dict, pool: dict | None = None) -> str:
+    raw = (
+        node.get("agent_bin")
+        or (pool or {}).get("agent_bin")
+        or os.environ.get("LITE_ACTIONS_AGENT_BIN", "")
+        or "lite-actions-agent"
+    )
+    if (
+        not isinstance(raw, str)
+        or not AGENT_BIN.fullmatch(raw)
+        or ".." in Path(raw).parts
+    ):
+        raise ValueError("unsafe lite-actions-agent binary path")
+    return raw
+
+
+def agent_command(
+    action: str, payload: dict, *, agent_bin: str = "lite-actions-agent"
+) -> str:
+    if action not in AGENT_ACTIONS:
+        raise ValueError("unsupported lite-actions-agent action")
+    if (
+        not isinstance(agent_bin, str)
+        or not AGENT_BIN.fullmatch(agent_bin)
+        or ".." in Path(agent_bin).parts
+    ):
+        raise ValueError("unsafe lite-actions-agent binary path")
+    encoded = json.dumps(
+        payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    )
+    return f"{q(agent_bin)} {action} --payload {q(encoded)}"
+
+
+def parse_agent_json(output: str) -> dict:
+    for line in reversed((output or "").splitlines()):
+        text = line.strip()
+        if not text.startswith("{") or not text.endswith("}"):
+            continue
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return {}
+
+
+def _agent_error_detail(rc: int, stdout: str, stderr: str) -> str:
+    data = parse_agent_json(stdout)
+    if isinstance(data.get("error"), str) and data["error"].strip():
+        return data["error"].strip()[:200]
+    lines = [
+        line.strip()
+        for line in sanitized_lines([(stderr or "") + "\n" + (stdout or "")])
+        if line.strip()
+    ]
+    detail = lines[-1][:200] if lines else ""
+    return f"exit={rc} {detail}".rstrip()
+
+
+def agent_invoke(
+    node: dict,
+    action: str,
+    payload: dict,
+    *,
+    pool: dict | None = None,
+    timeout: int = 120,
+    runner=None,
+    retries: int = 1,
+) -> tuple[int, dict, str, str]:
+    exec_fn = runner if runner is not None else ssh
+    cmd = agent_command(action, payload, agent_bin=agent_binary(node, pool))
+    last_rc = 125
+    last_out = ""
+    last_err = ""
+    for attempt in range(max(1, retries)):
+        try:
+            proc = exec_fn(node["ssh"], cmd, timeout=timeout, check=False)
+            last_rc = getattr(proc, "returncode", 1)
+            last_out = getattr(proc, "stdout", "") or ""
+            last_err = getattr(proc, "stderr", "") or ""
+            data = parse_agent_json(last_out)
+            if last_rc == 0:
+                return 0, data, last_out, last_err
+            if last_rc != 255 or attempt + 1 >= retries:
+                return last_rc, data, last_out, last_err
+        except subprocess.TimeoutExpired:
+            last_rc = 124
+            last_err = f"agent {action} timed out after {timeout}s"
+            if attempt + 1 >= retries:
+                return 124, {}, "", last_err
+        except (OSError, RuntimeError) as exc:
+            last_rc = 255 if "exit=255" in str(exc) else 125
+            last_err = f"{type(exc).__name__}: {exc}"
+            if attempt + 1 >= retries:
+                return last_rc, {}, "", last_err
+    return last_rc, parse_agent_json(last_out), last_out, last_err
+
+
+def agent_prepare_payload(
+    node: dict,
+    nodes: list[dict],
+    case: dict,
+    task_id: str,
+    lease_id: str,
+    *,
+    pool: dict | None = None,
+) -> dict:
+    cli = case["cli"]
+    payload = {
+        "task_id": task_id,
+        "lease_id": lease_id,
+        "rank": int(node["position"]),
+        "nnodes": len(nodes),
+        "devices": list(node["devices"]),
+        "image_ref": cli["image_ref"],
+        "gitea_repo": cli["gitea_repo"],
+        "git_ref": cli["git_ref"],
+        "git_commit": cli["git_commit"],
+        "version_id": cli["version_id"],
+        "timeout_seconds": int(case["execution_timeout_seconds"]),
+    }
+    for key in ("user", "uid", "base_image_id"):
+        if cli.get(key) is not None:
+            payload[key] = cli[key]
+    assets_group = node.get("assets_group") or (pool or {}).get("assets_group")
+    if isinstance(assets_group, str) and assets_group:
+        payload["assets_group"] = assets_group
+    return payload
+
+
+def agent_run_payload(
+    node: dict,
+    nodes: list[dict],
+    case: dict,
+    task_id: str,
+    lease_id: str,
+    *,
+    pool: dict | None = None,
+) -> dict:
+    cli = case["cli"]
+    rank = int(node["position"])
+    merged_env = {}
+    if isinstance((pool or {}).get("runtime_env"), dict):
+        merged_env.update(pool["runtime_env"])
+    merged_env.update(cli.get("env") or {})
+    node_env = (cli.get("node_env") or {}).get(str(rank))
+    if isinstance(node_env, dict):
+        merged_env.update(node_env)
+    payload = {
+        "task_id": task_id,
+        "lease_id": lease_id,
+        "rank": rank,
+        "nnodes": len(nodes),
+        "node_ips": [n["node_ip"] for n in nodes],
+        "master_addr": nodes[0]["node_ip"],
+        "master_port": int(case.get("master_port", 16000)),
+        "hccl_if_base_port": int(case.get("hccl_if_base_port", 20000)),
+        "hccl_host_port_range": str(case.get("hccl_host_port_range", "24000-24063")),
+        "hccl_npu_port_range": str(case.get("hccl_npu_port_range", "28000-28063")),
+        "devices": list(node["devices"]),
+        "command": cli["commands"][str(rank)],
+        "env": merged_env,
+        "timeout_seconds": int(case["execution_timeout_seconds"]),
+        "version_id": cli["version_id"],
+    }
+    if node.get("network_interface"):
+        payload["network_interface"] = node["network_interface"]
+    for key in ("user", "uid"):
+        if cli.get(key) is not None:
+            payload[key] = cli[key]
+    return payload
+
+
+def agent_finalize_payload(
+    node: dict,
+    case: dict,
+    task_id: str,
+    lease_id: str,
+    *,
+    exit_code: int,
+    status: str,
+) -> dict:
+    cli = case["cli"]
+    payload = {
+        "task_id": task_id,
+        "lease_id": lease_id,
+        "rank": int(node["position"]),
+        "exit_code": int(exit_code),
+        "status": status,
+        "version_id": cli["version_id"],
+    }
+    for key in ("user", "uid"):
+        if cli.get(key) is not None:
+            payload[key] = cli[key]
+    return payload
+
+
+def agent_cancel_payload(
+    node: dict, task_id: str, lease_id: str, *, reason: str
+) -> dict:
+    return {
+        "task_id": task_id,
+        "lease_id": lease_id,
+        "rank": int(node["position"]),
+        "reason": reason,
+    }
+
+
+def agent_prepare_all(
+    nodes: list[dict],
+    case: dict,
+    task_id: str,
+    lease_id: str,
+    *,
+    pool: dict | None = None,
+    timeout: int = 600,
+    runner=None,
+) -> tuple[dict[str, dict], dict[str, str]]:
+    """Run host agent prepare concurrently on every allocated node."""
+    results: dict[str, dict] = {}
+    errors: dict[str, str] = {}
+
+    def _one(node: dict):
+        payload = agent_prepare_payload(node, nodes, case, task_id, lease_id, pool=pool)
+        rc, data, out, err = agent_invoke(
+            node, "prepare", payload, pool=pool, timeout=timeout, runner=runner
+        )
+        return node["host_id"], rc, data, out, err
+
+    with ThreadPoolExecutor(max_workers=max(1, len(nodes))) as executor:
+        futures = [executor.submit(_one, node) for node in nodes]
+        for future in as_completed(futures):
+            host_id, rc, data, out, err = future.result()
+            results[host_id] = {"rc": rc, "data": data, "stdout": out, "stderr": err}
+            if rc != 0:
+                errors[host_id] = _agent_error_detail(rc, out, err)
+    return results, errors
+
+
+def agent_cancel_all(
+    nodes: list[dict],
+    task_id: str,
+    lease_id: str,
+    *,
+    reason: str,
+    pool: dict | None = None,
+    timeout: int = 60,
+    runner=None,
+) -> tuple[set[str], dict[str, str], dict[str, dict]]:
+    """Stop containers and remove lease files concurrently on every node."""
+    revoked: set[str] = set()
+    errors: dict[str, str] = {}
+    responses: dict[str, dict] = {}
+
+    def _one(node: dict):
+        payload = agent_cancel_payload(node, task_id, lease_id, reason=reason)
+        rc, data, out, err = agent_invoke(
+            node,
+            "cancel",
+            payload,
+            pool=pool,
+            timeout=timeout,
+            runner=runner,
+            retries=3,
+        )
+        return node, rc, data, out, err
+
+    with ThreadPoolExecutor(max_workers=max(1, len(nodes))) as executor:
+        futures = [executor.submit(_one, node) for node in nodes]
+        for future in as_completed(futures):
+            node, rc, data, out, err = future.result()
+            host_id = node["host_id"]
+            responses[host_id] = data
+            if rc == 0 and data.get("lease_released", True):
+                revoked.add(node["ssh"])
+            else:
+                errors[host_id] = _agent_error_detail(rc, out, err)
+    return revoked, errors, responses
+
+
+def agent_finalize_all(
+    nodes: list[dict],
+    case: dict,
+    task_id: str,
+    lease_id: str,
+    *,
+    exit_codes: dict[str, int],
+    status: str,
+    pool: dict | None = None,
+    timeout: int = 180,
+    runner=None,
+) -> tuple[dict[str, dict], set[str], dict[str, str]]:
+    """Run host agent finalize concurrently across all allocated nodes."""
+    results: dict[str, dict] = {}
+    revoked: set[str] = set()
+    errors: dict[str, str] = {}
+
+    def _one(node: dict):
+        host_id = node["host_id"]
+        payload = agent_finalize_payload(
+            node,
+            case,
+            task_id,
+            lease_id,
+            exit_code=exit_codes.get(host_id, 125),
+            status=status,
+        )
+        rc, data, out, err = agent_invoke(
+            node,
+            "finalize",
+            payload,
+            pool=pool,
+            timeout=timeout,
+            runner=runner,
+            retries=2,
+        )
+        return node, rc, data, out, err
+
+    with ThreadPoolExecutor(max_workers=max(1, len(nodes))) as executor:
+        futures = [executor.submit(_one, node) for node in nodes]
+        for future in as_completed(futures):
+            node, rc, data, out, err = future.result()
+            host_id = node["host_id"]
+            results[host_id] = {"rc": rc, "data": data, "stdout": out, "stderr": err}
+            if rc == 0 and data.get("lease_released", True):
+                revoked.add(node["ssh"])
+            elif rc != 0:
+                errors[host_id] = _agent_error_detail(rc, out, err)
+    return results, revoked, errors
+
+
 def model_archive(
     sha: str,
     work: Path,

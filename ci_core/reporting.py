@@ -3,8 +3,17 @@
 import json
 from itertools import islice
 
-from ci_core.contract import REPO, worker_zone
+from ci_core.contract import CLI_PROVIDER, REPO, worker_zone
 from ci_core.logs import clean, sanitized_lines, yellow_lines
+
+
+def summarize_assets_group(assets_groups):
+    if not assets_groups:
+        return None
+    unique = sorted({str(v) for v in assets_groups.values() if v})
+    if not unique:
+        return None
+    return unique[0] if len(unique) == 1 else "mixed"
 
 
 def result_sha(run):
@@ -18,7 +27,18 @@ def marker(run, item):
     return f"Lite-CI-V3 {run['id']}:{run.get('run_attempt', 1)}{dispatch}:{item['case_id']}"
 
 
-def report(run, item, plan_digest, status, rc, lines, cleanup_verified=True):
+def report(
+    run,
+    item,
+    plan_digest,
+    status,
+    rc,
+    lines,
+    cleanup_verified=True,
+    *,
+    cli_result=None,
+    assets_groups=None,
+):
     result = dict(
         schema=3,
         repo=run.get("_ci_repo", REPO),
@@ -42,7 +62,75 @@ def report(run, item, plan_digest, status, rc, lines, cleanup_verified=True):
         result["dispatch_id"] = run["_ci_dispatch_id"]
     if run.get("_ci_source"):
         result["native_source"] = run["_ci_source"]
+    cli_meta = item.get("cli") if isinstance(item.get("cli"), dict) else None
+    if item.get("kind") == "cli" or cli_result is not None:
+        meta = cli_result if isinstance(cli_result, dict) else {}
+        version_id = meta.get("version_id") or (cli_meta or {}).get("version_id")
+        if version_id:
+            result["version_id"] = version_id
+        result["exit_codes"] = dict(meta.get("exit_codes") or {})
+        if meta.get("result_dir") is not None:
+            result["result_dir"] = meta["result_dir"]
+        timings = dict(meta.get("timings") or {})
+        if (
+            "submit_ms" not in timings
+            and cli_meta is not None
+            and cli_meta.get("submit_ms") is not None
+        ):
+            timings["submit_ms"] = cli_meta["submit_ms"]
+        if timings:
+            result["timings"] = timings
+    if assets_groups:
+        clean_groups = {
+            str(host): str(group) for host, group in assets_groups.items() if group
+        }
+        if clean_groups:
+            result["assets_groups"] = clean_groups
+            summary = summarize_assets_group(clean_groups)
+            if summary:
+                result["assets_group"] = summary
     return result
+
+
+def cli_result_payload(run, item, result, *, local_worker=None, max_bytes=1450):
+    if local_worker is not None and result["worker"] != local_worker:
+        raise ValueError("STATE_OWNER_MISMATCH")
+    cli_meta = item.get("cli") if isinstance(item.get("cli"), dict) else {}
+    lines = list(result.get("last_20_lines") or [])
+    if local_worker is not None and worker_zone(local_worker) == "yellow":
+        lines = yellow_lines(lines)
+    payload = {
+        "task_id": str(run["id"]),
+        "status": result["status"],
+        "exit_code": result["exit_code"],
+        "exit_codes": dict(result.get("exit_codes") or {}),
+        "result_dir": result.get("result_dir"),
+        "version_id": result.get("version_id") or cli_meta.get("version_id"),
+        "timings": dict(result.get("timings") or {}),
+        "cleanup_verified": bool(result["cleanup_verified"]),
+        "worker": result["worker"],
+        "target_pool": result["target_pool"],
+        "last_20_lines": lines,
+    }
+    if result.get("finished_at") is not None:
+        payload["finished_at"] = result["finished_at"]
+    if result.get("assets_group"):
+        payload["assets_group"] = result["assets_group"]
+    if result.get("assets_groups"):
+        payload["assets_groups"] = dict(result["assets_groups"])
+    while True:
+        encoded = json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        ).encode()
+        if len(encoded) <= max_bytes:
+            return payload
+        if payload["last_20_lines"]:
+            payload["last_20_lines"].pop()
+            continue
+        if "assets_groups" in payload:
+            payload.pop("assets_groups", None)
+            continue
+        raise ValueError("CLI result metadata exceeds upload budget")
 
 
 def body_for(run, item, result, *, local_worker=None):
@@ -77,6 +165,28 @@ def body_for(run, item, result, *, local_worker=None):
         result["last_20_lines"].pop()
 
 
+def _post_cli(
+    client,
+    run,
+    item,
+    result,
+    *,
+    local_worker=None,
+    verify_only=False,
+    retry=False,
+):
+    payload = cli_result_payload(run, item, result, local_worker=local_worker)
+    task_id = str(run["id"])
+    if verify_only:
+        current = client.workflow_status(task_id)
+        if current.get("status") == "completed":
+            return
+        raise ValueError("UNCONFIRMED_MANUAL_RECOVERY")
+    client.send_result(
+        task_id, payload, category="terminal_retry" if retry else "terminal"
+    )
+
+
 def post(
     client,
     run,
@@ -89,6 +199,17 @@ def post(
     verify_only=False,
     retry=False,
 ):
+    if run.get("_ci_provider") == CLI_PROVIDER:
+        _post_cli(
+            client,
+            run,
+            item,
+            result,
+            local_worker=local_worker,
+            verify_only=verify_only,
+            retry=retry,
+        )
+        return
     body = body_for(run, item, result, local_worker=local_worker)
     prefix = marker(run, item) + "\n"
     cache = {} if cache is None else cache
@@ -136,6 +257,10 @@ def progress_body(run, item, digest, phase):
 
 
 def progress(client, run, item, digest, phase, comment_id=None, *, retry=False):
+    if run.get("_ci_provider") == CLI_PROVIDER:
+        if hasattr(client, "send_progress"):
+            client.send_progress(str(run["id"]), phase)
+        return comment_id or f"cli:{run['id']}"
     body = progress_body(run, item, digest, phase)
     if comment_id:
         client.request("PATCH", f"/comments/{comment_id}", {"body": body})

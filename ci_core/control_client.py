@@ -166,6 +166,9 @@ def task_descriptor(key, record, *, reporter_id=None):
         "tm": record.get("phase_timestamps", {}),
         "reliable": int(bool(record.get("phase_timestamps", {}).get("QUEUED"))),
     }
+    cli_meta = item.get("cli") if isinstance(item.get("cli"), dict) else None
+    if cli_meta and cli_meta.get("version_id"):
+        result["vid"] = _bounded(cli_meta["version_id"], 32)
     compact = {name: value for name, value in result.items() if value is not None}
     # Under worst-case identity lengths + 80-char origin + 64-char Bearer token,
     # trim optional display fields dynamically so one TU / snapshot task item
@@ -432,18 +435,27 @@ class ControlClient:
             if phase in TERMINAL:
                 if alloc != current.get("allocation", []):
                     events.extend(self._lease_parts(base, tid, now, alloc))
-                events.append(
-                    {
-                        "t": "TF",
-                        "tid": tid,
-                        "ts": finished or now,
-                        "tm": task["tm"],
-                        "st": report.get("status", "INFRA_ERROR"),
-                        "ec": report.get("exit_code"),
-                        "cv": int(bool(report.get("cleanup_verified"))),
-                        "qu": int(bool(record.get("quarantined"))),
-                    }
-                )
+                tf_event = {
+                    "t": "TF",
+                    "tid": tid,
+                    "ts": finished or now,
+                    "tm": task["tm"],
+                    "st": report.get("status", "INFRA_ERROR"),
+                    "ec": report.get("exit_code"),
+                    "cv": int(bool(report.get("cleanup_verified"))),
+                    "qu": int(bool(record.get("quarantined"))),
+                }
+                if report.get("version_id"):
+                    tf_event["vid"] = _bounded(report["version_id"], 32)
+                if report.get("result_dir"):
+                    tf_event["rd"] = _bounded(report["result_dir"], 160)
+                if report.get("assets_group"):
+                    tf_event["ag"] = _bounded(report["assets_group"], 32)
+                if report.get("exit_codes"):
+                    tf_event["ecs"] = dict(report["exit_codes"])
+                if report.get("timings"):
+                    tf_event["tms"] = dict(report["timings"])
+                events.append(tf_event)
             elif phase != current.get("phase") or task["tm"] != current.get("times"):
                 events.append(
                     {

@@ -99,6 +99,44 @@ def _validate_qrun_policy(policy, context):
             raise ValueError(f"invalid {context} qrun_policy {key}")
 
 
+ASSETS_GROUP_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
+AGENT_BIN_RE = re.compile(r"^[A-Za-z0-9_./-]{1,256}\Z")
+DEFAULT_NODE_CAPABILITIES = ("train", "npu_smoke", "cli")
+ALLOWED_NODE_CAPABILITIES = frozenset(DEFAULT_NODE_CAPABILITIES)
+
+
+def _validate_assets_group(value, context):
+    if not isinstance(value, str) or not ASSETS_GROUP_RE.fullmatch(value):
+        raise ValueError(f"invalid {context} assets_group")
+
+
+def _validate_agent_bin(value, context):
+    if (
+        not isinstance(value, str)
+        or not AGENT_BIN_RE.fullmatch(value)
+        or ".." in Path(value).parts
+    ):
+        raise ValueError(f"invalid {context} agent_bin")
+
+
+def allocation_assets_groups(allocation, pool):
+    """Collect configured assets_group tags per allocated host for any pool."""
+    if not allocation or not isinstance(pool, dict):
+        return {}
+    pool_group = pool.get("assets_group")
+    by_host = {node["host_id"]: node for node in pool.get("nodes", [])}
+    groups = {}
+    for entry in allocation:
+        host_id = entry.get("host_id")
+        if not host_id:
+            continue
+        node = by_host.get(host_id, {})
+        group = node.get("assets_group") or pool_group
+        if isinstance(group, str) and group:
+            groups[host_id] = group
+    return groups
+
+
 def validate_pools(pools, workers):
     if not isinstance(pools, dict) or len(pools) > 32:
         raise ValueError("invalid Pools document")
@@ -125,6 +163,10 @@ def validate_pools(pools, workers):
             _validate_qrun_policy(pool["qrun_policy"], "pool")
         if "qrun_only" in pool and type(pool["qrun_only"]) is not bool:
             raise ValueError("qrun_only must be a boolean")
+        if "assets_group" in pool:
+            _validate_assets_group(pool["assets_group"], "pool")
+        if "agent_bin" in pool:
+            _validate_agent_bin(pool["agent_bin"], "pool")
         if pool.get("owner") not in workers:
             raise ValueError("unknown pool owner")
         reclaim = pool.get("force_reclaim", False)
@@ -137,6 +179,10 @@ def validate_pools(pools, workers):
                 _validate_qrun_policy(node["qrun_policy"], "node")
             if "qrun_only" in node and type(node["qrun_only"]) is not bool:
                 raise ValueError("node qrun_only must be a boolean")
+            if "assets_group" in node:
+                _validate_assets_group(node["assets_group"], "node")
+            if "agent_bin" in node:
+                _validate_agent_bin(node["agent_bin"], "node")
             for group in node.get("allocation_groups", []):
                 if "paused" in group and group["paused"] is not True:
                     raise ValueError("paused must be true when specified")
@@ -150,11 +196,11 @@ def validate_pools(pools, workers):
                 raise ValueError(
                     "node pythonpath must be one absolute dependency directory"
                 )
-            capabilities = node.get("capabilities", ["train", "npu_smoke"])
+            capabilities = node.get("capabilities", list(DEFAULT_NODE_CAPABILITIES))
             if (
                 not isinstance(capabilities, list)
                 or any(
-                    not isinstance(k, str) or k not in {"train", "npu_smoke"}
+                    not isinstance(k, str) or k not in ALLOWED_NODE_CAPABILITIES
                     for k in capabilities
                 )
                 or len(capabilities) != len(set(capabilities))
@@ -350,7 +396,7 @@ def resolve_pool_default_docker(pool, *, kind):
         for node in pool["nodes"]
         if not node.get("paused")
         and not node.get("probe_unavailable")
-        and kind in node.get("capabilities", ["train", "npu_smoke"])
+        and kind in node.get("capabilities", list(DEFAULT_NODE_CAPABILITIES))
         and any(
             group.get("verified")
             and not group.get("paused")
@@ -377,9 +423,9 @@ def runtime_case(item, pools, worker):
     if pool["owner"] != identity["zone"]:
         raise ValueError("POOL_OWNER_MISMATCH")
     docker = item["docker"]
-    if docker is None and item["kind"] != "worker_probe":
+    if docker is None and item["kind"] not in {"worker_probe", "cli"}:
         docker = resolve_pool_default_docker(pool, kind=item["kind"])
-    return dict(
+    case = dict(
         name=item["case_id"],
         pool=item["target_pool"],
         resources=item["resources"],
@@ -390,6 +436,9 @@ def runtime_case(item, pools, worker):
         execution_timeout_seconds=item["execution_timeout_seconds"],
         force_reclaim=pool.get("force_reclaim", False),
     )
+    if item["kind"] == "cli":
+        case["cli"] = item["cli"]
+    return case
 
 
 def identify_worker(addresses, assigned, asserted=None):

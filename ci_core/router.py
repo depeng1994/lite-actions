@@ -16,8 +16,15 @@ from contextlib import ExitStack
 from copy import deepcopy
 from pathlib import Path
 
-from ci_core.config import PoolDefaultError, load_active_pools, runtime_case
+from ci_core.config import (
+    DEFAULT_NODE_CAPABILITIES,
+    PoolDefaultError,
+    allocation_assets_groups,
+    load_active_pools,
+    runtime_case,
+)
 from ci_core.contract import (
+    CLI_PROVIDER,
     LIFECYCLE_KINDS,
     PR_SMOKE_WORKFLOW,
     REPO,
@@ -34,6 +41,7 @@ from ci_core.permissions import DIAGNOSTIC_DIR_MODE, DIAGNOSTIC_FILE_MODE
 from ci_core.plan import verify_definition
 from ci_core.reporting import (
     body_for,
+    cli_result_payload,
     post,
     progress,
     progress_body,
@@ -70,7 +78,8 @@ def _is_pr_smoke(run):
 
 
 def task_key(run, item):
-    prefix = "gitcode:" if run.get("_ci_provider") == "gitcode" else ""
+    provider = run.get("_ci_provider", "github")
+    prefix = f"{provider}:" if provider != "github" else ""
     dispatch = f":{run['_ci_dispatch_id']}" if run.get("_ci_dispatch_id") else ""
     return f"{prefix}{run.get('_ci_repo', REPO)}:{run['id']}:{run.get('run_attempt', 1)}{dispatch}:{item['case_id']}"
 
@@ -95,7 +104,9 @@ def eligible_topologies(case, pools, *, include_paused=False):
         for allocation in options
         if all(
             case.get("kind", "train")
-            in inventory[n["host_id"]].get("capabilities", ["train", "npu_smoke"])
+            in inventory[n["host_id"]].get(
+                "capabilities", list(DEFAULT_NODE_CAPABILITIES)
+            )
             for n in allocation
         )
     ]
@@ -140,7 +151,7 @@ def queue_telemetry(worker, pools, records, quarantine):
     for key, record in ordered_queued(records):
         item = record["item"]
         pool, kind = item["target_pool"], item["kind"]
-        if kind not in {"train", "npu_smoke"}:
+        if kind not in {"train", "npu_smoke", "cli"}:
             continue
         queue = rows.setdefault((pool, kind), [])
         try:
@@ -172,6 +183,7 @@ TRAIN_QUEUE_TIMEOUT_SECONDS = 72 * 3600
 def queue_timeout(kind):
     return {
         "train": TRAIN_QUEUE_TIMEOUT_SECONDS,
+        "cli": TRAIN_QUEUE_TIMEOUT_SECONDS,
         "worker_probe": 3600,
         "test_worker_deploy": 3600,
         "test_worker_cleanup": 3600,
@@ -680,7 +692,7 @@ class Router:
                 self.state.update(key, progress_id=ident, last_sent_phase="QUEUED")
                 return
             client = self.client_for(run)
-            if n:
+            if n and run.get("_ci_provider") != CLI_PROVIDER:
                 target = progress_body(run, item, r["digest"], "QUEUED")
                 matches = [
                     c
@@ -806,7 +818,10 @@ class Router:
                         "path": str(self.case_folder(key) / "pipeline.log"),
                     },
                 )
-                body_for(run, item, minimal, local_worker=self.worker)
+                if run.get("_ci_provider") == CLI_PROVIDER:
+                    cli_result_payload(run, item, minimal, local_worker=self.worker)
+                else:
+                    body_for(run, item, minimal, local_worker=self.worker)
             entries.append(
                 (
                     key,
@@ -880,7 +895,7 @@ class Router:
                     return
                 generic_source = None
                 if (
-                    run.get("_ci_provider") != "gitcode"
+                    run.get("_ci_provider") not in {"gitcode", CLI_PROVIDER}
                     and not _is_self_smoke(run)
                     and not _is_pr_smoke(run)
                 ):
@@ -1058,13 +1073,28 @@ class Router:
         diagnostic=None,
         allocation=None,
         published_by_broker=False,
+        cli_result=None,
     ):
         if getattr(self, "_coordinator_active", False) is True:
             self.coordinator.clear_production_waiter(key)
         r = self.state.read()[key]
         final_allocation = allocation if allocation is not None else r.get("allocation")
+        pool_name = r["item"].get("target_pool")
+        assets_groups = allocation_assets_groups(
+            final_allocation, self.pools.get(pool_name) if pool_name else None
+        )
         if published_by_broker:
-            result = report(r["run"], r["item"], r["digest"], status, rc, lines, clean)
+            result = report(
+                r["run"],
+                r["item"],
+                r["digest"],
+                status,
+                rc,
+                lines,
+                clean,
+                cli_result=cli_result,
+                assets_groups=assets_groups,
+            )
             if locator is not None:
                 self.finalize_report(result, locator)
             self.state.update(
@@ -1128,7 +1158,17 @@ class Router:
                     raise ValueError
             except Exception:
                 status, rc, lines = "INFRA_ERROR", 125, ["INFRA_PUBLICATION_UNVERIFIED"]
-        result = report(r["run"], r["item"], r["digest"], status, rc, lines, clean)
+        result = report(
+            r["run"],
+            r["item"],
+            r["digest"],
+            status,
+            rc,
+            lines,
+            clean,
+            cli_result=cli_result,
+            assets_groups=assets_groups,
+        )
         if self.deployment is not None:
             if locator is None:
                 path = self.case_folder(key) / "pipeline.log"
@@ -1306,62 +1346,64 @@ class Router:
                     locator=locator,
                 )
                 return
-            if "env_vars" in item:
-                raw_env = item["env_vars"]
-                if run.get("_ci_provider") == "gitcode":
-                    self.client_for(run).validate_current(run)
-            else:
-                with tempfile.TemporaryDirectory(prefix="lite-definition-") as tmp:
-                    source_repo = run.get("_ci_repo", REPO)
-                    archive = model_archive(
-                        run.get("_ci_execution_sha", run["head_sha"]),
-                        Path(tmp),
-                        source_repo=source_repo,
-                        provider=run.get("_ci_provider", "github"),
-                        fallback_repo=run.get("_ci_source_repo"),
-                        source_pr=(
-                            run["_ci_pr_number"]
-                            if run.get("_ci_source", {}).get("mode") == "merge_result"
-                            else None
-                        ),
-                    )
-                    definition = verify_definition(
-                        archive, item, r["defaults"], repo=source_repo
-                    )
-                if run.get("_ci_provider") == "gitcode":
-                    self.client_for(run).validate_current(run)
-                raw_env = definition["env_vars"]
-            from ci_core.registry import validate_case_environment
+            if item["kind"] != "cli":
+                if "env_vars" in item:
+                    raw_env = item["env_vars"]
+                    if run.get("_ci_provider") == "gitcode":
+                        self.client_for(run).validate_current(run)
+                else:
+                    with tempfile.TemporaryDirectory(prefix="lite-definition-") as tmp:
+                        source_repo = run.get("_ci_repo", REPO)
+                        archive = model_archive(
+                            run.get("_ci_execution_sha", run["head_sha"]),
+                            Path(tmp),
+                            source_repo=source_repo,
+                            provider=run.get("_ci_provider", "github"),
+                            fallback_repo=run.get("_ci_source_repo"),
+                            source_pr=(
+                                run["_ci_pr_number"]
+                                if run.get("_ci_source", {}).get("mode")
+                                == "merge_result"
+                                else None
+                            ),
+                        )
+                        definition = verify_definition(
+                            archive, item, r["defaults"], repo=source_repo
+                        )
+                    if run.get("_ci_provider") == "gitcode":
+                        self.client_for(run).validate_current(run)
+                    raw_env = definition["env_vars"]
+                from ci_core.registry import validate_case_environment
 
-            # The model selects values; only the deployment may authorize
-            # ASCEND_SET_ENV_PATH and any explicitly constrained keys.
-            rules = (
-                self.workers[getattr(self, "zone", self.worker)]
-                .get("case_environments", {})
-                .get(case["docker"], {})
-            )
-            raw_env = dict(raw_env)
-            keys = (
-                ("ASCEND_SET_ENV_PATH", "HF_ASSETS_PATH")
-                if item["kind"] == "train"
-                else ("ASCEND_SET_ENV_PATH",)
-            )
-            for name in keys:
-                allowed = rules.get(name)
-                if name not in raw_env and isinstance(allowed, list) and allowed:
-                    raw_env[name] = allowed[0]
-            environment = validate_case_environment(raw_env, kind=item["kind"])
-            approved_setup = rules.get("ASCEND_SET_ENV_PATH")
-            if type(approved_setup) is not list or (
-                environment.get("ASCEND_SET_ENV_PATH") not in approved_setup
-            ):
-                raise ValueError("MODEL_ENV_NOT_APPROVED")
-            if any(
-                k in rules and (type(rules[k]) is not list or v not in rules[k])
-                for k, v in environment.items()
-            ):
-                raise ValueError("MODEL_ENV_NOT_APPROVED")
-            case = {**case, "verified_env": environment}
+                # The model selects values; only the deployment may authorize
+                # ASCEND_SET_ENV_PATH and any explicitly constrained keys.
+                rules = (
+                    self.workers[getattr(self, "zone", self.worker)]
+                    .get("case_environments", {})
+                    .get(case["docker"], {})
+                )
+                raw_env = dict(raw_env)
+                keys = (
+                    ("ASCEND_SET_ENV_PATH", "HF_ASSETS_PATH")
+                    if item["kind"] == "train"
+                    else ("ASCEND_SET_ENV_PATH",)
+                )
+                for name in keys:
+                    allowed = rules.get(name)
+                    if name not in raw_env and isinstance(allowed, list) and allowed:
+                        raw_env[name] = allowed[0]
+                environment = validate_case_environment(raw_env, kind=item["kind"])
+                approved_setup = rules.get("ASCEND_SET_ENV_PATH")
+                if type(approved_setup) is not list or (
+                    environment.get("ASCEND_SET_ENV_PATH") not in approved_setup
+                ):
+                    raise ValueError("MODEL_ENV_NOT_APPROVED")
+                if any(
+                    k in rules and (type(rules[k]) is not list or v not in rules[k])
+                    for k, v in environment.items()
+                ):
+                    raise ValueError("MODEL_ENV_NOT_APPROVED")
+                case = {**case, "verified_env": environment}
             if run.get("_ci_source"):
                 case = {**case, "native_source": run["_ci_source"]}
             subrun = {
@@ -1399,20 +1441,33 @@ class Router:
                 launched = False
                 raise ExternalNpuOccupancy("New occupancy before rank dispatch")
             self.transition(key, "CLEANING")
-            from ci_core.reporting import case_passed
+            if item["kind"] == "cli":
+                status = (
+                    "CANCELLED"
+                    if cancel.is_set() or execution.exit_code == 130
+                    else "TIMED_OUT"
+                    if execution.exit_code == 124
+                    else "INFRA_ERROR"
+                    if execution.infra_error or not execution.release_verified
+                    else "PASS"
+                    if execution.exit_code == 0
+                    else "FAIL"
+                )
+            else:
+                from ci_core.reporting import case_passed
 
-            valid = case_passed(execution.log, item["test_id"])
-            status = (
-                "CANCELLED"
-                if cancel.is_set() or execution.exit_code == 130
-                else "TIMED_OUT"
-                if execution.exit_code == 124
-                else "INFRA_ERROR"
-                if not execution.release_verified
-                else "PASS"
-                if execution.exit_code == 0 and valid
-                else "FAIL"
-            )
+                valid = case_passed(execution.log, item["test_id"])
+                status = (
+                    "CANCELLED"
+                    if cancel.is_set() or execution.exit_code == 130
+                    else "TIMED_OUT"
+                    if execution.exit_code == 124
+                    else "INFRA_ERROR"
+                    if not execution.release_verified
+                    else "PASS"
+                    if execution.exit_code == 0 and valid
+                    else "FAIL"
+                )
             self.finish(
                 key,
                 status,
@@ -1421,6 +1476,7 @@ class Router:
                 execution.release_verified,
                 locator=execution.locator,
                 diagnostic=execution.diagnostic,
+                cli_result=execution.cli_result,
             )
         except ExternalNpuOccupancy:
             if launched:
