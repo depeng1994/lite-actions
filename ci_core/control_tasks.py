@@ -43,6 +43,25 @@ TERMINAL_TASK_STATES = CANCELLED_TASK_STATES | frozenset(
         "NOT_RUN",
     }
 )
+_REPORT_STATUS_MAP = {
+    "QUEUED": "queued",
+    "PENDING": "queued",
+    "RESERVED": "staging",
+    "STAGING": "staging",
+    "PREPARE": "staging",
+    "RUNNING": "running",
+    "IN_PROGRESS": "running",
+    "PASS": "passed",
+    "PASSED": "passed",
+    "FAIL": "failed",
+    "FAILED": "failed",
+    "INFRA_ERROR": "failed",
+    "RESOURCE_TIMEOUT": "failed",
+    "NOT_RUN": "failed",
+    "TIMED_OUT": "timed_out",
+    "CANCELLED": "cancelled",
+    "CANCELED": "cancelled",
+}
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -166,6 +185,8 @@ class ControlCenterTaskClient:
         raw_status = str(task.get("status") or task.get("state") or "QUEUED").upper()
         if task.get("cancel_requested") is True or raw_status not in ACTIVE_TASK_STATES:
             return None
+        if raw_status in {"QUEUED", "PENDING"} and task.get("can_start") is False:
+            return None
         task_id = task.get("task_id") or task.get("id")
         if not isinstance(task_id, str) or not CLI_TASK_ID.fullmatch(task_id):
             return None
@@ -188,7 +209,7 @@ class ControlCenterTaskClient:
         except (ValueError, TypeError, OverflowError):
             return None
         task_name = task.get("task_name") or task.get("name") or task_id
-        user = task.get("user")
+        user = task.get("user") or task.get("user_id")
         actor = {"login": user} if isinstance(user, str) and user else {}
         return {
             "_ci_provider": CLI_PROVIDER,
@@ -225,20 +246,51 @@ class ControlCenterTaskClient:
         return runs
 
     def _build_cli_payload(self, task: dict, run: dict) -> dict:
+        image_ref = task.get("image_ref")
+        image_digest = task.get("image_digest")
+        if (
+            isinstance(image_ref, str)
+            and "@sha256:" not in image_ref
+            and isinstance(image_digest, str)
+            and image_digest.startswith("sha256:")
+        ):
+            image_ref = f"{image_ref}@{image_digest}"
+        raw_env = task.get("env", {})
+        node_env = task.get("node_env")
+        if (
+            isinstance(raw_env, dict)
+            and isinstance(raw_env.get("global"), dict)
+            and node_env is None
+            and set(raw_env).issubset({"global", "nodes"})
+        ):
+            env = raw_env["global"]
+            node_env = raw_env.get("nodes")
+        else:
+            env = raw_env
         cli = {
-            "image_ref": task.get("image_ref"),
+            "image_ref": image_ref,
             "gitea_repo": task.get("gitea_repo"),
             "git_ref": task.get("git_ref"),
             "git_commit": task.get("git_commit"),
             "nnodes": task.get("nnodes"),
             "ngpus_per_node": task.get("ngpus_per_node"),
             "commands": task.get("commands"),
-            "env": task.get("env", {}),
+            "env": env,
             "timeout_minute": task.get("timeout_minute"),
             "version_id": task.get("version_id"),
             "task_id": str(run["id"]),
         }
-        for optional in ("node_env", "user", "uid", "base_image_id", "submit_ms"):
+        if node_env is not None:
+            cli["node_env"] = node_env
+        user = task.get("user") or task.get("user_id")
+        if user is not None:
+            cli["user"] = user
+        submit_ms = task.get("submit_ms")
+        if submit_ms is None and isinstance(task.get("stage_timings"), dict):
+            submit_ms = task["stage_timings"].get("submit_ms")
+        if submit_ms is not None:
+            cli["submit_ms"] = submit_ms
+        for optional in ("uid", "base_image_id"):
             if task.get(optional) is not None:
                 cli[optional] = task[optional]
         return cli
@@ -330,20 +382,30 @@ class ControlCenterTaskClient:
             raise ValueError("invalid CLI task ID")
         if not isinstance(payload, dict):
             raise ValueError("CLI result payload must be a JSON object")
-        return self.request("POST", f"/api/v1/worker/tasks/{task_id}/result", payload)
+        body = dict(payload)
+        raw_status = str(body.get("status") or "").upper()
+        if raw_status in _REPORT_STATUS_MAP:
+            body.setdefault("result_status", raw_status)
+            body["status"] = _REPORT_STATUS_MAP[raw_status]
+        if "timings" in body and "stage_timings" not in body:
+            body["stage_timings"] = body.pop("timings")
+        return self.request("POST", f"/api/v1/worker/tasks/{task_id}/report", body)
 
     def send_progress(self, task_id: str, phase: str, *, allocation=None):
         if not isinstance(task_id, str) or not CLI_TASK_ID.fullmatch(task_id):
             raise ValueError("invalid CLI task ID")
+        mapped = _REPORT_STATUS_MAP.get(str(phase or "").upper())
         body = {
             "task_id": task_id,
             "worker": self.worker,
             "phase": phase,
         }
+        if mapped is not None:
+            body["status"] = mapped
         if allocation is not None:
-            body["allocation"] = allocation
+            body["allocated_nodes"] = allocation
         try:
-            return self.request("POST", f"/api/v1/worker/tasks/{task_id}/status", body)
+            return self.request("POST", f"/api/v1/worker/tasks/{task_id}/report", body)
         except Exception as exc:
             logging.warning(
                 "Control Center CLI status update deferred for %s (%s)",

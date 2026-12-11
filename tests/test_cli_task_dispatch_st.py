@@ -121,12 +121,26 @@ class FakeControlServer:
                     return {"task": copy.deepcopy(self.tasks[task_id])}
             if len(parts) == 6 and parts[:4] == ["api", "v1", "worker", "tasks"]:
                 task_id, sub = parts[4], parts[5]
-                if method == "POST" and sub == "result":
-                    self.results[task_id] = copy.deepcopy(data)
-                    self.tasks[task_id]["status"] = data["status"]
-                    return {"ok": True}
-                if method == "POST" and sub == "status":
-                    self.statuses.append(copy.deepcopy(data))
+                if method == "POST" and sub == "report":
+                    status = str(data.get("status") or "")
+                    allowed = {
+                        "queued",
+                        "staging",
+                        "running",
+                        "passed",
+                        "failed",
+                        "timed_out",
+                        "cancelled",
+                    }
+                    if status and status not in allowed:
+                        raise ValueError(f"invalid report status: {status!r}")
+                    if status in {"passed", "failed", "timed_out", "cancelled"}:
+                        self.results[task_id] = copy.deepcopy(data)
+                        self.tasks[task_id]["status"] = status
+                    else:
+                        self.statuses.append(copy.deepcopy(data))
+                        if status:
+                            self.tasks[task_id]["status"] = status
                     return {"ok": True}
             raise ValueError(f"unexpected Control Center call: {method} {path}")
 
@@ -242,14 +256,15 @@ class CliTaskDispatchEndToEndST(unittest.TestCase):
 
             self.assertIn(task_id, server.results)
             reported = server.results[task_id]
-            self.assertEqual(reported["status"], "INFRA_ERROR")
+            self.assertEqual(reported["status"], "failed")
+            self.assertEqual(reported["result_status"], "INFRA_ERROR")
             self.assertTrue(reported["cleanup_verified"])
             self.assertEqual(reported["version_id"], VERSION_ID)
             self.assertEqual(reported["exit_codes"], {host0: 0, host1: 1})
             self.assertEqual(reported["assets_group"], "209")
             self.assertEqual(reported["assets_groups"], {host0: "209", host1: "209"})
-            self.assertEqual(reported["timings"]["submit_ms"], 450)
-            self.assertEqual(reported["timings"]["stage_a_ms"], 1200)
+            self.assertEqual(reported["stage_timings"]["submit_ms"], 450)
+            self.assertEqual(reported["stage_timings"]["stage_a_ms"], 1200)
             self.assertTrue(
                 any(host1 in line for line in reported["last_20_lines"]),
                 f"failing host {host1} missing from {reported['last_20_lines']}",
@@ -368,7 +383,8 @@ class CliTaskDispatchEndToEndST(unittest.TestCase):
 
             self.assertIn(task_id, server.results)
             reported = server.results[task_id]
-            self.assertEqual(reported["status"], "CANCELLED")
+            self.assertEqual(reported["status"], "cancelled")
+            self.assertEqual(reported["result_status"], "CANCELLED")
             self.assertEqual(reported["exit_code"], 130)
             self.assertEqual(reported["result_dir"], expected_result_dir)
             self.assertEqual(reported["version_id"], VERSION_ID)
@@ -377,7 +393,7 @@ class CliTaskDispatchEndToEndST(unittest.TestCase):
             self.assertEqual(reported["assets_group"], "mixed")
             self.assertEqual(reported["assets_groups"], {host0: "209", host1: "211"})
             self.assertEqual(
-                reported["timings"],
+                reported["stage_timings"],
                 {
                     "submit_ms": 300,
                     "stage_a_ms": 950,
