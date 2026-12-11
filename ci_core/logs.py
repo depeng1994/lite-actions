@@ -11,13 +11,14 @@ from ci_core.config import DEFAULT_STAGE_ROOT
 
 ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 RUN_LOG = r"/[A-Za-z0-9_-]+/(?:node[0-9]+/)?run\.log"
+# The log of a case lies below the stage root of its node. A reader that names no root
+# accepts the default and the shared disk that pools which did not move still use.
+TRUSTED_STAGE_ROOTS = (DEFAULT_STAGE_ROOT, "/mnt/share/ci_tests")
 
 
 def is_run_log(path: str, stage_root: str | None = None) -> bool:
-    """The log of a case lies below its stage root; a reader that names none trusts the default."""
-    return bool(
-        re.fullmatch(re.escape(stage_root or DEFAULT_STAGE_ROOT) + RUN_LOG, path)
-    )
+    roots = TRUSTED_STAGE_ROOTS if stage_root is None else (stage_root,)
+    return any(re.fullmatch(re.escape(root) + RUN_LOG, path) for root in roots)
 
 
 METRIC = re.compile(r"tps\b|elapsed_time_per_step|\bstep:\s*[1-9]|\bloss:", re.I)
