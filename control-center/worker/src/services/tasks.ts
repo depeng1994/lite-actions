@@ -1,14 +1,20 @@
 import {type Context, HttpError} from "../router";
-import type {SqlStatement, SqlStore} from "../storage/sqlStore";
-import type {CliTaskStatus, CliTaskView} from "../types/api";
+import type {SqlStore} from "../storage/sqlStore";
+import type {CliTaskStatus, CliTaskView, WorkerId} from "../types/api";
 import {auditStatement} from "./audit";
 import {
-  array, CLI_TASK_ID, CLI_TASK_STATUSES, CLI_USER_ID, CLI_VERSION_ID, GIT_COMMIT, IMAGE_DIGEST,
-  integer, invalid, member, nullableInt, nullableString, object, POOL, REPO, string,
+  array, CLI_GIT_REF, CLI_IMAGE_REF, CLI_TASK_ID, CLI_TASK_STATUSES, CLI_USER_ID, CLI_VERSION_ID,
+  GIT_COMMIT, IMAGE_DIGEST, integer, invalid, member, nullableInt, nullableString, object, POOL,
+  REPO, string,
 } from "../utils/validate";
 
 export const MAX_RUNNING_PER_USER = 2;
 export const MAX_UNFINISHED_PER_USER = 4;
+
+const MAX_NNODES = 16;
+const MAX_NGPUS_PER_NODE = 16;
+const MAX_TIMEOUT_MINUTE = 240;
+const REPORT_CAS_ATTEMPTS = 3;
 
 const RUNNING_STATUSES = new Set<CliTaskStatus>(["staging", "running", "cancelling"]);
 const ACTIVE_STATUSES = new Set<CliTaskStatus>(["queued", "staging", "running", "cancelling"]);
@@ -18,9 +24,8 @@ const WORKER_REPORT_STATUSES = [
 ] as const;
 
 const NO_CTRL = /^[^\x00-\x1f\x7f]+$/;
-const NO_WS_OR_CTRL = /^[^\x00-\x20\x7f]+$/;
 const STAGE_KEY = /^[A-Za-z0-9_.-]{1,64}$/;
-const RANK_KEY = /^[A-Za-z0-9_.-]{1,32}$/;
+const RANK_KEY = /^[A-Za-z0-9_.:-]{1,64}$/;
 
 const BEIJING_PARTS = new Intl.DateTimeFormat("en-GB", {
   timeZone: "Asia/Shanghai",
@@ -119,7 +124,7 @@ function resolveBearerUserId(context: Context, input: Record<string, unknown>, r
   return resolved;
 }
 
-function parseCommands(input: Record<string, unknown>): string {
+function parseCommands(input: Record<string, unknown>, nnodes: number): string {
   let raw: unknown = input.commands;
   if (raw === undefined && typeof input.commands_json === "string") {
     try {
@@ -128,24 +133,16 @@ function parseCommands(input: Record<string, unknown>): string {
       invalid("commands_json");
     }
   }
-  if (Array.isArray(raw)) {
-    const items = array(raw, "commands", 256).map(item => {
-      const cmd = string(item, "command", 4096);
-      if (!cmd.trim()) invalid("command");
-      return cmd;
-    });
-    if (!items.length) invalid("commands");
-    return JSON.stringify(items);
-  }
   const map = object(raw, "commands");
   const entries = Object.entries(map);
-  if (!entries.length || entries.length > 256) invalid("commands");
+  if (entries.length !== nnodes) invalid("commands");
   const normalized: Record<string, string> = {};
-  for (const [rank, value] of entries) {
-    string(rank, "command rank", 32, RANK_KEY);
-    const cmd = string(value, "command", 4096);
+  for (let rank = 0; rank < nnodes; rank += 1) {
+    const key = String(rank);
+    if (!Object.hasOwn(map, key)) invalid("commands");
+    const cmd = string(map[key], "command", 4096);
     if (!cmd.trim()) invalid("command");
-    normalized[rank] = cmd;
+    normalized[key] = cmd;
   }
   return JSON.stringify(normalized);
 }
@@ -178,8 +175,15 @@ function parseEnv(input: Record<string, unknown>): string {
       invalid("env_json");
     }
   }
-  if (raw === undefined || raw === null) return "{}";
-  const normalized = validateEnvObject(raw);
+  let normalized: Record<string, unknown> = raw === undefined || raw === null ? {} : validateEnvObject(raw);
+  if (input.node_env !== undefined && input.node_env !== null) {
+    const nodesEnv = validateEnvObject(input.node_env, 1);
+    if (Object.hasOwn(normalized, "global") || Object.hasOwn(normalized, "nodes")) {
+      normalized = {...normalized, nodes: nodesEnv};
+    } else {
+      normalized = {global: normalized, nodes: nodesEnv};
+    }
+  }
   const serialized = JSON.stringify(normalized);
   if (new TextEncoder().encode(serialized).length > 32 * 1024) invalid("env");
   return serialized;
@@ -266,10 +270,35 @@ async function loadUserRunningCounts(db: SqlStore): Promise<Map<string, number>>
   return new Map(results.map(row => [row.user_id, Number(row.count)]));
 }
 
+async function loadPoolOwners(db: SqlStore): Promise<Map<string, WorkerId>> {
+  const row = await db.prepare("SELECT config_json FROM pools_configs ORDER BY revision DESC LIMIT 1")
+    .first<{config_json: string}>();
+  const owners = new Map<string, WorkerId>();
+  if (!row?.config_json) return owners;
+  try {
+    const pools = JSON.parse(row.config_json) as Record<string, {owner?: unknown}>;
+    for (const [poolName, pool] of Object.entries(pools)) {
+      if (pool && (pool.owner === "blue" || pool.owner === "yellow")) {
+        owners.set(poolName, pool.owner);
+      }
+    }
+  } catch {
+    return owners;
+  }
+  return owners;
+}
+
+function assertWorkerPoolOwnership(context: Context, pool: string, poolOwners: Map<string, WorkerId>): void {
+  if (context.workerId && poolOwners.get(pool) !== context.workerId) {
+    throw new HttpError(403, "FORBIDDEN_POOL_OWNER", `Worker ${context.workerId} does not own pool ${pool}`);
+  }
+}
+
 function formatTaskRow(
   row: CliTaskRow,
   queuePositions: Map<string, number>,
   userRunningCounts: Map<string, number>,
+  poolOwners: Map<string, WorkerId>,
   options: {publicView?: boolean} = {},
 ): CliTaskView {
   const queuePos = row.status === "queued" ? (queuePositions.get(row.task_id) ?? null) : null;
@@ -280,6 +309,7 @@ function formatTaskRow(
     user_id: row.user_id,
     task_name: row.task_name,
     pool: row.pool,
+    worker: poolOwners.get(row.pool) ?? null,
     status: row.status,
     nnodes: row.nnodes,
     ngpus_per_node: row.ngpus_per_node,
@@ -305,48 +335,40 @@ function formatTaskRow(
     finished_at: row.finished_at ?? null,
   };
   if (!options.publicView) {
-    view.commands = safeParseJson<Record<string, string> | string[]>(row.commands_json, {});
+    view.commands = safeParseJson<Record<string, string>>(row.commands_json, {});
     view.env = safeParseJson<Record<string, unknown>>(row.env_json, {});
   }
   return view;
 }
 
-async function formatSingleTask(db: SqlStore, row: CliTaskRow, options: {publicView?: boolean} = {}): Promise<CliTaskView> {
-  const [queuePositions, userRunningCounts] = await Promise.all([
+async function formatSingleTask(
+  db: SqlStore,
+  row: CliTaskRow,
+  options: {publicView?: boolean} = {},
+  preloadedPoolOwners?: Map<string, WorkerId>,
+): Promise<CliTaskView> {
+  const [queuePositions, userRunningCounts, poolOwners] = await Promise.all([
     loadQueuePositions(db, row.pool),
     loadUserRunningCounts(db),
+    preloadedPoolOwners ? Promise.resolve(preloadedPoolOwners) : loadPoolOwners(db),
   ]);
-  return formatTaskRow(row, queuePositions, userRunningCounts, options);
+  return formatTaskRow(row, queuePositions, userRunningCounts, poolOwners, options);
 }
 
-async function checkUserUnfinishedCap(db: SqlStore, userId: string): Promise<void> {
-  const counts = await db.prepare(`
-    SELECT COUNT(*) AS unfinished
-    FROM cli_tasks
-    WHERE user_id=? AND status IN ('queued', 'staging', 'running', 'cancelling')
-  `).bind(userId).first<{unfinished: number}>();
-  if (Number(counts?.unfinished ?? 0) >= MAX_UNFINISHED_PER_USER) {
-    throw new HttpError(
-      429,
-      "USER_CONCURRENCY_LIMIT",
-      `User ${userId} reached the limit of ${MAX_UNFINISHED_PER_USER} unfinished tasks`,
-    );
-  }
+function userConcurrencyLimitError(userId: string): HttpError {
+  return new HttpError(
+    429,
+    "USER_CONCURRENCY_LIMIT",
+    `User ${userId} reached the limit of ${MAX_UNFINISHED_PER_USER} unfinished tasks`,
+  );
 }
 
-async function checkUserRunningCap(db: SqlStore, userId: string, excludeTaskId: string): Promise<void> {
-  const counts = await db.prepare(`
-    SELECT COUNT(*) AS running
-    FROM cli_tasks
-    WHERE user_id=? AND status IN ('staging', 'running', 'cancelling') AND task_id<>?
-  `).bind(userId, excludeTaskId).first<{running: number}>();
-  if (Number(counts?.running ?? 0) >= MAX_RUNNING_PER_USER) {
-    throw new HttpError(
-      409,
-      "USER_RUNNING_LIMIT",
-      `User ${userId} reached the limit of ${MAX_RUNNING_PER_USER} running tasks`,
-    );
-  }
+function userRunningLimitError(userId: string): HttpError {
+  return new HttpError(
+    409,
+    "USER_RUNNING_LIMIT",
+    `User ${userId} reached the limit of ${MAX_RUNNING_PER_USER} running tasks`,
+  );
 }
 
 export async function submitCliTask(context: Context, input: Record<string, unknown>) {
@@ -358,15 +380,17 @@ export async function submitCliTask(context: Context, input: Record<string, unkn
   const taskName = string(typeof input.task_name === "string" ? input.task_name.trim() : input.task_name, "task_name", 128, NO_CTRL);
   const pool = string(input.pool, "pool", 64, POOL);
   if (!pool) invalid("pool");
-  const nnodes = integer(input.nnodes ?? 1, "nnodes", 1, 256);
-  const ngpusPerNode = integer(input.ngpus_per_node ?? 8, "ngpus_per_node", 1, 64);
-  const timeoutMinute = integer(input.timeout_minute ?? 30, "timeout_minute", 1, 10080);
-  const imageRef = string(input.image_ref, "image_ref", 512, NO_WS_OR_CTRL);
+  const nnodes = integer(input.nnodes ?? 1, "nnodes", 1, MAX_NNODES);
+  const ngpusPerNode = integer(input.ngpus_per_node ?? 8, "ngpus_per_node", 1, MAX_NGPUS_PER_NODE);
+  const timeoutMinute = integer(input.timeout_minute ?? 30, "timeout_minute", 1, MAX_TIMEOUT_MINUTE);
+  const imageRef = string(input.image_ref, "image_ref", 512, CLI_IMAGE_REF);
+  if (imageRef.includes("..") || imageRef.includes("//")) invalid("image_ref");
   const imageDigest = string(input.image_digest, "image_digest", 128, IMAGE_DIGEST);
   const giteaRepo = string(input.gitea_repo, "gitea_repo", 256, REPO);
-  const gitRef = string(input.git_ref, "git_ref", 256, NO_WS_OR_CTRL);
+  if (giteaRepo.includes("..")) invalid("gitea_repo");
+  const gitRef = string(input.git_ref, "git_ref", 256, CLI_GIT_REF);
   const gitCommit = string(input.git_commit, "git_commit", 64, GIT_COMMIT);
-  const commandsJson = parseCommands(input);
+  const commandsJson = parseCommands(input, nnodes);
   const envJson = parseEnv(input);
   const stageTimings = parseStageTimings(input.stage_timings);
 
@@ -386,10 +410,9 @@ export async function submitCliTask(context: Context, input: Record<string, unkn
     }
   }
 
-  await checkUserUnfinishedCap(db, userId);
-
+  let insertResult;
   try {
-    await db.prepare(`
+    insertResult = await db.prepare(`
       INSERT INTO cli_tasks(
         task_id, version_id, user_id, task_name, pool, status,
         nnodes, ngpus_per_node, timeout_minute,
@@ -397,20 +420,25 @@ export async function submitCliTask(context: Context, input: Record<string, unkn
         commands_json, env_json, allocated_nodes_json, exit_codes_json,
         result_dir, stage_timings_json, queue_priority,
         created_at, updated_at, started_at, finished_at
-      ) VALUES (
+      )
+      SELECT
         ?, ?, ?, ?, ?, 'queued',
         ?, ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, '[]', '{}',
         NULL, ?, COALESCE((SELECT MAX(queue_priority) FROM cli_tasks), 0) + 1,
         ?, ?, NULL, NULL
-      )
+      WHERE (
+        SELECT COUNT(*) FROM cli_tasks
+        WHERE user_id=? AND status IN ('queued', 'staging', 'running', 'cancelling')
+      ) < ?
     `).bind(
       taskId, versionId, userId, taskName, pool,
       nnodes, ngpusPerNode, timeoutMinute,
       imageRef, imageDigest, giteaRepo, gitRef, gitCommit,
       commandsJson, envJson, JSON.stringify(stageTimings),
       context.now, context.now,
+      userId, MAX_UNFINISHED_PER_USER,
     ).run();
   } catch (error) {
     if (explicitTaskId && String(error).includes("UNIQUE constraint failed: cli_tasks.task_id")) {
@@ -425,6 +453,10 @@ export async function submitCliTask(context: Context, input: Record<string, unkn
     throw error;
   }
 
+  if (insertResult.meta.changes !== 1) {
+    throw userConcurrencyLimitError(userId);
+  }
+
   const inserted = await db.prepare("SELECT * FROM cli_tasks WHERE task_id=?").bind(taskId).first<CliTaskRow>();
   if (!inserted) throw new HttpError(500, "TASK_CREATE_FAILED");
   return {created: true, task: await formatSingleTask(db, inserted)};
@@ -432,7 +464,10 @@ export async function submitCliTask(context: Context, input: Record<string, unkn
 
 export async function listCliTasks(context: Context, options: {publicView?: boolean; defaultStatus?: string | null} = {}) {
   const params = context.url.searchParams;
-  const userParam = params.get("user");
+  const userShort = params.get("user");
+  const userLong = params.get("user_id");
+  if (userShort && userLong && userShort !== userLong) throw new HttpError(400, "INVALID_USER");
+  const userParam = userShort ?? userLong;
   const poolParam = params.get("pool");
   const versionParam = params.get("version_id");
   const statusRaw = params.get("status") ?? options.defaultStatus ?? null;
@@ -449,8 +484,29 @@ export async function listCliTasks(context: Context, options: {publicView?: bool
     throw new HttpError(400, "INVALID_LIMIT");
   }
 
+  const db = context.env.DB;
+  const poolOwners = await loadPoolOwners(db);
+
   const clauses: string[] = [];
   const binds: unknown[] = [];
+  if (context.workerId) {
+    const ownedPools = [...poolOwners.entries()]
+      .filter(([, owner]) => owner === context.workerId)
+      .map(([name]) => name);
+    if (!ownedPools.length || (poolParam && !ownedPools.includes(poolParam))) {
+      const userRunningCounts = await loadUserRunningCounts(db);
+      return {
+        tasks: [],
+        total: 0,
+        user_running_counts: Object.fromEntries(userRunningCounts),
+        now: context.now,
+      };
+    }
+    if (!poolParam) {
+      clauses.push(`pool IN (${ownedPools.map(() => "?").join(",")})`);
+      binds.push(...ownedPools);
+    }
+  }
   if (userParam) {
     clauses.push("user_id=?");
     binds.push(userParam);
@@ -469,7 +525,6 @@ export async function listCliTasks(context: Context, options: {publicView?: bool
   }
   const whereSql = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
 
-  const db = context.env.DB;
   const [{results: rows}, queuePositions, userRunningCounts] = await Promise.all([
     db.prepare(`SELECT * FROM cli_tasks ${whereSql} ${CANONICAL_ORDER_SQL} LIMIT ?`)
       .bind(...binds, limit).all<CliTaskRow>(),
@@ -477,7 +532,7 @@ export async function listCliTasks(context: Context, options: {publicView?: bool
     loadUserRunningCounts(db),
   ]);
 
-  let tasks = rows.map(row => formatTaskRow(row, queuePositions, userRunningCounts, {publicView: options.publicView}));
+  let tasks = rows.map(row => formatTaskRow(row, queuePositions, userRunningCounts, poolOwners, {publicView: options.publicView}));
   if (dispatchableOnly) {
     tasks = tasks.filter(task => task.status !== "queued" || task.can_start);
   }
@@ -491,9 +546,14 @@ export async function listCliTasks(context: Context, options: {publicView?: bool
 
 export async function getCliTask(context: Context, taskId: string, options: {publicView?: boolean} = {}) {
   const id = string(taskId, "task_id", 128, CLI_TASK_ID);
-  const row = await context.env.DB.prepare("SELECT * FROM cli_tasks WHERE task_id=?").bind(id).first<CliTaskRow>();
+  const db = context.env.DB;
+  const [row, poolOwners] = await Promise.all([
+    db.prepare("SELECT * FROM cli_tasks WHERE task_id=?").bind(id).first<CliTaskRow>(),
+    loadPoolOwners(db),
+  ]);
   if (!row) throw new HttpError(404, "TASK_NOT_FOUND");
-  return formatSingleTask(context.env.DB, row, options);
+  assertWorkerPoolOwnership(context, row.pool, poolOwners);
+  return formatSingleTask(db, row, options, poolOwners);
 }
 
 export async function cancelCliTask(context: Context, taskId: string, input: Record<string, unknown>) {
@@ -519,21 +579,18 @@ export async function cancelCliTask(context: Context, taskId: string, input: Rec
 
   const nextStatus: CliTaskStatus = task.status === "queued" ? "cancelled" : "cancelling";
   const nextFinishedAt = nextStatus === "cancelled" ? context.now : null;
-  const statements: SqlStatement[] = [
-    db.prepare(`
-      UPDATE cli_tasks
-      SET status=?, finished_at=COALESCE(finished_at, ?), updated_at=?
-      WHERE task_id=? AND status=?
-    `).bind(nextStatus, nextFinishedAt, context.now, id, task.status),
-  ];
-  if (isAdmin) {
-    statements.push(await auditStatement(context, "CANCEL_CLI_TASK", "cli_task", id, {
-      summary: {previous_status: task.status, status: nextStatus, user_id: task.user_id, pool: task.pool},
-    }));
-  }
-  const results = await db.batch(statements);
-  if (results[0].meta.changes !== 1) {
+  const updateResult = await db.prepare(`
+    UPDATE cli_tasks
+    SET status=?, finished_at=COALESCE(finished_at, ?), updated_at=?
+    WHERE task_id=? AND status=?
+  `).bind(nextStatus, nextFinishedAt, context.now, id, task.status).run();
+  if (updateResult.meta.changes !== 1) {
     throw new HttpError(409, "TASK_STATE_CONFLICT");
+  }
+  if (isAdmin) {
+    await (await auditStatement(context, "CANCEL_CLI_TASK", "cli_task", id, {
+      summary: {previous_status: task.status, status: nextStatus, user_id: task.user_id, pool: task.pool},
+    })).run();
   }
   const updated = await db.prepare("SELECT * FROM cli_tasks WHERE task_id=?").bind(id).first<CliTaskRow>();
   if (!updated) throw new HttpError(404, "TASK_NOT_FOUND");
@@ -576,8 +633,6 @@ export async function resubmitCliTask(context: Context, idOrVersion: string, inp
     }
   }
 
-  await checkUserUnfinishedCap(db, userId);
-
   const taskId = explicitTaskId ?? await generateTaskId(db, userId, context.now);
   const taskName = input.task_name !== undefined && input.task_name !== null
     ? string(String(input.task_name).trim(), "task_name", 128, NO_CTRL)
@@ -587,8 +642,9 @@ export async function resubmitCliTask(context: Context, idOrVersion: string, inp
     : source.pool;
   if (!pool) invalid("pool");
 
-  const statements: SqlStatement[] = [
-    db.prepare(`
+  let insertResult;
+  try {
+    insertResult = await db.prepare(`
       INSERT INTO cli_tasks(
         task_id, version_id, user_id, task_name, pool, status,
         nnodes, ngpus_per_node, timeout_minute,
@@ -596,28 +652,47 @@ export async function resubmitCliTask(context: Context, idOrVersion: string, inp
         commands_json, env_json, allocated_nodes_json, exit_codes_json,
         result_dir, stage_timings_json, queue_priority,
         created_at, updated_at, started_at, finished_at
-      ) VALUES (
+      )
+      SELECT
         ?, ?, ?, ?, ?, 'queued',
         ?, ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, '[]', '{}',
         NULL, '{}', COALESCE((SELECT MAX(queue_priority) FROM cli_tasks), 0) + 1,
         ?, ?, NULL, NULL
-      )
+      WHERE (
+        SELECT COUNT(*) FROM cli_tasks
+        WHERE user_id=? AND status IN ('queued', 'staging', 'running', 'cancelling')
+      ) < ?
     `).bind(
       taskId, source.version_id, userId, taskName, pool,
       source.nnodes, source.ngpus_per_node, source.timeout_minute,
       source.image_ref, source.image_digest, source.gitea_repo, source.git_ref, source.git_commit,
       source.commands_json, source.env_json,
       context.now, context.now,
-    ),
-  ];
-  if (isAdmin) {
-    statements.push(await auditStatement(context, "RESUBMIT_CLI_TASK", "cli_task", taskId, {
-      summary: {source_task_id: source.task_id, version_id: source.version_id, user_id: userId, pool},
-    }));
+      userId, MAX_UNFINISHED_PER_USER,
+    ).run();
+  } catch (error) {
+    if (explicitTaskId && String(error).includes("UNIQUE constraint failed: cli_tasks.task_id")) {
+      const winner = await db.prepare("SELECT * FROM cli_tasks WHERE task_id=?").bind(explicitTaskId).first<CliTaskRow>();
+      if (winner) {
+        if (winner.user_id !== userId) {
+          throw new HttpError(409, "TASK_ID_CONFLICT", "task_id already exists for another user");
+        }
+        return {created: false, source_task_id: source.task_id, task: await formatSingleTask(db, winner)};
+      }
+    }
+    throw error;
   }
-  await db.batch(statements);
+
+  if (insertResult.meta.changes !== 1) {
+    throw userConcurrencyLimitError(userId);
+  }
+  if (isAdmin) {
+    await (await auditStatement(context, "RESUBMIT_CLI_TASK", "cli_task", taskId, {
+      summary: {source_task_id: source.task_id, version_id: source.version_id, user_id: userId, pool},
+    })).run();
+  }
   const inserted = await db.prepare("SELECT * FROM cli_tasks WHERE task_id=?").bind(taskId).first<CliTaskRow>();
   if (!inserted) throw new HttpError(500, "TASK_CREATE_FAILED");
   return {created: true, source_task_id: source.task_id, task: await formatSingleTask(db, inserted)};
@@ -657,36 +732,72 @@ export async function moveCliTaskUp(context: Context, taskId: string) {
   }
 
   const predecessor = queued[index - 1];
-  const updates: SqlStatement[] = [];
   if (predecessor.queue_priority < task.queue_priority) {
-    updates.push(
-      db.prepare("UPDATE cli_tasks SET queue_priority=?, updated_at=? WHERE task_id=? AND status='queued'")
-        .bind(predecessor.queue_priority, context.now, task.task_id),
-      db.prepare("UPDATE cli_tasks SET queue_priority=?, updated_at=? WHERE task_id=? AND status='queued'")
-        .bind(task.queue_priority, context.now, predecessor.task_id),
-    );
+    const swapResult = await db.prepare(`
+      UPDATE cli_tasks
+      SET queue_priority = CASE task_id
+            WHEN ? THEN ?
+            WHEN ? THEN ?
+          END,
+          updated_at = ?
+      WHERE task_id IN (?, ?)
+        AND status = 'queued'
+        AND EXISTS (
+          SELECT 1 FROM cli_tasks
+          WHERE task_id = ? AND status = 'queued' AND queue_priority = ?
+        )
+        AND EXISTS (
+          SELECT 1 FROM cli_tasks
+          WHERE task_id = ? AND status = 'queued' AND queue_priority = ?
+        )
+    `).bind(
+      task.task_id, predecessor.queue_priority,
+      predecessor.task_id, task.queue_priority,
+      context.now,
+      task.task_id, predecessor.task_id,
+      task.task_id, task.queue_priority,
+      predecessor.task_id, predecessor.queue_priority,
+    ).run();
+    if (swapResult.meta.changes !== 2) {
+      throw new HttpError(409, "TASK_STATE_CONFLICT", "Queue order changed concurrently");
+    }
   } else {
     const reordered = [...queued];
     reordered[index - 1] = queued[index];
     reordered[index] = predecessor;
     const basePriority = Math.min(...queued.map(item => item.queue_priority));
-    for (let i = 0; i < reordered.length; i += 1) {
-      updates.push(
-        db.prepare("UPDATE cli_tasks SET queue_priority=?, updated_at=? WHERE task_id=? AND status='queued'")
-          .bind(basePriority + i, context.now, reordered[i].task_id),
-      );
+    const planJson = JSON.stringify(
+      reordered.map((item, i) => ({task_id: item.task_id, priority: basePriority + i})),
+    );
+    const reorderResult = await db.prepare(`
+      UPDATE cli_tasks
+      SET queue_priority = (
+            SELECT json_extract(j.value, '$.priority')
+            FROM json_each(?) j
+            WHERE json_extract(j.value, '$.task_id') = cli_tasks.task_id
+          ),
+          updated_at = ?
+      WHERE status = 'queued'
+        AND task_id IN (SELECT json_extract(value, '$.task_id') FROM json_each(?))
+        AND (
+          SELECT COUNT(*) FROM cli_tasks
+          WHERE status = 'queued'
+            AND task_id IN (SELECT json_extract(value, '$.task_id') FROM json_each(?))
+        ) = ?
+    `).bind(planJson, context.now, planJson, planJson, reordered.length).run();
+    if (reorderResult.meta.changes !== reordered.length) {
+      throw new HttpError(409, "TASK_STATE_CONFLICT", "Queue order changed concurrently");
     }
   }
 
-  updates.push(await auditStatement(context, "MOVE_UP_CLI_TASK", "cli_task", id, {
+  await (await auditStatement(context, "MOVE_UP_CLI_TASK", "cli_task", id, {
     summary: {
       pool: task.pool,
       from_pos: index + 1,
       to_pos: index,
       swapped_task_id: predecessor.task_id,
     },
-  }));
-  await db.batch(updates);
+  })).run();
   const refreshed = await db.prepare("SELECT * FROM cli_tasks WHERE task_id=?").bind(id).first<CliTaskRow>();
   if (!refreshed) throw new HttpError(404, "TASK_NOT_FOUND");
   return {
@@ -701,10 +812,6 @@ export async function moveCliTaskUp(context: Context, taskId: string) {
 
 export async function reportWorkerCliTask(context: Context, taskId: string, input: Record<string, unknown>) {
   const id = string(taskId, "task_id", 128, CLI_TASK_ID);
-  const db = context.env.DB;
-  const task = await db.prepare("SELECT * FROM cli_tasks WHERE task_id=?").bind(id).first<CliTaskRow>();
-  if (!task) throw new HttpError(404, "TASK_NOT_FOUND");
-
   const requestedStatus = input.status !== undefined && input.status !== null
     ? member(input.status, "status", WORKER_REPORT_STATUSES)
     : undefined;
@@ -725,75 +832,119 @@ export async function reportWorkerCliTask(context: Context, taskId: string, inpu
   const startedAtInput = nullableInt(input.started_at, "started_at");
   const finishedAtInput = nullableInt(input.finished_at, "finished_at");
 
-  let nextStatus: CliTaskStatus = task.status;
-  if (TERMINAL_STATUSES.has(task.status)) {
-    if (requestedStatus && requestedStatus !== task.status) {
-      throw new HttpError(409, "TASK_STATE_CONFLICT", `Task ${id} is already in terminal state ${task.status}`);
-    }
-  } else if (task.status === "cancelling") {
-    if (requestedStatus && TERMINAL_STATUSES.has(requestedStatus)) {
+  const db = context.env.DB;
+  const poolOwners = await loadPoolOwners(db);
+
+  for (let attempt = 0; attempt < REPORT_CAS_ATTEMPTS; attempt += 1) {
+    const task = await db.prepare("SELECT * FROM cli_tasks WHERE task_id=?").bind(id).first<CliTaskRow>();
+    if (!task) throw new HttpError(404, "TASK_NOT_FOUND");
+    assertWorkerPoolOwnership(context, task.pool, poolOwners);
+
+    let nextStatus: CliTaskStatus = task.status;
+    if (TERMINAL_STATUSES.has(task.status)) {
+      if (requestedStatus && requestedStatus !== task.status) {
+        throw new HttpError(409, "TASK_STATE_CONFLICT", `Task ${id} is already in terminal state ${task.status}`);
+      }
+    } else if (task.status === "cancelling") {
+      if (requestedStatus && TERMINAL_STATUSES.has(requestedStatus)) {
+        nextStatus = requestedStatus;
+      } else {
+        nextStatus = "cancelling";
+      }
+    } else if (requestedStatus) {
       nextStatus = requestedStatus;
-    } else {
-      nextStatus = "cancelling";
     }
-  } else if (requestedStatus) {
-    if (task.status === "queued" && RUNNING_STATUSES.has(requestedStatus)) {
-      await checkUserRunningCap(db, task.user_id, task.task_id);
+
+    const enteringRunning = task.status === "queued" && RUNNING_STATUSES.has(nextStatus);
+
+    let nextStartedAt = task.started_at;
+    if (startedAtInput !== null) {
+      nextStartedAt = nextStartedAt ?? startedAtInput;
+    } else if (RUNNING_STATUSES.has(nextStatus) && nextStartedAt === null) {
+      nextStartedAt = context.now;
     }
-    nextStatus = requestedStatus;
+
+    let nextFinishedAt = task.finished_at;
+    if (TERMINAL_STATUSES.has(nextStatus)) {
+      nextFinishedAt = finishedAtInput ?? nextFinishedAt ?? context.now;
+    } else if (nextStatus === "queued") {
+      nextFinishedAt = null;
+    }
+
+    let nextAllocatedNodesJson = task.allocated_nodes_json;
+    if (allocatedNodesJson !== null) {
+      nextAllocatedNodesJson = allocatedNodesJson;
+    } else if (nextStatus === "queued" && task.status !== "queued") {
+      nextAllocatedNodesJson = "[]";
+    }
+
+    const nextExitCodesJson = exitCodesJson ?? task.exit_codes_json;
+    const nextResultDir = hasResultDir ? (resultDir ?? null) : task.result_dir;
+    const mergedTimings = incomingTimings
+      ? {...safeParseJson<Record<string, number>>(task.stage_timings_json, {}), ...incomingTimings}
+      : safeParseJson<Record<string, number>>(task.stage_timings_json, {});
+
+    const updateResult = enteringRunning
+      ? await db.prepare(`
+          UPDATE cli_tasks
+          SET status=?, allocated_nodes_json=?, exit_codes_json=?, result_dir=?, stage_timings_json=?,
+              started_at=?, finished_at=?, updated_at=?
+          WHERE task_id=? AND status=?
+            AND (
+              SELECT COUNT(*) FROM cli_tasks
+              WHERE user_id=? AND status IN ('staging', 'running', 'cancelling') AND task_id<>?
+            ) < ?
+        `).bind(
+          nextStatus,
+          nextAllocatedNodesJson,
+          nextExitCodesJson,
+          nextResultDir,
+          JSON.stringify(mergedTimings),
+          nextStartedAt,
+          nextFinishedAt,
+          context.now,
+          id,
+          task.status,
+          task.user_id,
+          task.task_id,
+          MAX_RUNNING_PER_USER,
+        ).run()
+      : await db.prepare(`
+          UPDATE cli_tasks
+          SET status=?, allocated_nodes_json=?, exit_codes_json=?, result_dir=?, stage_timings_json=?,
+              started_at=?, finished_at=?, updated_at=?
+          WHERE task_id=? AND status=?
+        `).bind(
+          nextStatus,
+          nextAllocatedNodesJson,
+          nextExitCodesJson,
+          nextResultDir,
+          JSON.stringify(mergedTimings),
+          nextStartedAt,
+          nextFinishedAt,
+          context.now,
+          id,
+          task.status,
+        ).run();
+
+    if (updateResult.meta.changes === 1) {
+      const updated = await db.prepare("SELECT * FROM cli_tasks WHERE task_id=?").bind(id).first<CliTaskRow>();
+      if (!updated) throw new HttpError(404, "TASK_NOT_FOUND");
+      return {
+        ok: true,
+        cancel_requested: updated.status === "cancelling",
+        task: await formatSingleTask(db, updated, {}, poolOwners),
+      };
+    }
+
+    const latest = await db.prepare("SELECT status FROM cli_tasks WHERE task_id=?").bind(id).first<{status: CliTaskStatus}>();
+    if (!latest) throw new HttpError(404, "TASK_NOT_FOUND");
+    if (enteringRunning && latest.status === task.status) {
+      throw userRunningLimitError(task.user_id);
+    }
   }
 
-  let nextStartedAt = task.started_at;
-  if (startedAtInput !== null) {
-    nextStartedAt = nextStartedAt ?? startedAtInput;
-  } else if (RUNNING_STATUSES.has(nextStatus) && nextStartedAt === null) {
-    nextStartedAt = context.now;
-  }
-
-  let nextFinishedAt = task.finished_at;
-  if (TERMINAL_STATUSES.has(nextStatus)) {
-    nextFinishedAt = finishedAtInput ?? nextFinishedAt ?? context.now;
-  } else if (nextStatus === "queued") {
-    nextFinishedAt = null;
-  }
-
-  let nextAllocatedNodesJson = task.allocated_nodes_json;
-  if (allocatedNodesJson !== null) {
-    nextAllocatedNodesJson = allocatedNodesJson;
-  } else if (nextStatus === "queued" && task.status !== "queued") {
-    nextAllocatedNodesJson = "[]";
-  }
-
-  const nextExitCodesJson = exitCodesJson ?? task.exit_codes_json;
-  const nextResultDir = hasResultDir ? (resultDir ?? null) : task.result_dir;
-  const mergedTimings = incomingTimings
-    ? {...safeParseJson<Record<string, number>>(task.stage_timings_json, {}), ...incomingTimings}
-    : safeParseJson<Record<string, number>>(task.stage_timings_json, {});
-
-  await db.prepare(`
-    UPDATE cli_tasks
-    SET status=?, allocated_nodes_json=?, exit_codes_json=?, result_dir=?, stage_timings_json=?,
-        started_at=?, finished_at=?, updated_at=?
-    WHERE task_id=?
-  `).bind(
-    nextStatus,
-    nextAllocatedNodesJson,
-    nextExitCodesJson,
-    nextResultDir,
-    JSON.stringify(mergedTimings),
-    nextStartedAt,
-    nextFinishedAt,
-    context.now,
-    id,
-  ).run();
-
-  const updated = await db.prepare("SELECT * FROM cli_tasks WHERE task_id=?").bind(id).first<CliTaskRow>();
-  if (!updated) throw new HttpError(404, "TASK_NOT_FOUND");
-  return {
-    ok: true,
-    cancel_requested: updated.status === "cancelling",
-    task: await formatSingleTask(db, updated),
-  };
+  throw new HttpError(409, "TASK_STATE_CONFLICT", `Task ${id} changed concurrently`);
 }
 
 export {ACTIVE_STATUSES, RUNNING_STATUSES, TERMINAL_STATUSES};

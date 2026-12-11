@@ -3,8 +3,6 @@ import {test} from "node:test";
 import {
   canCancelCliTask,
   canMoveUpCliTask,
-  cliStatusLabel,
-  cliStatusTone,
   cliTaskShape,
   filterCliTasks,
   formatAllocatedNodes,
@@ -66,10 +64,6 @@ test("CLI task formatting and filtering handle pool, user, status, shape, and no
   assert.equal(formatAllocatedNodes(tasks[0].allocated_nodes), "server5, server9");
   assert.equal(formatAllocatedNodes(tasks[1].allocated_nodes), "—");
   assert.equal(formatAllocatedNodes(tasks[2].allocated_nodes), "server1(0,1,2,3)");
-  assert.equal(cliStatusLabel("timed_out"), "超时");
-  assert.equal(cliStatusTone("timed_out"), "red");
-  assert.equal(cliStatusLabel("cancelling"), "取消中");
-  assert.equal(cliStatusTone("cancelling"), "amber");
 
   assert.deepEqual(filterCliTasks(tasks, {pool: "a5_400g_blue", user: "a008"}).map(t => t.task_id), ["20261211-093015-a00888888"]);
   assert.deepEqual(filterCliTasks(tasks, {status: "active"}).map(t => t.task_id), [

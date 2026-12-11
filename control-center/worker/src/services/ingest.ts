@@ -192,7 +192,7 @@ async function resolveReporter(context: Context, input: Input): Promise<Reporter
 }
 
 async function task(context: Context, input: Input, reporter: Reporter) {
-  const provider = member(input.p, "provider", ["github", "gitcode"] as const);
+  const provider = member(input.p, "provider", ["github", "gitcode", "lite-cli"] as const);
   const repo = string(input.r, "repo", 128, REPO);
   const run_id = string(input.run, "run", 128, RUN_ID);
   const attempt = integer(input.att, "attempt", 1, 2**31 - 1);
@@ -377,7 +377,7 @@ function occupancyWrite(db: SqlStore, group: DeviceWrite): Statement[] {
 
 function queuePage(context: Context, input: Input, reporter: Reporter) {
   const pool = string(input.pool, "pool", 64, POOL);
-  const kind = member(input.k, "kind", ["train", "npu_smoke"] as const);
+  const kind = member(input.k, "kind", ["train", "npu_smoke", "cli"] as const);
   const version = integer(input.v, "queue_version", 1);
   const rev = integer(input.rev ?? 0, "revision");
   const rows = array(input.items, "queue items", 8).map(item => {

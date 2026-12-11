@@ -40,8 +40,6 @@ export function taskRoutes(router: Router) {
       {status: result.created ? 201 : 200},
     );
   });
-  router.add("POST", "/api/v1/tasks/:id/move-up", async context =>
-    Response.json(await moveCliTaskUp(context, context.params.id)));
 
   // Worker-facing endpoints for ControlCenterTaskClient polling & reporting
   router.add("GET", "/api/v1/worker/tasks", async context =>
@@ -49,5 +47,5 @@ export function taskRoutes(router: Router) {
   router.add("GET", "/api/v1/worker/tasks/:id", async context =>
     Response.json(await getCliTask(context, context.params.id)));
   router.add("POST", "/api/v1/worker/tasks/:id/report", async context =>
-    Response.json(await reportWorkerCliTask(context, context.params.id, await body(context, TASK_BODY_LIMIT))));
+    Response.json(await reportWorkerCliTask(context, context.params.id, await body(context))));
 }

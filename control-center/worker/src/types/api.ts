@@ -1,8 +1,8 @@
 export type WorkerId = "blue" | "yellow";
-export type Provider = "github" | "gitcode";
+export type Provider = "github" | "gitcode" | "lite-cli";
 export type Role = "admin" | "super";
 export type Phase = "QUEUED" | "RESERVED" | "STAGING" | "RUNNING" | "CLEANING";
-export type CaseKind = "train" | "npu_smoke" | "worker_probe" | "test_worker_deploy" | "test_worker_cleanup";
+export type CaseKind = "train" | "npu_smoke" | "cli" | "worker_probe" | "test_worker_deploy" | "test_worker_cleanup";
 export type Occupancy = "LEASED" | "UNKNOWN_BUSY" | "CONFIRMED_IDLE";
 export type CommandStatus = "PENDING" | "ACKED" | "APPLIED" | "PARTIAL_APPLIED" | "NOOP" | "CONFLICT" | "FAILED" | "EXPIRED";
 
@@ -319,6 +319,7 @@ export interface CliTaskView {
   user_id: string;
   task_name: string;
   pool: string;
+  worker: WorkerId | null;
   status: CliTaskStatus;
   nnodes: number;
   ngpus_per_node: number;
@@ -329,7 +330,7 @@ export interface CliTaskView {
   gitea_repo: string;
   git_ref: string;
   git_commit: string;
-  commands?: Record<string, string> | string[];
+  commands?: Record<string, string>;
   env?: Record<string, unknown>;
   allocated_nodes: unknown[];
   exit_codes: Record<string, number>;
