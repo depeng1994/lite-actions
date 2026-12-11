@@ -446,15 +446,21 @@ class ControlClient:
                     "qu": int(bool(record.get("quarantined"))),
                 }
                 if report.get("version_id"):
-                    tf_event["vid"] = _bounded(report["version_id"], 32)
-                if report.get("result_dir"):
-                    tf_event["rd"] = _bounded(report["result_dir"], 160)
+                    tf_event["vid"] = _bounded(report["version_id"], 64)
                 if report.get("assets_group"):
                     tf_event["ag"] = _bounded(report["assets_group"], 32)
-                if report.get("exit_codes"):
-                    tf_event["ecs"] = dict(report["exit_codes"])
-                if report.get("timings"):
-                    tf_event["tms"] = dict(report["timings"])
+                if report.get("result_dir"):
+                    tf_event["rd"] = _bounded(report["result_dir"], 160)
+                    probe = {**base, "ev": [{**tf_event, "s": 999999999999}]}
+                    overflow = estimate_http1_request_bytes(
+                        self._request("events", probe)
+                    ) - (TARGET_BYTES - 1)
+                    if overflow > 0:
+                        trimmed = max(0, len(tf_event["rd"].encode()) - overflow)
+                        if trimmed > 0:
+                            tf_event["rd"] = _bounded(tf_event["rd"], trimmed)
+                        else:
+                            tf_event.pop("rd", None)
                 events.append(tf_event)
             elif phase != current.get("phase") or task["tm"] != current.get("times"):
                 events.append(

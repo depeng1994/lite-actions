@@ -314,6 +314,12 @@ def agent_prepare_all(
     return results, errors
 
 
+def _lease_released_confirmed(data: dict) -> bool:
+    if not isinstance(data, dict):
+        return False
+    return data.get("lease_released") is True or data.get("lease_removed") is True
+
+
 def agent_cancel_all(
     nodes: list[dict],
     task_id: str,
@@ -348,10 +354,14 @@ def agent_cancel_all(
             node, rc, data, out, err = future.result()
             host_id = node["host_id"]
             responses[host_id] = data
-            if rc == 0 and data.get("lease_released", True):
+            if rc == 0 and _lease_released_confirmed(data):
                 revoked.add(node["ssh"])
             else:
-                errors[host_id] = _agent_error_detail(rc, out, err)
+                errors[host_id] = (
+                    _agent_error_detail(rc, out, err)
+                    if rc != 0
+                    else "missing explicit lease_released confirmation"
+                )
     return revoked, errors, responses
 
 
@@ -374,12 +384,14 @@ def agent_finalize_all(
 
     def _one(node: dict):
         host_id = node["host_id"]
+        rank_key = str(node["position"])
+        node_exit_code = exit_codes.get(rank_key, exit_codes.get(host_id, 125))
         payload = agent_finalize_payload(
             node,
             case,
             task_id,
             lease_id,
-            exit_code=exit_codes.get(host_id, 125),
+            exit_code=node_exit_code,
             status=status,
         )
         rc, data, out, err = agent_invoke(
@@ -399,10 +411,14 @@ def agent_finalize_all(
             node, rc, data, out, err = future.result()
             host_id = node["host_id"]
             results[host_id] = {"rc": rc, "data": data, "stdout": out, "stderr": err}
-            if rc == 0 and data.get("lease_released", True):
+            if rc == 0 and _lease_released_confirmed(data):
                 revoked.add(node["ssh"])
-            elif rc != 0:
-                errors[host_id] = _agent_error_detail(rc, out, err)
+            else:
+                errors[host_id] = (
+                    _agent_error_detail(rc, out, err)
+                    if rc != 0
+                    else "missing explicit lease_released confirmation"
+                )
     return results, revoked, errors
 
 

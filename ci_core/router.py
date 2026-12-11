@@ -34,6 +34,7 @@ from ci_core.contract import (
     parse_plan,
     parse_worker_identity,
 )
+from ci_core.control_tasks import TaskLaunchDeferred
 from ci_core.executor import ExternalNpuOccupancy, execute
 from ci_core.gitcode import RunChanged
 from ci_core.job_state import JobState, ordered_queued
@@ -246,6 +247,13 @@ class Router:
             self.root, worker
         )
         self.config_lock = threading.Lock()
+        task_client = getattr(self.client, "control_tasks", None) or self.client
+        if (
+            hasattr(task_client, "set_owned_pools")
+            and hasattr(task_client, "has_owned_pools")
+            and not task_client.has_owned_pools()
+        ):
+            task_client.set_owned_pools(self.owned_pool_names)
         self.config_verification = None
         self.config_executor = None
         self.draining = set()
@@ -363,6 +371,13 @@ class Router:
     def _zone_name(instance):
         zone = getattr(instance, "zone", None)
         return zone if isinstance(zone, str) else instance.worker
+
+    def owned_pool_names(self) -> set[str]:
+        zone = Router._zone_name(self)
+        with self.config_lock:
+            return {
+                name for name, pool in self.pools.items() if pool.get("owner") == zone
+            }
 
     def control_view(self):
         from ci_core.idle_probe import group_id
@@ -630,9 +645,12 @@ class Router:
     def transition(self, key, phase, **fields):
         self.state.update(key, phase=phase, **fields)
         r = self.state.read()[key]
-        if Router._zone_name(self) == "yellow":
+        is_cli = r["run"].get("_ci_provider") == CLI_PROVIDER
+        if Router._zone_name(self) == "yellow" and not is_cli:
             if phase == "QUEUED":
                 self.maybe_ack(key, r)
+            return
+        if is_cli and phase not in {"STAGING", "RUNNING"}:
             return
         if r.get("last_sent_phase") == phase:
             return
@@ -653,8 +671,11 @@ class Router:
                     r["digest"],
                     phase,
                     r.get("progress_id"),
+                    allocation=r.get("allocation") if is_cli else None,
                 )
             self.state.update(key, progress_id=ident, last_sent_phase=phase)
+        except TaskLaunchDeferred:
+            raise
         except Exception:
             logging.warning("progress pending for %s", key)
 
@@ -787,8 +808,47 @@ class Router:
         for admitted in self.state.admit([(key, record)]):
             self.transition(admitted, "QUEUED")
 
+    def _sync_cli_queue_priority(self, run):
+        task = run.get("_ci_task")
+        if not isinstance(task, dict):
+            return
+        raw_prio = task.get("queue_priority")
+        if type(raw_prio) is not int:
+            return
+        task_id = str(run["id"])
+        for key, record in self.state.read().items():
+            if (
+                record.get("phase") == "QUEUED"
+                and record.get("run", {}).get("_ci_provider") == CLI_PROVIDER
+                and str(record.get("run", {}).get("id")) == task_id
+            ):
+                stored_task = record.get("run", {}).get("_ci_task")
+                old_prio = (
+                    stored_task.get("queue_priority")
+                    if isinstance(stored_task, dict)
+                    else record.get("cli_queue_priority")
+                )
+                if old_prio != raw_prio:
+                    updated_run = dict(record["run"])
+                    updated_task = (
+                        dict(stored_task) if isinstance(stored_task, dict) else {}
+                    )
+                    updated_task["queue_priority"] = raw_prio
+                    updated_run["_ci_task"] = updated_task
+                    self.state.update(key, run=updated_run, cli_queue_priority=raw_prio)
+
     def _admit_plan(self, run, plan, *, generic_source=None):
-        owned = [c for c in plan["cases"] if c["worker"] == self.worker]
+        if run.get("_ci_provider") == CLI_PROVIDER:
+            task_worker = (run.get("_ci_task") or {}).get("worker")
+            if task_worker is not None and task_worker != self.worker:
+                return
+        owned_pools = self.owned_pool_names()
+        owned = [
+            c
+            for c in plan["cases"]
+            if c["worker"] == self.worker
+            and (c.get("kind") != "cli" or c.get("target_pool") in owned_pools)
+        ]
         if not owned or all(task_key(run, c) in self.state.read() for c in owned):
             return
         if generic_source is not None:
@@ -874,6 +934,8 @@ class Router:
             if not owned or all(task_key(run, c) in self.state.read() for c in owned):
                 primary_pending = False
 
+        if run.get("_ci_provider") == CLI_PROVIDER:
+            self._sync_cli_queue_priority(run)
         if primary_pending:
             if getattr(self, "_broker_active", False) is True:
                 if not self.eligible(run):
@@ -1094,6 +1156,7 @@ class Router:
                 clean,
                 cli_result=cli_result,
                 assets_groups=assets_groups,
+                allocation=final_allocation,
             )
             if locator is not None:
                 self.finalize_report(result, locator)
@@ -1168,6 +1231,7 @@ class Router:
             clean,
             cli_result=cli_result,
             assets_groups=assets_groups,
+            allocation=final_allocation,
         )
         if self.deployment is not None:
             if locator is None:
@@ -1478,6 +1542,16 @@ class Router:
                 diagnostic=execution.diagnostic,
                 cli_result=execution.cli_result,
             )
+        except TaskLaunchDeferred as exc:
+            if not launched:
+                return {"defer_until": time.time() + exc.retry_after}
+            self.finish(
+                key,
+                "INFRA_ERROR",
+                125,
+                [f"Control Center conflict after launch: {exc.reason}"],
+                False,
+            )
         except ExternalNpuOccupancy:
             if launched:
                 self.finish(key, "INFRA_ERROR", 125, ["Occupancy after launch"], False)
@@ -1526,18 +1600,28 @@ class Router:
                         self.finish(key, "CANCELLED", 130, ["Cancelled before launch"])
                     else:
                         current = self.state.read()[key]
-                        self.state.update(
-                            key,
-                            phase="QUEUED",
-                            allocation=[],
-                            quarantined=False,
-                            unavailable=[
-                                row
-                                for row in current.get("unavailable", [])
-                                if row["until"] > time.time()
-                            ]
-                            + [retry],
-                        )
+                        if "defer_until" in retry:
+                            self.state.update(
+                                key,
+                                phase="QUEUED",
+                                allocation=[],
+                                quarantined=False,
+                                defer_until=retry["defer_until"],
+                                last_sent_phase=None,
+                            )
+                        else:
+                            self.state.update(
+                                key,
+                                phase="QUEUED",
+                                allocation=[],
+                                quarantined=False,
+                                unavailable=[
+                                    row
+                                    for row in current.get("unavailable", [])
+                                    if row["until"] > time.time()
+                                ]
+                                + [retry],
+                            )
                 del self.active[key]
                 self.preflight.pop(key, None)
 
@@ -1566,6 +1650,8 @@ class Router:
                     blocked_pools.add(queue)
                 continue
             if key in self.active:
+                continue
+            if r.get("defer_until", 0) > time.time():
                 continue
             if queue in blocked_pools:
                 continue
@@ -1814,6 +1900,7 @@ class Router:
                     )
             elif (
                 Router._zone_name(self) == "yellow"
+                and run.get("_ci_provider") != CLI_PROVIDER
                 and not r.get("progress_id")
                 and (
                     r["item"]["kind"] != "worker_probe"

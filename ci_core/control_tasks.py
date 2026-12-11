@@ -20,10 +20,34 @@ from ci_core.contract import (
     digest,
     normalize,
     parse_plan,
+    parse_worker_identity,
 )
-from ci_core.egress_policy import control_origin, control_proxy
+from ci_core.egress_policy import (
+    control_origin,
+    control_proxy,
+    estimate_http1_request_bytes,
+)
 
 RESPONSE_LIMIT = 1024 * 1024
+CONTROL_REQUEST_BYTE_LIMIT = 2000
+
+
+class TaskLaunchDeferred(RuntimeError):
+    """Control Center rejected launching a task right now (e.g. 409 USER_RUNNING_LIMIT)."""
+
+    def __init__(
+        self,
+        reason: str = "USER_RUNNING_LIMIT",
+        *,
+        status_code: int = 409,
+        retry_after: float = 15.0,
+    ):
+        super().__init__(reason)
+        self.reason = reason
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
 ACTIVE_TASK_STATES = frozenset(
     {"QUEUED", "PENDING", "RESERVED", "STAGING", "RUNNING", "IN_PROGRESS"}
 )
@@ -116,10 +140,19 @@ class ControlCenterTaskClient:
 
     provider = CLI_PROVIDER
 
-    def __init__(self, worker: str, cfg: dict, token: str | None, *, policy=None):
+    def __init__(
+        self,
+        worker: str,
+        cfg: dict,
+        token: str | None,
+        *,
+        policy=None,
+        owned_pools=None,
+    ):
         if not re.fullmatch(r"[!-~]{16,64}", token or ""):
             raise ValueError("INVALID_CONTROL_MACHINE_TOKEN")
         self.worker = worker
+        self.zone = parse_worker_identity(worker)["zone"]
         self.origin = control_origin(cfg["control_center"]["url"])
         self.proxy = (
             control_proxy(cfg["control_center"]["proxy"])
@@ -127,21 +160,59 @@ class ControlCenterTaskClient:
             else None
         )
         self.policy = policy
+        if owned_pools is None:
+            if isinstance(cfg.get("owned_pools"), (list, tuple, set, frozenset)):
+                owned_pools = frozenset(str(p) for p in cfg["owned_pools"])
+            elif isinstance(cfg.get("pools"), dict):
+                owned_pools = frozenset(
+                    name
+                    for name, pool in cfg["pools"].items()
+                    if isinstance(pool, dict) and pool.get("owner") == self.zone
+                )
+        self._owned_pools_source = (
+            owned_pools
+            if callable(owned_pools) or owned_pools is None
+            else frozenset(str(p) for p in owned_pools)
+        )
         self.headers = {
             "Authorization": "Bearer " + token,
             "Accept": "application/json",
             "User-Agent": "lite-actions-control-client/1.0",
         }
 
-    def request(self, method: str, path: str, data=None, *, timeout: int = 15):
-        if (
-            not path.startswith("/api/v1/worker/tasks")
-            or path.startswith("//")
-            or "://" in path
-            or "\\" in path
-            or ".." in path.split("/")
-        ):
-            raise ValueError("relative Control Center task API path required")
+    def has_owned_pools(self) -> bool:
+        return self._owned_pools_source is not None
+
+    def set_owned_pools(self, owned_pools) -> None:
+        self._owned_pools_source = (
+            owned_pools
+            if callable(owned_pools) or owned_pools is None
+            else frozenset(str(p) for p in owned_pools)
+        )
+
+    def _owned_pools(self) -> set[str] | None:
+        source = self._owned_pools_source
+        if source is None:
+            return None
+        if callable(source):
+            return {str(p) for p in source()}
+        return set(source)
+
+    def _owns_task(self, task: dict) -> bool:
+        task_worker = task.get("worker")
+        if task_worker is not None and task_worker != self.worker:
+            return False
+        target_pool = task.get("target_pool") or task.get("pool")
+        if not isinstance(target_pool, str) or not target_pool:
+            return False
+        owned = self._owned_pools()
+        if owned is not None and target_pool not in owned:
+            return False
+        return True
+
+    def _build_request(
+        self, method: str, path: str, data=None
+    ) -> urllib.request.Request:
         payload = (
             json.dumps(
                 data, ensure_ascii=False, separators=(",", ":"), allow_nan=False
@@ -152,12 +223,52 @@ class ControlCenterTaskClient:
         headers = dict(self.headers)
         if payload is not None:
             headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(
+        return urllib.request.Request(
             self.origin + path,
             data=payload,
             headers=headers,
             method=method,
         )
+
+    def _fit_report_budget(
+        self, path: str, body: dict, *, limit: int = CONTROL_REQUEST_BYTE_LIMIT
+    ) -> dict:
+        """Trim optional fields until the final HTTP/1.1 request is strictly < limit bytes."""
+        while True:
+            req = self._build_request("POST", path, body)
+            if estimate_http1_request_bytes(req) < limit:
+                return body
+            lines = body.get("last_20_lines")
+            if isinstance(lines, list) and lines:
+                lines.pop()
+                continue
+            if "assets_groups" in body:
+                body.pop("assets_groups", None)
+                continue
+            if "result_status" in body:
+                body.pop("result_status", None)
+                continue
+            if "last_20_lines" in body:
+                body.pop("last_20_lines", None)
+                continue
+            if "assets_group" in body:
+                body.pop("assets_group", None)
+                continue
+            if "finished_at" in body:
+                body.pop("finished_at", None)
+                continue
+            raise ValueError("CLI result request exceeds egress byte budget")
+
+    def request(self, method: str, path: str, data=None, *, timeout: int = 15):
+        if (
+            not path.startswith("/api/v1/worker/tasks")
+            or path.startswith("//")
+            or "://" in path
+            or "\\" in path
+            or ".." in path.split("/")
+        ):
+            raise ValueError("relative Control Center task API path required")
+        req = self._build_request(method, path, data)
         if self.policy is not None:
             req = self.policy.before(req, repo="", provider="control")
         proxy_handlers = {"https": self.proxy} if self.proxy is not None else {}
@@ -181,6 +292,8 @@ class ControlCenterTaskClient:
 
     def _task_to_run(self, task: dict) -> dict | None:
         if not isinstance(task, dict):
+            return None
+        if not self._owns_task(task):
             return None
         raw_status = str(task.get("status") or task.get("state") or "QUEUED").upper()
         if task.get("cancel_requested") is True or raw_status not in ACTIVE_TASK_STATES:
@@ -303,7 +416,7 @@ class ControlCenterTaskClient:
                 raise ValueError("invalid CLI task ID")
             body = self.request("GET", f"/api/v1/worker/tasks/{task_id}")
             task = body.get("task", body) if isinstance(body, dict) else None
-        if not isinstance(task, dict):
+        if not isinstance(task, dict) or not self._owns_task(task):
             return None
         raw_status = str(task.get("status") or task.get("state") or "QUEUED").upper()
         if task.get("cancel_requested") is True or raw_status in TERMINAL_TASK_STATES:
@@ -383,13 +496,17 @@ class ControlCenterTaskClient:
         if not isinstance(payload, dict):
             raise ValueError("CLI result payload must be a JSON object")
         body = dict(payload)
+        if isinstance(body.get("last_20_lines"), list):
+            body["last_20_lines"] = list(body["last_20_lines"])
         raw_status = str(body.get("status") or "").upper()
         if raw_status in _REPORT_STATUS_MAP:
             body.setdefault("result_status", raw_status)
             body["status"] = _REPORT_STATUS_MAP[raw_status]
         if "timings" in body and "stage_timings" not in body:
             body["stage_timings"] = body.pop("timings")
-        return self.request("POST", f"/api/v1/worker/tasks/{task_id}/report", body)
+        path = f"/api/v1/worker/tasks/{task_id}/report"
+        self._fit_report_budget(path, body)
+        return self.request("POST", path, body)
 
     def send_progress(self, task_id: str, phase: str, *, allocation=None):
         if not isinstance(task_id, str) or not CLI_TASK_ID.fullmatch(task_id):
@@ -403,9 +520,40 @@ class ControlCenterTaskClient:
         if mapped is not None:
             body["status"] = mapped
         if allocation is not None:
-            body["allocated_nodes"] = allocation
+            body["allocated_nodes"] = list(allocation)
         try:
             return self.request("POST", f"/api/v1/worker/tasks/{task_id}/report", body)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 409:
+                detail = ""
+                try:
+                    raw = exc.read(1024)
+                    if raw:
+                        parsed = json.loads(raw)
+                        if isinstance(parsed, dict):
+                            detail = str(
+                                parsed.get("error") or parsed.get("message") or ""
+                            )
+                except Exception:
+                    pass
+                retry_after = 15.0
+                header = exc.headers.get("Retry-After") if exc.headers else None
+                if isinstance(header, str) and header.strip():
+                    try:
+                        retry_after = max(0.0, float(header.strip()))
+                    except ValueError:
+                        pass
+                raise TaskLaunchDeferred(
+                    detail or "CONTROL_TASK_CONFLICT",
+                    status_code=exc.code,
+                    retry_after=retry_after,
+                ) from exc
+            logging.warning(
+                "Control Center CLI status update deferred for %s (HTTPError %d)",
+                task_id,
+                exc.code,
+            )
+            return None
         except Exception as exc:
             logging.warning(
                 "Control Center CLI status update deferred for %s (%s)",

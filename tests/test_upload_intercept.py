@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WRITES = {"POST", "PUT", "PATCH"}
 UPLOAD_CALLSITE_REGISTRY = {
     "ci_core/control_client.py:ControlClient._request:Request",
-    "ci_core/control_tasks.py:ControlCenterTaskClient.request:Request",
+    "ci_core/control_tasks.py:ControlCenterTaskClient._build_request:Request",
     "ci_core/control_tasks.py:ControlCenterTaskClient.send_progress:request",
     "ci_core/control_tasks.py:ControlCenterTaskClient.send_result:request",
     "ci_core/github.py:GitHubClient.request:Request",

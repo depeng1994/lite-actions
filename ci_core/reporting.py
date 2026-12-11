@@ -7,6 +7,18 @@ from ci_core.contract import CLI_PROVIDER, REPO, worker_zone
 from ci_core.logs import clean, sanitized_lines, yellow_lines
 
 
+def allocated_node_labels(allocation) -> list[str]:
+    if not allocation:
+        return []
+    labels = []
+    for entry in allocation:
+        if isinstance(entry, str) and entry:
+            labels.append(entry)
+        elif isinstance(entry, dict) and entry.get("host_id"):
+            labels.append(str(entry["host_id"]))
+    return labels
+
+
 def summarize_assets_group(assets_groups):
     if not assets_groups:
         return None
@@ -38,6 +50,7 @@ def report(
     *,
     cli_result=None,
     assets_groups=None,
+    allocation=None,
 ):
     result = dict(
         schema=3,
@@ -80,6 +93,11 @@ def report(
             timings["submit_ms"] = cli_meta["submit_ms"]
         if timings:
             result["timings"] = timings
+        allocated = allocated_node_labels(
+            allocation if allocation is not None else meta.get("allocated_nodes")
+        )
+        if allocated:
+            result["allocated_nodes"] = allocated
     if assets_groups:
         clean_groups = {
             str(host): str(group) for host, group in assets_groups.items() if group
@@ -92,7 +110,7 @@ def report(
     return result
 
 
-def cli_result_payload(run, item, result, *, local_worker=None, max_bytes=1450):
+def cli_result_payload(run, item, result, *, local_worker=None, max_bytes=1350):
     if local_worker is not None and result["worker"] != local_worker:
         raise ValueError("STATE_OWNER_MISMATCH")
     cli_meta = item.get("cli") if isinstance(item.get("cli"), dict) else {}
@@ -104,6 +122,7 @@ def cli_result_payload(run, item, result, *, local_worker=None, max_bytes=1450):
         "status": result["status"],
         "exit_code": result["exit_code"],
         "exit_codes": dict(result.get("exit_codes") or {}),
+        "allocated_nodes": allocated_node_labels(result.get("allocated_nodes")),
         "result_dir": result.get("result_dir"),
         "version_id": result.get("version_id") or cli_meta.get("version_id"),
         "timings": dict(result.get("timings") or {}),
@@ -256,10 +275,15 @@ def progress_body(run, item, digest, phase):
     )
 
 
-def progress(client, run, item, digest, phase, comment_id=None, *, retry=False):
+def progress(
+    client, run, item, digest, phase, comment_id=None, *, retry=False, allocation=None
+):
     if run.get("_ci_provider") == CLI_PROVIDER:
         if hasattr(client, "send_progress"):
-            client.send_progress(str(run["id"]), phase)
+            nodes = (
+                allocated_node_labels(allocation) if allocation is not None else None
+            )
+            client.send_progress(str(run["id"]), phase, allocation=nodes)
         return comment_id or f"cli:{run['id']}"
     body = progress_body(run, item, digest, phase)
     if comment_id:
