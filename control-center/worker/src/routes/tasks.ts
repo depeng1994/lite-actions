@@ -2,6 +2,7 @@ import {body, type Router} from "../router";
 import {
   cancelCliTask,
   getCliTask,
+  getCliTaskTimings,
   listCliTasks,
   moveCliTaskUp,
   reportWorkerCliTask,
@@ -13,9 +14,13 @@ const TASK_BODY_LIMIT = 64 * 1024;
 const OPTIONAL_TASK_BODY = {maxBytes: TASK_BODY_LIMIT, allowEmpty: true};
 
 export function taskRoutes(router: Router) {
-  // Public masked read & admin-only queue reorder
+  // Public masked read, stage-timings aggregation & admin-only queue reorder
   router.add("GET", "/api/v1/public/tasks", async context =>
     Response.json(await listCliTasks(context, {publicView: true})));
+  router.add("GET", "/api/v1/public/tasks/timings", async context =>
+    Response.json(await getCliTaskTimings(context)));
+  router.add("GET", "/api/v1/admin/tasks/timings", async context =>
+    Response.json(await getCliTaskTimings(context)));
   router.add("POST", "/api/v1/admin/tasks/:id/move-up", async context =>
     Response.json(await moveCliTaskUp(context, context.params.id)));
 

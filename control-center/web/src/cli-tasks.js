@@ -46,13 +46,25 @@ export function filterCliTasks(tasks = [], filters = {}) {
   const poolFilter = (filters.pool || "").trim();
   const userFilter = (filters.user || "").trim().toLowerCase();
   const statusFilter = (filters.status || "").trim();
+  const assetsGroupFilter = (filters.assetsGroup || "").trim();
   return tasks.filter((task) => {
     if (poolFilter && task.pool !== poolFilter) return false;
     if (userFilter && !String(task.user_id || "").toLowerCase().includes(userFilter)) return false;
+    if (assetsGroupFilter && task.assets_group !== assetsGroupFilter) return false;
     if (statusFilter === "active") return ACTIVE_CLI_STATUSES.has(task.status);
     if (statusFilter === "finished") return !ACTIVE_CLI_STATUSES.has(task.status);
     if (statusFilter === "running") return task.status === "running" || task.status === "staging" || task.status === "cancelling";
     if (statusFilter && task.status !== statusFilter) return false;
     return true;
   });
+}
+
+export function formatStageDuration(ms) {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "—";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const tenths = Math.round(ms / 100);
+  if (tenths < 600) return `${(tenths / 10).toFixed(1)}s`;
+  const minutes = Math.floor(tenths / 600);
+  const seconds = ((tenths % 600) / 10).toFixed(1);
+  return `${minutes}m ${seconds}s`;
 }

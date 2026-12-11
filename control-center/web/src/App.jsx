@@ -625,8 +625,8 @@ export function App() {
     {route.page === "models" && <ModelsView key={route.model} {...viewProps} model={route.model}
       onHistoryFiltersChange={(next) => setCustomHistoryFilters({ page: route.page, routeModel: route.model, filters: next })}
       cancellations={cancellations} priorities={priorities} queue={queue} />}
-    {route.page === "tasks" && <TasksView cliTasks={cliTasks} clusterPools={clusterPools} canManage={canManage} open={open}
-      onMoveUp={moveUpCliTask} busyTaskId={busyCliTaskId} />}
+    {route.page === "tasks" && <TasksView cliTasks={cliTasks} clusterPools={clusterPools} access={access} live={dataMode === "live"}
+      canManage={canManage} open={open} onMoveUp={moveUpCliTask} busyTaskId={busyCliTaskId} />}
     {route.page === "cluster" && <ClusterView {...viewProps} nodes={clusterNodes} renderResourceDetail={renderResourceDetail} />}
     {route.page === "users" && (isSuper
       ? <UsersView accounts={accounts} open={open} audit={audit} />

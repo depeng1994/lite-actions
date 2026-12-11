@@ -1,10 +1,19 @@
 import {type Context, HttpError} from "../router";
 import type {SqlStore} from "../storage/sqlStore";
-import type {CliTaskStatus, CliTaskView, WorkerId} from "../types/api";
+import type {
+  CliTaskStatus,
+  CliTaskView,
+  StageAssetsGroupSummary,
+  StageTimingKey,
+  StageTimingStats,
+  TaskTimingRow,
+  TaskTimingsSummary,
+  WorkerId,
+} from "../types/api";
 import {auditStatement} from "./audit";
 import {loadLatestPools} from "./deviceState";
 import {
-  array, CLI_GIT_REF, CLI_IMAGE_REF, CLI_TASK_STATUSES, CLI_USER_ID, CLI_VERSION_ID,
+  array, ASSETS_GROUP, CLI_GIT_REF, CLI_IMAGE_REF, CLI_TASK_STATUSES, CLI_USER_ID, CLI_VERSION_ID,
   IMAGE_DIGEST, integer, invalid, member, nullableInt, nullableString, object, POOL,
   REPO, RUN_ID, SHA40, string,
 } from "../utils/validate";
@@ -26,6 +35,14 @@ const WORKER_REPORT_STATUSES = [
 const NO_CTRL = /^[^\x00-\x1f\x7f]+$/;
 const STAGE_KEY = /^[A-Za-z0-9_.-]{1,64}$/;
 const RANK_KEY = /^[A-Za-z0-9_.:-]{1,64}$/;
+
+export const STAGE_TIMING_SPECS: readonly {key: StageTimingKey; label: string; sla_ms: number}[] = [
+  {key: "submit_ms", label: "提交", sla_ms: 15_000},
+  {key: "stage_a_ms", label: "阶段 A（拉取/检出）", sla_ms: 30_000},
+  {key: "stage_b_ms", label: "阶段 B（权重加载）", sla_ms: 60_000},
+  {key: "stage_c_ms", label: "阶段 C（结果回传）", sla_ms: 30_000},
+];
+const STAGE_B_SPEC = STAGE_TIMING_SPECS[2];
 
 const BEIJING_PARTS = new Intl.DateTimeFormat("en-GB", {
   timeZone: "Asia/Shanghai",
@@ -58,6 +75,7 @@ export interface CliTaskRow {
   allocated_nodes_json: string;
   exit_codes_json: string;
   result_dir: string | null;
+  assets_group: string | null;
   stage_timings_json: string;
   queue_priority: number;
   created_at: number;
@@ -82,6 +100,7 @@ interface QueuedTaskSpec {
   gitCommit: string;
   commandsJson: string;
   envJson: string;
+  assetsGroup: string | null;
   stageTimingsJson: string;
 }
 
@@ -181,6 +200,12 @@ function parseEnv(raw: unknown): string {
   const serialized = JSON.stringify(validateEnvObject(raw));
   if (new TextEncoder().encode(serialized).length > 32 * 1024) invalid("env");
   return serialized;
+}
+
+function parseAssetsGroup(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null;
+  const value = typeof raw === "string" ? raw.trim() : raw;
+  return value === "" ? null : string(value, "assets_group", 64, ASSETS_GROUP);
 }
 
 function parseStageTimings(raw: unknown): Record<string, number> {
@@ -306,6 +331,7 @@ function formatTaskRow(
     allocated_nodes: safeParseJson<unknown[]>(row.allocated_nodes_json, []),
     exit_codes: safeParseJson<Record<string, number>>(row.exit_codes_json, {}),
     result_dir: row.result_dir ?? null,
+    assets_group: row.assets_group ?? null,
     stage_timings: safeParseJson<Record<string, number>>(row.stage_timings_json, {}),
     queue_priority: row.queue_priority,
     queue_pos: queuePos,
@@ -362,7 +388,7 @@ async function insertQueuedCliTask(
         nnodes, ngpus_per_node, timeout_minute,
         image_ref, image_digest, gitea_repo, git_ref, git_commit,
         commands_json, env_json, allocated_nodes_json, exit_codes_json,
-        result_dir, stage_timings_json, queue_priority,
+        result_dir, assets_group, stage_timings_json, queue_priority,
         created_at, updated_at, started_at, finished_at
       )
       SELECT
@@ -370,7 +396,7 @@ async function insertQueuedCliTask(
         ?, ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, '[]', '{}',
-        NULL, ?, COALESCE((SELECT MAX(queue_priority) FROM cli_tasks), 0) + 1,
+        NULL, ?, ?, COALESCE((SELECT MAX(queue_priority) FROM cli_tasks), 0) + 1,
         ?, ?, NULL, NULL
       WHERE (
         SELECT COUNT(*) FROM cli_tasks
@@ -380,7 +406,7 @@ async function insertQueuedCliTask(
       taskId, spec.versionId, spec.userId, spec.taskName, spec.pool,
       spec.nnodes, spec.ngpusPerNode, spec.timeoutMinute,
       spec.imageRef, spec.imageDigest, spec.giteaRepo, spec.gitRef, spec.gitCommit,
-      spec.commandsJson, spec.envJson, spec.stageTimingsJson,
+      spec.commandsJson, spec.envJson, spec.assetsGroup, spec.stageTimingsJson,
       now, now,
       spec.userId, MAX_UNFINISHED_PER_USER,
     ).run();
@@ -430,6 +456,7 @@ export async function submitCliTask(context: Context, input: Record<string, unkn
   const gitCommit = string(input.git_commit, "git_commit", 64, SHA40);
   const commandsJson = parseCommands(input.commands, nnodes);
   const envJson = parseEnv(input.env);
+  const assetsGroup = parseAssetsGroup(input.assets_group);
   const stageTimingsJson = JSON.stringify(parseStageTimings(input.stage_timings));
   const explicitTaskId = input.task_id !== undefined && input.task_id !== null
     ? string(input.task_id, "task_id", 128, RUN_ID)
@@ -440,7 +467,7 @@ export async function submitCliTask(context: Context, input: Record<string, unkn
     explicitTaskId, versionId, userId, taskName, pool,
     nnodes, ngpusPerNode, timeoutMinute,
     imageRef, imageDigest, giteaRepo, gitRef, gitCommit,
-    commandsJson, envJson, stageTimingsJson,
+    commandsJson, envJson, assetsGroup, stageTimingsJson,
   }, context.now);
   return {created, task: await formatSingleTask(db, row)};
 }
@@ -625,6 +652,7 @@ export async function resubmitCliTask(context: Context, idOrVersion: string, inp
     gitCommit: source.git_commit,
     commandsJson: source.commands_json,
     envJson: source.env_json,
+    assetsGroup: null,
     stageTimingsJson: "{}",
   }, context.now);
 
@@ -738,6 +766,8 @@ export async function reportWorkerCliTask(context: Context, taskId: string, inpu
   const resultDir = hasResultDir
     ? nullableString(input.result_dir, "result_dir", 512, NO_CTRL)
     : undefined;
+  const hasAssetsGroup = input.assets_group !== undefined;
+  const incomingAssetsGroup = hasAssetsGroup ? parseAssetsGroup(input.assets_group) : undefined;
   const incomingTimings = input.stage_timings !== undefined ? parseStageTimings(input.stage_timings) : null;
   const startedAtInput = nullableInt(input.started_at, "started_at");
   const finishedAtInput = nullableInt(input.finished_at, "finished_at");
@@ -772,6 +802,7 @@ export async function reportWorkerCliTask(context: Context, taskId: string, inpu
       ?? (nextStatus === "queued" && task.status !== "queued" ? "[]" : task.allocated_nodes_json);
     const nextExitCodesJson = exitCodesJson ?? task.exit_codes_json;
     const nextResultDir = hasResultDir ? (resultDir ?? null) : task.result_dir;
+    const nextAssetsGroup = hasAssetsGroup ? (incomingAssetsGroup ?? null) : task.assets_group;
     const mergedTimings = incomingTimings
       ? {...safeParseJson<Record<string, number>>(task.stage_timings_json, {}), ...incomingTimings}
       : safeParseJson<Record<string, number>>(task.stage_timings_json, {});
@@ -781,7 +812,7 @@ export async function reportWorkerCliTask(context: Context, taskId: string, inpu
       : "";
     const updateResult = await db.prepare(`
       UPDATE cli_tasks
-      SET status=?, allocated_nodes_json=?, exit_codes_json=?, result_dir=?, stage_timings_json=?,
+      SET status=?, allocated_nodes_json=?, exit_codes_json=?, result_dir=?, assets_group=?, stage_timings_json=?,
           started_at=?, finished_at=?, updated_at=?
       WHERE task_id=? AND status=?${runningCapClause}
     `).bind(
@@ -789,6 +820,7 @@ export async function reportWorkerCliTask(context: Context, taskId: string, inpu
       nextAllocatedNodesJson,
       nextExitCodesJson,
       nextResultDir,
+      nextAssetsGroup,
       JSON.stringify(mergedTimings),
       nextStartedAt,
       nextFinishedAt,
@@ -820,4 +852,146 @@ export async function reportWorkerCliTask(context: Context, taskId: string, inpu
   }
 
   throw new HttpError(409, "TASK_STATE_CONFLICT", `Task ${id} changed concurrently`);
+}
+
+const round2 = (value: number) => Math.round(value * 100) / 100;
+
+function percentile(sorted: number[], p: number): number {
+  const index = (sorted.length - 1) * p;
+  const lo = Math.floor(index);
+  const hi = Math.ceil(index);
+  return round2(lo === hi ? sorted[lo] : sorted[lo] + (sorted[hi] - sorted[lo]) * (index - lo));
+}
+
+function computeStageStats(spec: {key: StageTimingKey; label: string; sla_ms: number}, values: number[]): StageTimingStats {
+  if (!values.length) {
+    return {...spec, count: 0, min: null, p50: null, p95: null, mean: null, max: null, sla_pass: null};
+  }
+  const sorted = [...values].sort((a, b) => a - b);
+  const sum = sorted.reduce((acc, value) => acc + value, 0);
+  const p95 = percentile(sorted, 0.95);
+  return {
+    ...spec,
+    count: sorted.length,
+    min: round2(sorted[0]),
+    p50: percentile(sorted, 0.5),
+    p95,
+    mean: round2(sum / sorted.length),
+    max: round2(sorted[sorted.length - 1]),
+    sla_pass: p95 <= spec.sla_ms,
+  };
+}
+
+interface TimingSelectRow {
+  task_id: string;
+  task_name: string;
+  user_id: string;
+  status: CliTaskStatus;
+  pool: string;
+  assets_group: string | null;
+  stage_timings_json: string;
+  created_at: number;
+  finished_at: number | null;
+}
+
+export async function getCliTaskTimings(context: Context): Promise<TaskTimingsSummary> {
+  const params = context.url.searchParams;
+  const poolParam = params.get("pool")?.trim() || null;
+  const assetsGroupParam = params.get("assets_group")?.trim() || null;
+  const limitRaw = params.get("limit");
+
+  if (poolParam && !POOL.test(poolParam)) throw new HttpError(400, "INVALID_POOL");
+  if (assetsGroupParam && !ASSETS_GROUP.test(assetsGroupParam)) throw new HttpError(400, "INVALID_ASSETS_GROUP");
+  const limit = limitRaw == null || limitRaw === "" ? 50 : Number(limitRaw);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) throw new HttpError(400, "INVALID_LIMIT");
+
+  const clauses: string[] = [];
+  const binds: unknown[] = [];
+  if (poolParam) {
+    clauses.push("pool=?");
+    binds.push(poolParam);
+  }
+  if (assetsGroupParam) {
+    clauses.push("assets_group=?");
+    binds.push(assetsGroupParam);
+  }
+  const whereSql = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+  const db = context.env.DB;
+
+  const [{results: rows}, {results: groupRows}] = await Promise.all([
+    db.prepare(`
+      SELECT task_id, task_name, user_id, status, pool, assets_group, stage_timings_json, created_at, finished_at
+      FROM cli_tasks
+      ${whereSql}
+      ORDER BY COALESCE(finished_at, updated_at, created_at) DESC, created_at DESC, task_id DESC
+      LIMIT ?
+    `).bind(...binds, limit).all<TimingSelectRow>(),
+    poolParam
+      ? db.prepare("SELECT DISTINCT assets_group FROM cli_tasks WHERE pool=? AND assets_group IS NOT NULL ORDER BY assets_group ASC")
+        .bind(poolParam).all<{assets_group: string}>()
+      : db.prepare("SELECT DISTINCT assets_group FROM cli_tasks WHERE assets_group IS NOT NULL ORDER BY assets_group ASC")
+        .all<{assets_group: string}>(),
+  ]);
+
+  const stageValues: Record<StageTimingKey, number[]> = {
+    submit_ms: [],
+    stage_a_ms: [],
+    stage_b_ms: [],
+    stage_c_ms: [],
+  };
+  const groupStageB = new Map<string, {taskCount: number; values: number[]}>();
+  const tasks: TaskTimingRow[] = rows.map(row => {
+    const timings = safeParseJson<Record<string, number>>(row.stage_timings_json, {});
+    for (const spec of STAGE_TIMING_SPECS) {
+      const value = timings[spec.key];
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+        stageValues[spec.key].push(value);
+      }
+    }
+    if (row.assets_group) {
+      let bucket = groupStageB.get(row.assets_group);
+      if (!bucket) {
+        bucket = {taskCount: 0, values: []};
+        groupStageB.set(row.assets_group, bucket);
+      }
+      bucket.taskCount += 1;
+      const stageB = timings.stage_b_ms;
+      if (typeof stageB === "number" && Number.isFinite(stageB) && stageB >= 0) {
+        bucket.values.push(stageB);
+      }
+    }
+    return {
+      task_id: row.task_id,
+      task_name: row.task_name,
+      user_id: row.user_id,
+      status: row.status,
+      pool: row.pool,
+      assets_group: row.assets_group ?? null,
+      stage_timings: timings,
+      created_at: row.created_at,
+      finished_at: row.finished_at ?? null,
+    };
+  });
+
+  const stages = Object.fromEntries(
+    STAGE_TIMING_SPECS.map(spec => [spec.key, computeStageStats(spec, stageValues[spec.key])]),
+  ) as Record<StageTimingKey, StageTimingStats>;
+
+  const stageBByAssetsGroup: StageAssetsGroupSummary[] = [...groupStageB.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([assets_group, bucket]) => ({
+      assets_group,
+      task_count: bucket.taskCount,
+      stage_b: computeStageStats(STAGE_B_SPEC, bucket.values),
+    }));
+
+  return {
+    filters: {pool: poolParam, assets_group: assetsGroupParam, limit},
+    sample_tasks: tasks.length,
+    stages,
+    stage_b_by_assets_group: stageBByAssetsGroup,
+    available_assets_groups: groupRows.map(row => row.assets_group),
+    tasks,
+    now: context.now,
+  };
 }
