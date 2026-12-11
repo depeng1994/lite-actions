@@ -107,7 +107,15 @@ export class Router {
       }
       return segment.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     }).join("/");
-    this.routes.push({method, pattern: new RegExp(`^${pattern}$`), keys, handler});
+    const entry = {method, pattern: new RegExp(`^${pattern}$`), keys, handler};
+    if (keys.length === 0) {
+      const firstDynamic = this.routes.findIndex(route => route.keys.length > 0);
+      if (firstDynamic >= 0) {
+        this.routes.splice(firstDynamic, 0, entry);
+        return;
+      }
+    }
+    this.routes.push(entry);
   }
 
   async dispatch(context: Context): Promise<Response> {
