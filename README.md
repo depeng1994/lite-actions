@@ -50,9 +50,8 @@ lease is taken. The current `:154` deployment is smoke-only until its training
 assets are configured; DSV4 cases queue on the asset-ready `:153` node.
 
 The workspace of a case is created below the stage root of its node, or else of its pool
-(`stage_root` in `config/pools.json`). Without one it is the local disk of the host,
-`/var/lib/lite-actions/runs`; a pool that still runs on the shared `/mnt/share` names it,
-as `a3_shared_blue` does.
+(`stage_root` in `config/pools.json`). Without one it is `/mnt/share/ci_tests`; a node whose
+containers do not reach that directory names another, for example one on its local disk.
 
 The bound container can run as any user. A user other than root needs write access to the
 stage root of its pool and to the lease directory (`/run/lite-actions-leases` unless

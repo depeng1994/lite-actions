@@ -12,9 +12,9 @@ from ci_core.contract import parse_worker_identity
 from ci_core.permissions import NON_OWNER_WRITE_BITS
 from ci_core.transport import run
 
-# The workspace of a case is created below the stage root of its node, or else of its pool.
-# A node keeps the lease files of its cases in the lease directory.
-DEFAULT_STAGE_ROOT = "/var/lib/lite-actions/runs"
+# The workspace of a case is created below the stage root of its node, or else of its pool. A node
+# keeps the lease files of its cases in the lease directory.
+DEFAULT_STAGE_ROOT = "/mnt/share/ci_tests"
 LEASE_ROOT = "/run/lite-actions-leases"
 _STAGE_ROOT = re.compile(r"/[A-Za-z0-9_./-]{1,200}")
 # Runs as the user of the container. A directory that does not exist yet counts as writable
