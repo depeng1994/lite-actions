@@ -7,8 +7,31 @@ import shlex
 import subprocess
 from pathlib import Path
 
+from ci_core.config import DEFAULT_STAGE_ROOT, validate_stage_root
+
 ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-SAFE_PATH = re.compile(r"^/mnt/share/ci_tests/[A-Za-z0-9_-]+/(?:node[0-9]+/)?run\.log$")
+LEGACY_STAGE_ROOT = "/mnt/share/ci_tests"
+_DEFAULT_SAFE_ROOTS = (DEFAULT_STAGE_ROOT, LEGACY_STAGE_ROOT)
+
+
+def safe_log_path(stage_root: str | None = None) -> re.Pattern[str]:
+    roots = (
+        _DEFAULT_SAFE_ROOTS
+        if stage_root is None
+        else (validate_stage_root(stage_root, "stage_root"),)
+    )
+    joined = "|".join(re.escape(root) for root in roots)
+    return re.compile(rf"\A(?:{joined})/[A-Za-z0-9_-]+/(?:node[0-9]+/)?run\.log\Z")
+
+
+SAFE_PATH = safe_log_path()
+
+
+def _is_safe_log_path(path: str, stage_root: str | None) -> bool:
+    pattern = SAFE_PATH if stage_root is None else safe_log_path(stage_root)
+    return bool(pattern.fullmatch(path))
+
+
 METRIC = re.compile(r"tps\b|elapsed_time_per_step|\bstep:\s*[1-9]|\bloss:", re.I)
 LOSS = re.compile(r"\bloss\s*[:=]", re.I)
 ERROR = re.compile(
@@ -20,10 +43,15 @@ MAX_REMOTE_BYTES = 131072
 
 
 def remote_excerpt(
-    host: str, path: str, *, approved_hosts: set[str], runner=subprocess.run
+    host: str,
+    path: str,
+    *,
+    approved_hosts: set[str],
+    runner=subprocess.run,
+    stage_root: str | None = None,
 ) -> str:
     """Retrieve only the last 128 KiB from approved execution hosts."""
-    if host not in approved_hosts or not SAFE_PATH.fullmatch(path):
+    if host not in approved_hosts or not _is_safe_log_path(path, stage_root):
         raise ValueError("untrusted execution log locator")
     command = "tail -c 131072 -- " + shlex.quote(path)
     result = runner(
@@ -98,9 +126,16 @@ def select_remote(
     approved_hosts: set[str],
     runner=subprocess.run,
     require_loss: bool = False,
+    stage_root: str | None = None,
 ) -> list[str]:
     return select_lines(
-        remote_excerpt(host, path, approved_hosts=approved_hosts, runner=runner),
+        remote_excerpt(
+            host,
+            path,
+            approved_hosts=approved_hosts,
+            runner=runner,
+            stage_root=stage_root,
+        ),
         exit_code,
         require_loss=require_loss,
     )
@@ -200,8 +235,10 @@ def blue_diagnostic(raw: bytes, *, limit=BLUE_BYTES):
     return bytes(sink), truncated
 
 
-def blue_remote(host, path, approved, *, runner=subprocess.run):
-    if host not in approved or not SAFE_PATH.fullmatch(path):
+def blue_remote(
+    host, path, approved, *, runner=subprocess.run, stage_root: str | None = None
+):
+    if host not in approved or not _is_safe_log_path(path, stage_root):
         raise ValueError("untrusted log location")
     from ci_core.transport import command
 

@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ci_core.config import execution_node, format_pools, load
+from ci_core.config import execution_node, format_pools, load, resolve_stage_root
 from ci_core.transport import run
 
 ENVIRONMENT = "cann_master_torchtitan_master_xyj"
@@ -29,7 +29,7 @@ def probe_machine(node):
     return identity
 
 
-def probe_node(node, environment, *, container_ref=None):
+def probe_node(node, environment, *, container_ref=None, stage_root=None):
     host = node["ssh"]
     identity = probe_machine(node)
     configured = node.get("environments", {}).get(environment)
@@ -54,7 +54,7 @@ def probe_node(node, environment, *, container_ref=None):
         **node,
         "environments": {**node.get("environments", {}), environment: binding},
     }
-    execution_node(checked, environment)
+    execution_node(checked, environment, stage_root=stage_root)
     return dict(machine_fingerprint=identity, binding=binding)
 
 
@@ -179,7 +179,10 @@ def main():
             found = True
             try:
                 result = probe_node(
-                    node, a.environment, container_ref=selections.get(node["host_id"])
+                    node,
+                    a.environment,
+                    container_ref=selections.get(node["host_id"]),
+                    stage_root=resolve_stage_root(pool, node),
                 )
                 print(
                     json.dumps(

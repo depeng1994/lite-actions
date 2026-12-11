@@ -326,7 +326,12 @@ code, .mono { font-family: var(--mono); font-size: .94em; letter-spacing: -.25px
 .subnav button:hover { color: var(--accent); }
 .workflow-filters { display: flex; flex-wrap: wrap; gap: 9px 18px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface-raised); }
 .workflow-filters label { display: flex; gap: 8px; align-items: center; font-weight: 650; font-size: 14px; }
-.workflow-filters select { min-height: 34px; padding: 4px 7px; max-width: 100%; background: var(--surface); color: var(--text); border: 1px solid var(--line-strong); border-radius: 4px; }
+.workflow-filters select, .workflow-filters input.cli-user-filter { min-height: 34px; padding: 4px 7px; max-width: 100%; background: var(--surface); color: var(--text); border: 1px solid var(--line-strong); border-radius: 4px; }
+.workflow-filters input.cli-user-filter { width: 150px; font-weight: 400; }
+.cli-tasks-grid { min-width: 1120px; line-height: 1.35; }
+.cli-tasks-grid > thead th, .cli-tasks-grid > tbody > tr > td { padding-inline: clamp(7px, 0.7vw, 12px); white-space: nowrap; }
+.cli-tasks-grid > tbody > tr > td { font-size: 14px; }
+.cli-result-dir { display: inline-block; max-width: 240px; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
 .workflow-count, .workflow-count-main { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
 .workflow-count { justify-content: space-between; margin-block: 12px 8px; font-size: 13px; }
 .workflow-count-main .text-button { font-size: 13px; }
@@ -507,3 +512,32 @@ th[aria-sort] .column-sort, th[aria-sort] .column-sort svg, .column-sort:hover {
 .note-input { width: 100%; box-sizing: border-box; font: inherit; }
 .nowrap { white-space: nowrap; }
 .cluster-table .cluster-actions { flex-wrap: nowrap; }
+
+.stage-timings-panel { margin-top: 14px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface-raised); display: grid; gap: 12px; }
+.stage-timings-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+.stage-timings-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; }
+.stage-timings-title h2 { font-size: 16px; margin: 0; }
+.stage-timings-title span, .stage-timings-status { font-size: 13px; margin: 0; }
+.stage-timings-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.stage-timings-controls label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 640; }
+.stage-timings-controls select { min-height: 30px; padding: 3px 7px; border: 1px solid var(--line-strong); border-radius: 4px; background: var(--surface); color: var(--text); font-size: 13px; }
+.stage-cards-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+@media (max-width: 980px) { .stage-cards-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 560px) { .stage-cards-grid { grid-template-columns: 1fr; } }
+.stage-card { display: grid; gap: 8px; padding: 11px 12px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface); }
+.stage-card-warn { border-color: color-mix(in srgb, var(--amber) 48%, var(--line)); }
+.stage-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.stage-card-top h3 { margin: 0; font-size: 14px; }
+.stage-card-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.stage-metric-label { display: block; font-size: 11.5px; color: var(--muted); }
+.stage-card-metrics strong { font-size: 18px; line-height: 1.25; }
+.stage-metric-warn, .stage-chip.is-warn { color: var(--amber); font-weight: 680; }
+.stage-card-foot { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 11.5px; padding-top: 6px; border-top: 1px solid var(--line); }
+.stage-subpanel { display: grid; gap: 8px; }
+.stage-subpanel-header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 12px; }
+.stage-subpanel-header h3 { margin: 0; font-size: 14px; }
+.stage-subpanel-header span { font-size: 12.5px; }
+.stage-compact-table :is(th, td) { padding: 7px 10px; font-size: 13px; white-space: nowrap; }
+.stage-inline-cell { display: grid; gap: 2px; }
+.stage-inline-timings { display: flex; flex-wrap: wrap; gap: 4px 8px; font-size: 12.5px; }
+.stage-chip { white-space: nowrap; }

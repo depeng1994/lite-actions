@@ -66,6 +66,9 @@ function nodeFromIdentity(identity, worker, pool, deviceGroups = [], extra = {})
     qrunPolicy: extra.qrunPolicy || null,
     qrunRuntime: extra.qrunRuntime || null,
     qrunOnly: extra.qrunOnly ?? true,
+    schedulingMode: extra.schedulingMode || null,
+    modeSwitchSupported: Boolean(extra.modeSwitchSupported),
+    activeLaLeases: extra.activeLaLeases ?? 0,
     ip: match?.[1] || display, port: Number(match?.[2] || 22),
     cards: totalCards,
     groups,
@@ -158,6 +161,9 @@ export function resourceInventories(timeline, cluster) {
         qrunPolicy: node.qrun_policy ?? pool.qrun_policy ?? null,
         qrunRuntime: node.qrun_runtime ?? null,
         qrunOnly: node.qrun_only ?? pool.qrun_only ?? true,
+        schedulingMode: node.scheduling_mode ?? null,
+        modeSwitchSupported: Boolean(node.mode_switch_supported),
+        activeLaLeases: node.active_la_leases ?? 0,
       }));
     }
   }
@@ -332,12 +338,13 @@ function applyLiveActive(snapshot) {
 
 export async function loadControlCenter(access = "public") {
   try {
-    const [overview, timeline, models, cluster, workflowSnapshot] = await Promise.all([
+    const [overview, timeline, models, cluster, workflowSnapshot, cliTasksSnapshot] = await Promise.all([
       request(`/${access}/overview`),
       request(`/${access}/timeline?history_hours=72&compact_history=1`),
       request(`/${access}/models`),
       request(`/${access}/cluster`),
       request(`/${access}/workflows?history_limit=0`),
+      request(access === "admin" ? "/tasks" : "/public/tasks").catch(() => ({tasks: []})),
     ]);
     if (!timeline?.workers?.length && !models?.models?.length) return null;
     const modelTabs = models.models || [];
@@ -365,6 +372,7 @@ export async function loadControlCenter(access = "public") {
       clusterConfig: clusterViewConfig(cluster),
       clusterHistory: cluster?.history || [],
       clusterPools: clusterPoolNames(cluster),
+      cliTasks: cliTasksSnapshot?.tasks || [],
       nodes, clusterNodes, cases, timelineCases, timelineRuns: [...activeRuns, ...timelineHistoryRuns], workflowOrder, repositories, runs: activeRuns,
     };
     applyLiveActive(snapshot);
@@ -419,6 +427,20 @@ export async function moveWorkflowUp(run, queueVersion) {
   }});
 }
 export async function priorityOpDetail(opId) { return request(`/admin/workflow-priority-ops/${encodeURIComponent(opId)}`); }
+export async function getCliTaskTimings(access = "public", options = {}) {
+  const query = new URLSearchParams();
+  if (options.pool) query.set("pool", options.pool);
+  if (options.assetsGroup) query.set("assets_group", options.assetsGroup);
+  if (options.limit != null) query.set("limit", String(options.limit));
+  const suffix = query.toString() ? `?${query}` : "";
+  return request(`/${access}/tasks/timings${suffix}`, {signal: options.signal});
+}
+export async function cancelCliTask(taskId) {
+  return request(`/tasks/${encodeURIComponent(taskId)}/cancel`, {method: "POST", body: {}});
+}
+export async function moveCliTaskUp(taskId) {
+  return request(`/admin/tasks/${encodeURIComponent(taskId)}/move-up`, {method: "POST", body: {}});
+}
 export async function listAudits(limit = 50) { return request(`/admin/audits?limit=${limit}`); }
 export async function clusterSetNote(target, note) { return request("/admin/cluster/note", {method: "PUT", body: {pool: target.pool, host_id: target.node || "", group: target.group || "", note}}); }
 export async function clusterPreview(baseRevision, operation) { return request("/admin/cluster/preview", {method: "POST", body: {base_revision: baseRevision, operation}}); }
@@ -431,6 +453,7 @@ export async function deleteUser(userId) { return request(`/admin/users/${encode
 
 export const controlApi = {
   request, getTaskDetail, getSession, login, logout, cancelWorkflow, cancellationDetail,
-  moveWorkflowUp, priorityOpDetail, listAudits, clusterPreview, clusterPublish, clusterRollback, clusterSetNote,
+  moveWorkflowUp, priorityOpDetail, getCliTaskTimings, cancelCliTask, moveCliTaskUp, listAudits,
+  clusterPreview, clusterPublish, clusterRollback, clusterSetNote,
   listUsers, createUser, resetUserKey, deleteUser, loadMoreHistory,
 };

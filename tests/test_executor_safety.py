@@ -117,6 +117,12 @@ class ExecutorSafetyTests(unittest.TestCase):
                                     "Name": "/fixture-ci",
                                     "Id": container,
                                     "Image": actual_image,
+                                    "Mounts": [
+                                        {
+                                            "Destination": "/var/lib/lite-actions/runs",
+                                            "RW": True,
+                                        }
+                                    ],
                                     "State": {
                                         "Running": running,
                                         "Status": "running" if running else "exited",
@@ -137,6 +143,10 @@ class ExecutorSafetyTests(unittest.TestCase):
                         self.assertTrue(running)
                         calls.append("exec")
                         return SimpleNamespace(stdout="0")
+                    if "test -w" in command:
+                        self.assertTrue(running)
+                        calls.append("stage_root")
+                        return SimpleNamespace(stdout="")
                     raise AssertionError(command)
 
                 def occupancy(host, command, **kwargs):

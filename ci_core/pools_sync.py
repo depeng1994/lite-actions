@@ -5,7 +5,7 @@ import hashlib
 import json
 
 from ci_core import transport
-from ci_core.config import checked_pools
+from ci_core.config import checked_pools, node_scheduling_mode, resolve_stage_root
 from ci_core.resources import resource_keys
 
 # 排空即标准下线（停 NPU Collector / Qrun Only 与 Root Workspace 自动拉起并停容器），恢复调度时反向拉起。
@@ -50,7 +50,7 @@ def verify(worker, workers, old, envelope, command):
         doc["config_json"] = envelope["config_json"]
     new = checked_pools(doc, workers)
     local = {
-        node["host_id"]: node
+        node["host_id"]: (pool, node)
         for pool in old.values()
         if pool["owner"] == worker
         for node in pool["nodes"]
@@ -64,6 +64,7 @@ def verify(worker, workers, old, envelope, command):
 
     def mark_unavailable(node, failure_reason):
         unavailable.append({"host_id": node["host_id"], "reason": failure_reason})
+        node.pop("probe_stage_root", None)
         node["paused"] = True
         node["probe_paused"] = True
         node["probe_unavailable"] = True
@@ -94,7 +95,16 @@ def verify(worker, workers, old, envelope, command):
         for node in pool["nodes"]:
             fingerprint = node.get("machine_fingerprint")
             host = node["host_id"]
-            former = local.get(host, {})
+            former_pool, former = local.get(host, ({}, {}))
+            stage_root = resolve_stage_root(pool, node)
+            environments = node.get("environments", {})
+            if node_scheduling_mode(pool, node) != "lite-actions":
+                if former.get("probe_unavailable"):
+                    mark_unavailable(
+                        node,
+                        former.get("probe_reason", "previous probe failed"),
+                    )
+                continue
             binding_fields = (
                 "ssh",
                 "host_ssh",
@@ -103,10 +113,21 @@ def verify(worker, workers, old, envelope, command):
                 "environments",
                 "machine_fingerprint",
             )
-            changed = any(
-                node.get(field) != former.get(field) for field in binding_fields
+            stage_root_unverified = bool(environments) and (
+                former.get("probe_stage_root") != stage_root
+            )
+            entering_lite_actions = (
+                bool(former)
+                and node_scheduling_mode(former_pool, former) != "lite-actions"
+            )
+            changed = (
+                entering_lite_actions
+                or stage_root_unverified
+                or any(node.get(field) != former.get(field) for field in binding_fields)
             )
             if not changed:
+                if "probe_stage_root" in former:
+                    node["probe_stage_root"] = former["probe_stage_root"]
                 if former.get("probe_unavailable"):
                     mark_unavailable(
                         node,
@@ -118,13 +139,14 @@ def verify(worker, workers, old, envelope, command):
 
                 if not fingerprint:
                     raise ValueError("MACHINE_FINGERPRINT_REQUIRED")
-                environments = node.get("environments", {})
                 if environments:
                     for environment in environments:
-                        probe_node(node, environment)
+                        probe_node(node, environment, stage_root=stage_root)
                 else:
                     probe_machine(node)
                 clear_probe_marker(node)
+                if environments:
+                    node["probe_stage_root"] = stage_root
             except Exception as error:
                 failed = True
                 mark_unavailable(node, reason(error))

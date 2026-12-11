@@ -3,13 +3,15 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import liteActionsIcon from "./assets/lite-actions-icon.png";
 import { ClusterView, formatClusterOperationDetail, PoolsView, UsersView } from "./Views.jsx";
 import { ModelsView } from "./ModelsView.jsx";
+import { TasksView } from "./TasksView.jsx";
 import {
-  AddNodeDialog, buildClusterOperation, buildScopedOperation, CancelDialog, CancellationReceipt, CaseDialog, ConfigDialog, DeleteUserDialog, ExpediteDialog,
+  AddNodeDialog, buildClusterOperation, buildScopedOperation, CancelDialog, CancellationReceipt, CaseDialog, CliTaskCancelDialog, ConfigDialog, DeleteUserDialog, ExpediteDialog,
   HistoryDialog, LoginForm, NewUserDialog, PriorityReceipt, QrunPolicyDialog, ResourceDetail, ResetUserKeyDialog, UserKeyDialog,
 } from "./Dialogs.jsx";
 import { dateTimeSecondFormatter, initialCases, initialNodes, initialQueueOrder, poolId, repositories, runs, timelineRuns, workflowKey } from "./formal-data.js";
 import { currentWorkflowQueue, initialWorkflowHistorySize, queuedChildren, workflowHistoryPageSize } from "./workflows.js";
 import {
+  cancelCliTask as apiCancelCliTask,
   cancelWorkflow as apiCancelWorkflow,
   cancellationDetail as apiCancellationDetail,
   clusterPreview,
@@ -25,12 +27,13 @@ import {
   loadMoreHistory as apiLoadMoreHistory,
   login as apiLogin,
   logout as apiLogout,
+  moveCliTaskUp as apiMoveCliTaskUp,
   moveWorkflowUp as apiMoveWorkflowUp,
   priorityOpDetail as apiPriorityOpDetail,
   resetUserKey as apiResetUserKey,
 } from "./control-api.js";
 
-const pages = [["pools", "Pools任务看板"], ["models", "代码仓任务看板"], ["cluster", "集群管理"]];
+const pages = [["pools", "Pools任务看板"], ["models", "代码仓任务看板"], ["tasks", "CLI任务队列"], ["cluster", "集群管理"]];
 const defaultModel = "";
 const initialConfig = { desired: 0, applied: {}, flags: {}, pending: null };
 
@@ -101,6 +104,8 @@ export function App() {
   const [clusterPools, setClusterPools] = useState([]);
   const [clusterHistory, setClusterHistory] = useState([]);
   const [cases, setCases] = useState(initialCases);
+  const [cliTasks, setCliTasks] = useState([]);
+  const [busyCliTaskId, setBusyCliTaskId] = useState(null);
   const [timelineCases, setTimelineCases] = useState(initialCases);
   const [workflowOrder, setWorkflowOrder] = useState(initialQueueOrder);
   const [queueVersion, setQueueVersion] = useState(0);
@@ -142,6 +147,7 @@ export function App() {
     setClusterPools(snapshot.clusterPools || []);
     setClusterHistory(snapshot.clusterHistory || []);
     setCases(snapshot.cases);
+    setCliTasks(snapshot.cliTasks || []);
     setTimelineCases(snapshot.timelineCases || snapshot.cases);
     setWorkflowOrder(snapshot.workflowOrder);
     setQueueVersion(snapshot.queueVersion || 0);
@@ -487,9 +493,11 @@ export function App() {
       notify(
         extraOp?.op === "SET_QRUN_ONLY"
           ? `qrun only 已${extraOp.qrun_only ? "开始" : "暂停"}（r${sync.revision}）`
-          : extraOp?.op === "SET_QRUN_POLICY"
-            ? `超时策略 r${sync.revision} 已发布`
-            : `配置 r${sync.revision} 已提交，等待 Worker 应用`,
+          : extraOp?.op === "SET_SCHEDULING_MODE"
+            ? `已发起调度模式切换至 ${extraOp.mode === "lite-actions" ? "Lite Actions" : "qrun"}（r${sync.revision}）`
+            : extraOp?.op === "SET_QRUN_POLICY"
+              ? `超时策略 r${sync.revision} 已发布`
+              : `配置 r${sync.revision} 已提交，等待 Worker 应用`,
       );
       const snapshot = await loadControlCenter(access);
       applySnapshot(snapshot);
@@ -563,17 +571,54 @@ export function App() {
     { operation: buildScopedOperation("SET_QRUN_ONLY", target, { qrun_only: nextEnabled }) },
   );
 
+  const runCliTaskAction = async (task, action, { closeModal = false } = {}) => {
+    if (!canManage || dataMode !== "live" || busyCliTaskId) return;
+    setBusyCliTaskId(task.task_id);
+    if (closeModal) close();
+    try {
+      notify(await action());
+      const snapshot = await loadControlCenter(access);
+      applySnapshot(snapshot);
+      refreshAudits();
+    } catch (error) {
+      notify(error.message);
+    } finally {
+      setBusyCliTaskId(null);
+    }
+  };
+
+  const moveUpCliTask = (task) => runCliTaskAction(task, async () => {
+    const response = await apiMoveCliTaskUp(task.task_id);
+    return response?.status === "NOOP"
+      ? "该任务已在当前资源池队首"
+      : `任务 ${task.task_name} 已上移至顺位 ${response?.to_pos ?? 1}`;
+  });
+
+  const cancelCliTask = (task) => runCliTaskAction(task, async () => {
+    const response = await apiCancelCliTask(task.task_id);
+    return response?.task?.status === "cancelled"
+      ? `任务 ${task.task_name} 已取消`
+      : `已向任务 ${task.task_name} 下发取消请求`;
+  }, { closeModal: true });
+
+  const switchSchedulingMode = (target, nextMode) => publishConfig(
+    target,
+    nextMode === "lite-actions" ? "切换至 Lite Actions" : "切换至 qrun",
+    { operation: { op: "SET_SCHEDULING_MODE", scope: "node", pool: target.pool, host_id: target.node, mode: nextMode } },
+  );
+
   const viewProps = {
-    nodes, clusterPools, clusterHistory, cases, timelineCases, config, queueVersion,
+    nodes, clusterPools, clusterHistory, cases, cliTasks, timelineCases, config, queueVersion,
     history, historyLoading, historyLoaded: Boolean(historyPage), historyHasMore: Boolean(historyPage?.hasMore),
     historyTotal: historyPage?.historyTotal ?? 0, truncatedByCapacity, purgedNotice, loadMoreHistory,
-    rollbackCluster, saveClusterNote, toggleQrunOnly, canManage, access, open, go, audit, live: dataMode === "live",
+    rollbackCluster, saveClusterNote, toggleQrunOnly, switchSchedulingMode, canManage, access, open, go, audit, live: dataMode === "live",
   };
   const item = modal?.caseId && cases.find(({ id }) => id === modal.caseId);
   const run = modal?.runKey && runs.find((candidate) => workflowKey(candidate) === modal.runKey);
   const historicalRun = modal?.historyId && [...history, ...timelineRuns].find((candidate) => workflowKey(candidate) === modal.runKey);
   const historicalCase = historicalRun && historicalRun.cases.find(({ historyId }) => historyId === modal.historyId);
   const user = modal?.name && accounts.find(({ name }) => name === modal.name);
+  const selectedCliTask = modal?.taskId && cliTasks.find(({ task_id }) => task_id === modal.taskId);
   const dialogProps = { ...viewProps, nodes: route.page === "cluster" ? clusterNodes : nodes, close };
   const renderResourceDetail = (detail) => <ResourceDetail {...detail} cases={cases} config={config} go={go} />;
 
@@ -588,6 +633,8 @@ export function App() {
     {route.page === "models" && <ModelsView key={route.model} {...viewProps} model={route.model}
       onHistoryFiltersChange={(next) => setCustomHistoryFilters({ page: route.page, routeModel: route.model, filters: next })}
       cancellations={cancellations} priorities={priorities} queue={queue} />}
+    {route.page === "tasks" && <TasksView cliTasks={cliTasks} clusterPools={clusterPools} access={access} live={dataMode === "live"}
+      canManage={canManage} open={open} onMoveUp={moveUpCliTask} busyTaskId={busyCliTaskId} />}
     {route.page === "cluster" && <ClusterView {...viewProps} nodes={clusterNodes} renderResourceDetail={renderResourceDetail} />}
     {route.page === "users" && (isSuper
       ? <UsersView accounts={accounts} open={open} audit={audit} />
@@ -598,6 +645,7 @@ export function App() {
     {modal?.type === "case" && item && <CaseDialog item={item} {...dialogProps} />}
     {modal?.type === "history" && historicalCase && <HistoryDialog run={historicalRun} item={historicalCase} nodes={nodes} access={access} live={dataMode === "live"} close={close} />}
     {modal?.type === "cancel" && canManage && run && <CancelDialog run={run} cases={cases} close={close} confirm={() => cancelRun(run)} />}
+    {modal?.type === "cli-cancel" && canManage && selectedCliTask && <CliTaskCancelDialog task={selectedCliTask} close={close} confirm={() => cancelCliTask(selectedCliTask)} />}
     {modal?.type === "cancel-receipt" && run && cancellations[workflowKey(run)] && <CancellationReceipt run={run} receipt={cancellations[workflowKey(run)]} close={close} />}
     {modal?.type === "expedite" && canManage && run && <ExpediteDialog run={run} cases={queuedChildren(cases, run)} position={typeof run.sequence === "number" ? run.sequence : (queue.indexOf(workflowKey(run)) + 1)} close={close} confirm={() => expedite(run)} />}
     {modal?.type === "priority-receipt" && run && priorities[workflowKey(run)] && <PriorityReceipt run={run}

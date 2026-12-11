@@ -1,10 +1,11 @@
 import { ArrowRight, ArrowSquareOut, ArrowUp, Check, Copy, Pause, ShieldCheck, StopCircle, Warning } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
 import { allocationEntries, clock, clusterNoteKey, dateFormatter, dateTimeSecondFormatter, displayNodeHost, flagFor, impactOf, plannedTime, runs, workflowKey } from "./formal-data.js";
-import { Details, DialogActions, DialogClose, formatOccupantsTooltip, formatQrunOnlySummary, formatQrunPolicySummary, ResourceStatus, Status, Tag } from "./Views.jsx";
+import { Details, DialogActions, DialogClose, formatOccupantsTooltip, formatQrunOnlySummary, formatQrunPolicySummary, formatSchedulingMode, ResourceStatus, Status, Tag } from "./Views.jsx";
 import { lastSeenDateTime, resourceHealth } from "./resource-health.js";
 import { clusterPreview, getTaskDetail } from "./control-api.js";
 import { commandStatusLabel, commandStatusTone } from "./command-status.js";
+import { cliStatusLabel, cliTaskShape } from "./cli-tasks.js";
 import { actionsUrl, computeElapsedMinutes } from "./workflows.js";
 
 async function copyToClipboard(value) {
@@ -249,6 +250,27 @@ export function CancelDialog({ run, cases, close, confirm }) {
   </Dialog>;
 }
 
+export function CliTaskCancelDialog({ task, close, confirm }) {
+  const isRunning = task.status === "running" || task.status === "staging";
+  return <Dialog title="取消 CLI 任务" subtitle={`${task.task_id} · ${task.task_name}`} close={close}>
+    <div className="dialog-body">
+      <div className="callout warning"><Warning size={20} /><div>
+        <strong>{isRunning ? "停止运行中的 CLI 任务" : "移除排队中的 CLI 任务"}</strong>
+        <p>{isRunning ? "取消后 Worker 会通知各节点停止任务容器并释放卡资源。" : "取消后任务将立即退出排队队列。"}</p>
+      </div></div>
+      <Details entries={[
+        ["任务 ID", <code key="id">{task.task_id}</code>],
+        ["用户", task.user_id],
+        ["任务名", task.task_name],
+        ["资源池 / 规格", `${task.pool} · ${cliTaskShape(task)}`],
+        ["版本 ID", <code key="ver">{task.version_id}</code>],
+        ["当前状态", <Status key="st" value={cliStatusLabel(task.status)} />],
+      ]} />
+    </div>
+    <DialogActions close={close}><button className="button danger" onClick={confirm}><StopCircle size={17} />确认取消</button></DialogActions>
+  </Dialog>;
+}
+
 export function CancellationReceipt({ run, receipt, close }) {
   return <Dialog title="Workflow 取消进度" subtitle={`${run.repo} · ${run.action} #${run.id} · 尝试 ${run.attempt}`} close={close}>
     <div className="dialog-body" aria-live="polite">
@@ -405,6 +427,9 @@ export function ResourceDetail({ id, target, blockStart, cases, nodes, config, c
   const node = impact.affectedNodes.find((item) => item.id === target.nodeId || item.id === target.node);
   const state = node ? flagFor(config, node, target.group) : config.flags[target.id];
   const observeOnly = Boolean(node?.observeOnly || config.observeOnlyPools?.[`${target.worker}/${target.pool}`]);
+  const modeInfo = !observeOnly && node?.modeSwitchSupported
+    ? formatSchedulingMode(node.schedulingMode, node.qrunRuntime, node.activeLaLeases)
+    : null;
   const health = resourceHealth(impact.affectedNodes, target.group);
   const quarantined = Boolean(target.group ? node?.quarantinedGroups?.includes(target.group) : node?.quarantinedGroups?.length);
   const intervals = impact.affectedNodes.flatMap((member) =>
@@ -428,6 +453,7 @@ export function ResourceDetail({ id, target, blockStart, cases, nodes, config, c
       <Details entries={[
         ...(config.notes?.[clusterNoteKey(target)] ? [["备注", config.notes[clusterNoteKey(target)]]] : []),
         ...(observeOnly ? [["调度模式", "仅观测（不接受 Lite Actions 调度）"]] : []),
+        ...(modeInfo ? [["调度模式", `${modeInfo.label}${modeInfo.summary ? `（${modeInfo.summary}）` : ""}`]] : []),
         ...(node?.observeOnly && (node.qrunRuntime || node.qrunPolicy)
           ? [["qrun-next 超时", formatQrunPolicySummary(node.qrunPolicy, node.qrunRuntime)]]
           : []),
