@@ -1,5 +1,5 @@
 import {installation, supportsCancel} from "./cancelPlatform";
-import {modelMap} from "../modelMap";
+import {isPublicRepo, modelMap} from "../modelMap";
 import {type Context, HttpError} from "../router";
 import type {SqlStatement} from "../storage/sqlStore";
 import type {CaseKind, DeviceGroup, ModelRepo, ModelTab, OccupancyBlock, Phase, Projection, Provider, TaskDetail, TaskSummary, Timeline, WorkflowList, WorkflowResult, WorkflowRow, WorkerId} from "../types/api";
@@ -37,6 +37,10 @@ function allocation(row: TaskRow): RawAllocation[] {
 }
 function canCancel(context: Context, provider: Provider, repo: string): boolean {
   return supportsCancel(context.env, provider, repo);
+}
+function repoVisible(context: Context, provider: string, repo: string): boolean {
+  // The tasks and runs of a repository marked authenticated are shown to signed-in readers only.
+  return Boolean(context.principal) || isPublicRepo(provider as Provider, repo);
 }
 
 async function summaries(context: Context, rows: TaskRow[]): Promise<TaskSummary[]> {
@@ -96,15 +100,17 @@ export async function models(context: Context) {
     SELECT logical_model,provider,repo,count(*) AS active_count FROM tasks_active GROUP BY logical_model,provider,repo
     UNION ALL SELECT DISTINCT logical_model,provider,repo,0 FROM workflow_runs
   `).all<{logical_model: string; provider: Provider; repo: string; active_count: number}>();
+  const visible = (provider: string, repo: string) => repoVisible(context, provider, repo);
   const tabs = new Map<string, ModelTab>(modelMap.models.map(model => [model.slug, {
     slug: model.slug, display_name: model.display_name,
     default: model.slug === modelMap.default_model, active_count: 0,
-    repos: model.repos.map(repo => ({provider: repo.provider as Provider, repo: repo.repo,
+    repos: model.repos.filter(repo => visible(repo.provider, repo.repo)).map(repo => ({provider: repo.provider as Provider, repo: repo.repo,
       repo_scope: repo.repo_scope as ModelRepo["repo_scope"],
       cancel_supported: canCancel(context, repo.provider as Provider, repo.repo)})),
   }]));
   for (const row of results) {
     const {logical_model: slug, provider, repo, active_count} = row;
+    if (!visible(provider, repo)) continue;
     if (!tabs.has(slug)) tabs.set(slug, {slug, display_name: slug, default: false, active_count: 0, repos: []});
     const tab = tabs.get(slug)!;
     tab.active_count += active_count;
@@ -117,7 +123,7 @@ export async function models(context: Context) {
     await Promise.allSettled(repos.slice(0, 25).map(row => installation(context.env, row.repo, context.now)));
     for (const row of repos) row.cancel_supported = canCancel(context, row.provider, row.repo);
   }
-  return {default_model: modelMap.default_model, models: [...tabs.values()]};
+  return {default_model: modelMap.default_model, models: [...tabs.values()].filter(tab => tab.repos.length > 0)};
 }
 
 type WorkflowRunRecord = {
@@ -262,6 +268,12 @@ export async function workflows(context: Context): Promise<WorkflowList> {
   if (repo) { filterClauses.push("repo=?"); filterParams.push(repo); }
   if (platform) { filterClauses.push("provider=?"); filterParams.push(platform); }
   if (pool) { filterClauses.push("EXISTS (SELECT 1 FROM json_each(pools_json) WHERE value=?)"); filterParams.push(pool); }
+  if (!context.principal) {
+    // The runs of a repository marked authenticated stay with signed-in readers.
+    for (const repo of modelMap.models.flatMap(model => model.repos).filter(repo => (repo as ModelRepo).visibility === "authenticated")) {
+      filterClauses.push("NOT (provider=? AND repo=?)"); filterParams.push(repo.provider, repo.repo);
+    }
+  }
   const filterSql = filterClauses.length ? " AND " + filterClauses.join(" AND ") : "";
 
   const metaStatements: SqlStatement[] = [
@@ -314,7 +326,8 @@ export async function workflows(context: Context): Promise<WorkflowList> {
     return {run, sequence: seq};
   }).filter(({run}) => {
     const pools = JSON.parse(run.pools_json || "[]") as string[];
-    return (!model || run.logical_model === model) && (!repo || run.repo === repo) &&
+    return repoVisible(context, run.provider, run.repo) &&
+      (!model || run.logical_model === model) && (!repo || run.repo === repo) &&
       (!platform || run.provider === platform) && (!pool || pools.includes(pool));
   });
 
@@ -428,6 +441,7 @@ export async function taskDetail(context: Context): Promise<TaskDetail> {
       if (typeof detail[field] === "number") row[field] = detail[field];
     }
   }
+  if (!repoVisible(context, row.provider, row.repo)) throw new HttpError(404, "TASK_NOT_FOUND");
   const [summary] = await summaries(context, [row]);
   return {...summary, reserved_at: row.reserved_at ?? null, staging_at: row.staging_at ?? null,
     running_at: row.running_at ?? null, cleaning_at: row.cleaning_at ?? null, duration_sec: row.duration_sec ?? null,
@@ -467,9 +481,12 @@ export async function timeline(context: Context): Promise<Timeline> {
       ) AS visible_intervals WHERE started_at<=? ORDER BY started_at`).bind(since, since, context.now));
   }
   const results = await db.batch(statements);
-  const [health, versions, tasks, observations, queueRows, drains] = results.slice(0, 6).map(result => result.results ?? []) as unknown as
+  const [health, versions, activeRows, observations, queueRows, drains] = results.slice(0, 6).map(result => result.results ?? []) as unknown as
     [WorkerRow[], Revision[], TaskRow[], GroupRow[], QueueRow[], Array<{worker_id: WorkerId; scope: string; pool_name: string; host_id: string | null; devices_json: string | null}>];
-  const historyTasks = historyHours > 0 ? (results[6]?.results ?? []) as unknown as TaskRow[] : [];
+  // The tasks of a repository marked authenticated stay with signed-in readers.
+  const visible = (rows: TaskRow[]) => rows.filter(task => repoVisible(context, task.provider, task.repo));
+  const tasks = visible(activeRows);
+  const historyTasks = historyHours > 0 ? visible((results[6]?.results ?? []) as unknown as TaskRow[]) : [];
   const occupancyRows = (results[7]?.results ?? []) as unknown as Array<OccupancyBlock & {
     worker_id: WorkerId; pool_name: string; host_id: string; devices_json: string; occupants_json?: string | null;
   }>;
