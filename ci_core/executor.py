@@ -31,7 +31,7 @@ from ci_core.contract import (
 )
 from ci_core.logs import metadata, select_remote
 from ci_core.permissions import DIAGNOSTIC_DIR_MODE, DIAGNOSTIC_FILE_MODE
-from ci_core.ssh_runner import StageDiskLow
+from ci_core.ssh_runner import StageDiskLow, stage_root_for
 from ci_core.task_cgroup import reclaim_task_cgroup, task_cgroup
 
 BASE = Path(__file__).resolve().parents[1]
@@ -794,11 +794,7 @@ def remote_preflight(
             )
             if not isinstance(kill_host, str) or not kill_host or "/" in kill_host:
                 raise ValueError("NPU reclaim requires a host-only SSH alias")
-        stage_root = None
-        if not cleanup and not verify_only:
-            from ci_core.ssh_runner import stage_root_for
-
-            stage_root = stage_root_for(pool, node)
+        stage_root = None if (cleanup or verify_only) else stage_root_for(pool, node)
         if case.get("docker"):
             probe_host = execution_node(
                 node,
@@ -813,12 +809,7 @@ def remote_preflight(
 
             min_free_gb, retention_days = resolve_stage_policy(pool, node)
             if min_free_gb > 0:
-                check_stage_disk(
-                    probe_host,
-                    stage_root,
-                    min_free_gb,
-                    retention_days,
-                )
+                check_stage_disk(probe_host, stage_root, min_free_gb, retention_days)
         # Explicit preemption is bound to the execution host and its PID table.
         if host_pids:
             probe_host = kill_host
@@ -1313,7 +1304,6 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                     allocations,
                     owned_processes_gone,
                     revoke_remote_lease,
-                    stage_root_for,
                 )
                 from ci_core.ssh_runner import cancel as cancel_owned
 
@@ -1409,7 +1399,6 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
             stream.flush()
     try:
         from ci_core.config import execution_node
-        from ci_core.ssh_runner import stage_root_for
 
         pool_cfg = pools[case["pool"]]
         location = metadata(logfile)

@@ -89,12 +89,6 @@ def verify(worker, workers, old, envelope, command):
             group.pop("probe_unavailable", None)
             group.pop("probe_reason", None)
 
-    local_stage_root = {
-        node["host_id"]: resolve_stage_root(pool, node)
-        for pool in old.values()
-        if pool["owner"] == worker
-        for node in pool["nodes"]
-    }
     for pool in new.values():
         if pool["owner"] != worker or pool.get("observe_only"):
             continue
@@ -111,14 +105,12 @@ def verify(worker, workers, old, envelope, command):
                 "device_ids",
                 "environments",
                 "machine_fingerprint",
-                "stage_root",
             )
             stage_root_unverified = bool(environments) and (
                 former.get("probe_stage_root") != stage_root
             )
             changed = (
                 any(node.get(field) != former.get(field) for field in binding_fields)
-                or (stage_root != local_stage_root.get(host))
                 or stage_root_unverified
             )
             if not changed:

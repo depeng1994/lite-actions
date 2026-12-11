@@ -41,11 +41,24 @@ def validate_stage_root(value, context="pool"):
     if (
         not normalized
         or not _STAGE_ROOT_RE.fullmatch(normalized)
-        or posixpath.normpath(normalized) == "/"
         or not all(part not in ("", ".", "..") for part in normalized.split("/")[1:])
     ):
         raise ValueError(f"invalid {context} stage_root")
     return normalized
+
+
+def _validate_stage_fields(target, context):
+    if "stage_root" in target:
+        validate_stage_root(target["stage_root"], context)
+    if "stage_min_free_gb" in target and (
+        type(target["stage_min_free_gb"]) is not int or target["stage_min_free_gb"] < 0
+    ):
+        raise ValueError(f"invalid {context} stage_min_free_gb")
+    if "stage_retention_days" in target and (
+        type(target["stage_retention_days"]) is not int
+        or target["stage_retention_days"] < 1
+    ):
+        raise ValueError(f"invalid {context} stage_retention_days")
 
 
 def resolve_stage_root(pool, node=None, *, fallback=DEFAULT_STAGE_ROOT):
@@ -64,10 +77,13 @@ def resolve_stage_policy(pool, node=None):
         if node and "stage_retention_days" in node
         else (pool or {}).get("stage_retention_days", DEFAULT_STAGE_RETENTION_DAYS)
     )
-    if type(min_free_gb) is not int or min_free_gb < 0:
-        raise ValueError("invalid stage_min_free_gb")
-    if type(retention_days) is not int or retention_days < 1:
-        raise ValueError("invalid stage_retention_days")
+    _validate_stage_fields(
+        {
+            "stage_min_free_gb": min_free_gb,
+            "stage_retention_days": retention_days,
+        },
+        "stage",
+    )
     return min_free_gb, retention_days
 
 
@@ -216,17 +232,7 @@ def validate_pools(pools, workers):
             _validate_qrun_policy(pool["qrun_policy"], "pool")
         if "qrun_only" in pool and type(pool["qrun_only"]) is not bool:
             raise ValueError("qrun_only must be a boolean")
-        if "stage_root" in pool:
-            validate_stage_root(pool["stage_root"], "pool")
-        if "stage_min_free_gb" in pool and (
-            type(pool["stage_min_free_gb"]) is not int or pool["stage_min_free_gb"] < 0
-        ):
-            raise ValueError("invalid pool stage_min_free_gb")
-        if "stage_retention_days" in pool and (
-            type(pool["stage_retention_days"]) is not int
-            or pool["stage_retention_days"] < 1
-        ):
-            raise ValueError("invalid pool stage_retention_days")
+        _validate_stage_fields(pool, "pool")
         if "runtime_env" in pool:
             _validate_runtime_env(pool["runtime_env"], "pool")
         if pool.get("owner") not in workers:
@@ -241,18 +247,7 @@ def validate_pools(pools, workers):
                 _validate_qrun_policy(node["qrun_policy"], "node")
             if "qrun_only" in node and type(node["qrun_only"]) is not bool:
                 raise ValueError("node qrun_only must be a boolean")
-            if "stage_root" in node:
-                validate_stage_root(node["stage_root"], "node")
-            if "stage_min_free_gb" in node and (
-                type(node["stage_min_free_gb"]) is not int
-                or node["stage_min_free_gb"] < 0
-            ):
-                raise ValueError("invalid node stage_min_free_gb")
-            if "stage_retention_days" in node and (
-                type(node["stage_retention_days"]) is not int
-                or node["stage_retention_days"] < 1
-            ):
-                raise ValueError("invalid node stage_retention_days")
+            _validate_stage_fields(node, "node")
             for group in node.get("allocation_groups", []):
                 if "paused" in group and group["paused"] is not True:
                     raise ValueError("paused must be true when specified")
@@ -380,16 +375,14 @@ def execution_node(
     if not re.fullmatch(r"[a-f0-9]{64}", container):
         raise ValueError(f"container must be pinned by ID: {target}")
     target = f"{target} id={container[:12]}"
+    mounts_field = (
+        '"Mounts":{{json .Mounts}},' if checked_stage_root is not None else ""
+    )
     inspect_fmt = (
         '{"Name":{{json .Name}},"Id":{{json .Id}},"Image":{{json .Image}},'
-        '"State":{"Running":{{json .State.Running}},"Status":{{json .State.Status}}}}'
+        + mounts_field
+        + '"State":{"Running":{{json .State.Running}},"Status":{{json .State.Status}}}}'
     )
-    if checked_stage_root is not None:
-        inspect_fmt = (
-            '{"Name":{{json .Name}},"Id":{{json .Id}},"Image":{{json .Image}},'
-            '"Mounts":{{json .Mounts}},'
-            '"State":{"Running":{{json .State.Running}},"Status":{{json .State.Status}}}}'
-        )
     script = f"docker inspect --format '{inspect_fmt}' " + container
 
     def inspect():

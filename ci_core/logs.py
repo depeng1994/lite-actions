@@ -15,14 +15,23 @@ _DEFAULT_SAFE_ROOTS = (DEFAULT_STAGE_ROOT, LEGACY_STAGE_ROOT)
 
 
 def safe_log_path(stage_root: str | None = None) -> re.Pattern[str]:
-    if stage_root is None:
-        roots = "|".join(re.escape(root) for root in _DEFAULT_SAFE_ROOTS)
-        return re.compile(rf"\A(?:{roots})/[A-Za-z0-9_-]+/(?:node[0-9]+/)?run\.log\Z")
-    root = validate_stage_root(stage_root, "stage_root")
-    return re.compile(rf"\A{re.escape(root)}/[A-Za-z0-9_-]+/(?:node[0-9]+/)?run\.log\Z")
+    roots = (
+        _DEFAULT_SAFE_ROOTS
+        if stage_root is None
+        else (validate_stage_root(stage_root, "stage_root"),)
+    )
+    joined = "|".join(re.escape(root) for root in roots)
+    return re.compile(rf"\A(?:{joined})/[A-Za-z0-9_-]+/(?:node[0-9]+/)?run\.log\Z")
 
 
 SAFE_PATH = safe_log_path()
+
+
+def _is_safe_log_path(path: str, stage_root: str | None) -> bool:
+    pattern = SAFE_PATH if stage_root is None else safe_log_path(stage_root)
+    return bool(pattern.fullmatch(path))
+
+
 METRIC = re.compile(r"tps\b|elapsed_time_per_step|\bstep:\s*[1-9]|\bloss:", re.I)
 LOSS = re.compile(r"\bloss\s*[:=]", re.I)
 ERROR = re.compile(
@@ -42,8 +51,7 @@ def remote_excerpt(
     stage_root: str | None = None,
 ) -> str:
     """Retrieve only the last 128 KiB from approved execution hosts."""
-    pattern = safe_log_path(stage_root) if stage_root is not None else SAFE_PATH
-    if host not in approved_hosts or not pattern.fullmatch(path):
+    if host not in approved_hosts or not _is_safe_log_path(path, stage_root):
         raise ValueError("untrusted execution log locator")
     command = "tail -c 131072 -- " + shlex.quote(path)
     result = runner(
@@ -230,8 +238,7 @@ def blue_diagnostic(raw: bytes, *, limit=BLUE_BYTES):
 def blue_remote(
     host, path, approved, *, runner=subprocess.run, stage_root: str | None = None
 ):
-    pattern = safe_log_path(stage_root) if stage_root is not None else SAFE_PATH
-    if host not in approved or not pattern.fullmatch(path):
+    if host not in approved or not _is_safe_log_path(path, stage_root):
         raise ValueError("untrusted log location")
     from ci_core.transport import command
 

@@ -11,6 +11,13 @@ const ZONES = ["blue", "yellow"] as const;
 const ACTIVE = ["RESERVED", "STAGING", "RUNNING", "CLEANING"];
 const ALIAS = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,100}$/;
 const HEX = /^[a-f0-9]{64}$/;
+const STAGE_ROOT = /^\/[A-Za-z0-9_./-]{1,200}$/;
+const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const RESERVED_RUNTIME_ENV_KEYS = new Set([
+  "ASCEND_RT_VISIBLE_DEVICES", "ASCEND_SET_ENV_PATH", "CKPT_SAVE_LOAD_PATH",
+  "GLOO_SOCKET_IFNAME", "HCCL_IF_IP", "HCCL_SOCKET_IFNAME",
+  "LITE_CI_JOB_ID", "NGPU", "NNODES", "NODE_IPS", "NODE_RANK",
+]);
 type Revision = {revision: number; config_json: string; sha256: string};
 type ImpactGroup = ClusterPreview["affected_groups"][number] & {paused: boolean};
 type Edit = Awaited<ReturnType<typeof plan>>;
@@ -55,6 +62,31 @@ function paused(value: Record<string, unknown>) {
   if ("paused" in value && value.paused !== true) invalid("paused must be true when present");
 }
 
+function validateStageFields(target: Record<string, unknown>, context: string) {
+  if (target.stage_root !== undefined) {
+    const raw = typeof target.stage_root === "string" ? target.stage_root : "";
+    const normalized = raw.replace(/\/+$/, "");
+    if (!raw || raw.includes("//") || !normalized || !STAGE_ROOT.test(normalized)
+      || normalized.split("/").slice(1).some(part => !part || part === "." || part === "..")) {
+      invalid(`${context} stage_root`);
+    }
+  }
+  if (target.stage_min_free_gb !== undefined) integer(target.stage_min_free_gb, `${context} stage_min_free_gb`, 0);
+  if (target.stage_retention_days !== undefined) integer(target.stage_retention_days, `${context} stage_retention_days`, 1);
+}
+
+function validateRuntimeEnv(raw: unknown) {
+  const env = object(raw, "runtime_env");
+  const entries = Object.entries(env);
+  if (entries.length > 64) invalid("pool runtime_env");
+  for (const [key, val] of entries) {
+    if (!ENV_KEY.test(key) || RESERVED_RUNTIME_ENV_KEYS.has(key)
+      || typeof val !== "string" || val.length > 1024 || /[\0\n\r]/.test(val)) {
+      invalid(`pool runtime_env entry: ${key}`);
+    }
+  }
+}
+
 export function validateQrunPolicy(raw: unknown): QrunPolicy {
   const policy = object(raw, "qrun_policy");
   if (Object.keys(policy).some(key => !["day_timeout_min", "night_timeout_min", "night_start_hour", "night_end_hour"].includes(key))) {
@@ -80,11 +112,13 @@ function validateGroup(raw: unknown, inventory: number[]): PoolGroup {
 function validateNode(raw: unknown, requireFingerprint: boolean) {
   const node = object(raw, "node");
   const allowed = ["host_id","ssh","host_ssh","broadcast_ssh","node_ip","network_interface","device_ids","allocation_groups",
-    "capabilities","machine_fingerprint","environments","paused","occupancy_policy","priority","pythonpath","qrun_policy","qrun_only"];
+    "capabilities","machine_fingerprint","environments","paused","occupancy_policy","priority","pythonpath","qrun_policy","qrun_only",
+    "stage_root","stage_min_free_gb","stage_retention_days"];
   if (Object.keys(node).some(key => !allowed.includes(key))) invalid("node fields");
   paused(node);
   if (node.qrun_policy !== undefined) node.qrun_policy = validateQrunPolicy(node.qrun_policy);
   if (node.qrun_only !== undefined && typeof node.qrun_only !== "boolean") invalid("node qrun_only");
+  validateStageFields(node, "node");
   hostId(node.host_id);
   string(node.ssh, "ssh", 101, ALIAS);
   if (node.host_ssh != null) string(node.host_ssh, "host_ssh", 101, ALIAS);
@@ -140,8 +174,11 @@ function validatePools(pools: Pools) {
     if (pool.visibility !== undefined) member(pool.visibility, "visibility", ["public", "authenticated"] as const);
     if (pool.qrun_policy !== undefined) validateQrunPolicy(pool.qrun_policy);
     if (pool.qrun_only !== undefined && typeof pool.qrun_only !== "boolean") invalid("pool qrun_only");
+    validateStageFields(pool, "pool");
+    if (pool.runtime_env !== undefined) validateRuntimeEnv(pool.runtime_env);
     const allowed = ["type","owner","enabled","paused","observe_only","visibility","qrun_policy","qrun_only","force_reclaim",
-      "process_indexing","nodes","max_jobs_per_host","notes","verified_multinode_allocations","default_docker"];
+      "process_indexing","nodes","max_jobs_per_host","notes","verified_multinode_allocations","default_docker",
+      "stage_root","stage_min_free_gb","stage_retention_days","runtime_env"];
     if (Object.keys(pool).some(key => !allowed.includes(key))) invalid("pool fields");
     if (pool.max_jobs_per_host != null) integer(pool.max_jobs_per_host, "max_jobs_per_host", 1, 64);
     if (pool.default_docker !== undefined) string(pool.default_docker, "default_docker", 128, /^[A-Za-z0-9_.:-]+$/);

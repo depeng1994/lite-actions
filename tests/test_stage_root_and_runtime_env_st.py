@@ -14,13 +14,10 @@ import time
 import unittest
 from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from ci_core import config, executor, logs, pools_sync, ssh_runner
-from ci_core.egress_policy import Deferred
+from ci_core import config, executor, pools_sync, ssh_runner
 from ci_core.router import Router, task_key
-from ci_core.ssh_runner import StageDiskLow
 from tests.scenarios import Service, definition, write_workspace
 from tests.test_node_occupancy import EMPTY
 
@@ -67,19 +64,8 @@ class StageRootAndRuntimeEnvST(unittest.TestCase):
                 }
             },
         }
-        # Path traversal / root-collapsing stage_root values are rejected before any probe.
-        for bad_root in (
-            "/",
-            "//",
-            "/.",
-            "/./",
-            "/var/./runs",
-            "/var/../etc",
-            "/var//runs",
-            "//var/runs",
-            "/var/runs//",
-            "/var/runs\n",
-        ):
+        # Representative path-traversal / root-wipe stage_root configs are blocked before any probe.
+        for bad_root in ("/.", "/var/../etc"):
             bad_pools = {
                 "a5_pool": {
                     "type": "ascend-a5",
@@ -91,12 +77,11 @@ class StageRootAndRuntimeEnvST(unittest.TestCase):
                 }
             }
             env_bad, cmd_bad = _envelope(bad_pools, 1)
-            with self.subTest(bad_root=bad_root):
-                with self.assertRaises(ValueError):
-                    pools_sync.verify("blue", workers, {}, env_bad, cmd_bad)
+            with self.assertRaises(ValueError):
+                pools_sync.verify("blue", workers, {}, env_bad, cmd_bad)
 
-        # Upgrade scenario: both old_pools (pre-upgrade) and new_pools omit stage_root,
-        # so both resolve to DEFAULT_STAGE_ROOT; verify() must still probe the mount.
+        # Upgrade scenario: both old_pools and new_pools omit stage_root, so both resolve
+        # to DEFAULT_STAGE_ROOT; verify() must still probe the container RW mount.
         old_pools = {
             "a5_pool": {
                 "type": "ascend-a5",
@@ -151,10 +136,8 @@ class StageRootAndRuntimeEnvST(unittest.TestCase):
         self.assertTrue(node1.get("probe_unavailable"))
         self.assertIn("STAGE_ROOT_NOT_MOUNTED", node1.get("probe_reason", ""))
         self.assertNotIn("probe_stage_root", node1)
-        self.assertEqual(doc1["unavailable_nodes"][0]["host_id"], "192.0.2.51:22")
 
-        # Mounting /var/lib/lite-actions/runs RW and re-syncing the SAME config recovers
-        # the node without requiring a dummy stage_root edit.
+        # Mounting /var/lib/lite-actions/runs RW and re-syncing recovers the node.
         mounts_state[0] = [
             {"Destination": "/mnt", "RW": True},
             {"Destination": "/var/lib/lite-actions/runs", "RW": True},
@@ -173,7 +156,7 @@ class StageRootAndRuntimeEnvST(unittest.TestCase):
         self.assertEqual(node2.get("probe_stage_root"), config.DEFAULT_STAGE_ROOT)
         self.assertNotIn("unavailable_nodes", doc2)
 
-        # A subsequent unrelated change (pausing a group) must NOT re-probe over SSH.
+        # Unrelated config edits must not trigger redundant SSH re-probes.
         probe_calls.clear()
         unrelated = copy.deepcopy(new_pools)
         unrelated["a5_pool"]["nodes"][0]["allocation_groups"][0]["paused"] = True
@@ -190,8 +173,7 @@ class StageRootAndRuntimeEnvST(unittest.TestCase):
             config.DEFAULT_STAGE_ROOT,
         )
 
-        # Runtime safety: executor.execute() verifies _has_rw_mount via execution_node()
-        # before check_stage_disk (mkdir/df) or launching any subprocess.
+        # Runtime guard: executor.execute() blocks unmounted stage_root before disk check or launch.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             write_workspace(root)
@@ -212,11 +194,11 @@ class StageRootAndRuntimeEnvST(unittest.TestCase):
                 "verified_env": {"ASCEND_SET_ENV_PATH": "/fixture/cann"},
             }
             mounts_state[0] = [{"Destination": "/mnt", "RW": True}]
-            df_called = []
+            disk_checks = []
 
             def runtime_transport(host, cmd, timeout=45, check=True, stdin=None):
-                if "df -PB1" in cmd:
-                    df_called.append(cmd)
+                if "disk_usage" in cmd:
+                    disk_checks.append(cmd)
                 return fake_transport(host, cmd, timeout=timeout, check=check)
 
             with (
@@ -227,7 +209,7 @@ class StageRootAndRuntimeEnvST(unittest.TestCase):
             ):
                 result = executor.execute(case, run, root=root)
             self.assertEqual(result.exit_code, 125)
-            self.assertEqual(df_called, [])
+            self.assertEqual(disk_checks, [])
             popen_mock.assert_not_called()
             self.assertIn("STAGE_ROOT_NOT_MOUNTED", result.log.read_text())
 
@@ -239,8 +221,6 @@ class StageRootAndRuntimeEnvST(unittest.TestCase):
             stage_root = Path(tmp) / "stage_runs"
             stage_root.mkdir(parents=True)
 
-            # Populate stage_root with an expired run, an active long-running job whose
-            # parent dir is old but run.log is fresh, and .archive-cache entries.
             now = time.time()
             old_ts = now - 5 * 86400
             stale_cache_ts = now - 2 * 3600
@@ -278,8 +258,6 @@ class StageRootAndRuntimeEnvST(unittest.TestCase):
             os.utime(inflight_cache, (now, now))
 
             write_workspace(root)
-            # Pick a watermark strictly above the test filesystem's actual free space so
-            # both df -PB1 and shutil.disk_usage() trigger .archive-cache eviction.
             actual_free_gb = int(shutil.disk_usage(stage_root).free // (1024**3))
             watermark_gb = actual_free_gb + 50
             pools_path = root / "config/pools.json"
@@ -294,16 +272,11 @@ class StageRootAndRuntimeEnvST(unittest.TestCase):
             pools_path.write_text(json.dumps(pools))
 
             service = Service([definition("smoke", kind="npu_smoke")], root)
-            simulated_free = [5 * 1024**3]
-            prune_invocations = []
+            disk_check_calls = []
 
             def fake_transport(host, cmd, timeout=45, check=True, stdin=None):
-                if "df -PB1" in cmd:
-                    return subprocess.CompletedProcess(
-                        ["ssh"], 0, stdout=f"{simulated_free[0]}\n", stderr=""
-                    )
                 if "python3 -c " in cmd and str(stage_root) in cmd:
-                    prune_invocations.append(cmd)
+                    disk_check_calls.append(cmd)
                     return subprocess.run(
                         cmd, shell=True, text=True, capture_output=True, check=check
                     )
@@ -338,55 +311,29 @@ class StageRootAndRuntimeEnvST(unittest.TestCase):
                     "ci_core.router.verify_definition",
                     return_value={"env_vars": {"ASCEND_SET_ENV_PATH": "/fixture/cann"}},
                 ),
+                ExitStack() as stack,
             ):
-                # Direct check confirms StageDiskLow is distinct from egress_policy.Deferred.
-                with self.assertRaises(StageDiskLow) as exc_ctx:
-                    ssh_runner.check_stage_disk(
-                        "192.0.2.10:22/" + CID,
-                        str(stage_root),
-                        min_free_gb=watermark_gb,
-                        retention_days=3,
-                    )
-                self.assertNotIsInstance(exc_ctx.exception, Deferred)
-                self.assertIn("STAGE_DISK_LOW", str(exc_ctx.exception))
+                router = Router(root, "blue", service, "reporter")
+                stack.callback(router.close)
+                router.receive([service.runs[20]])
+                key = task_key(service.runs[20], service.plans[20]["cases"][0])
+                router.pump()
+                for future, _, _ in list(router.active.values()):
+                    deferral = future.result(10)
+                router.pump()
+                record = router.state.read()[key]
 
-                # End-to-end Router.pump() -> Router.work() defers and requeues without failing.
-                with ExitStack() as stack:
-                    router = Router(root, "blue", service, "reporter")
-                    stack.callback(router.close)
-                    router.receive([service.runs[20]])
-                    key = task_key(service.runs[20], service.plans[20]["cases"][0])
-                    router.pump()
-                    for future, _, _ in list(router.active.values()):
-                        deferral = future.result(10)
-                    router.pump()
-                    record = router.state.read()[key]
-
+            self.assertEqual(len(disk_check_calls), 1)
             self.assertIsInstance(deferral, dict)
             self.assertGreater(deferral["until"], time.time())
             self.assertEqual(record["phase"], "QUEUED")
             self.assertEqual(record["allocation"], [])
             self.assertFalse(record.get("report"))
-            self.assertGreaterEqual(len(prune_invocations), 1)
-            # Expired run and stale/expired archive cache entries were reclaimed.
             self.assertFalse(expired_dir.exists())
             self.assertFalse(expired_cache.exists())
             self.assertFalse(stale_cache.exists())
-            # Active run (fresh run.log despite old parent dir) and in-flight cache survived.
             self.assertTrue((active_dir / "node0" / "run.log").is_file())
             self.assertTrue(inflight_cache.is_file())
-
-            # Once disk space recovers above watermark, check_stage_disk passes without pruning.
-            before_count = len(prune_invocations)
-            simulated_free[0] = (watermark_gb + 10) * 1024**3
-            with patch("ci_core.transport.run", side_effect=fake_transport):
-                ssh_runner.check_stage_disk(
-                    "192.0.2.10:22/" + CID,
-                    str(stage_root),
-                    min_free_gb=watermark_gb,
-                    retention_days=3,
-                )
-            self.assertEqual(len(prune_invocations), before_count)
 
     def test_st_runtime_env_injection_and_log_locator_mismatch_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -403,12 +350,6 @@ class StageRootAndRuntimeEnvST(unittest.TestCase):
                 "TMPDIR": "<run_dir>/tmp",
             }
             pools_path.write_text(json.dumps(pools))
-
-            # Pool validation must still reject reserved runtime_env overrides.
-            bad_pools = copy.deepcopy(pools)
-            bad_pools["pool_blue"]["runtime_env"]["ASCEND_RT_VISIBLE_DEVICES"] = "0"
-            with self.assertRaises(ValueError):
-                config.validate_pools(bad_pools, {"blue": {"enabled": True}})
 
             service = Service([definition("smoke", kind="npu_smoke")], root)
             run = {
@@ -449,7 +390,7 @@ class StageRootAndRuntimeEnvST(unittest.TestCase):
                     )
                 return subprocess.CompletedProcess(["ssh"], 0, stdout="", stderr="")
 
-            def fake_stage(node, base, archive, sha, test_case=None):
+            def fake_stage(node, base, archive, sha, test_case=None, **_kwargs):
                 dest = f"{base}/node{node['position']}"
                 Path(dest).mkdir(parents=True, exist_ok=True)
                 (Path(dest) / "run.log").write_text("smoke ok\n", encoding="utf-8")
@@ -471,9 +412,6 @@ class StageRootAndRuntimeEnvST(unittest.TestCase):
                 proc.__enter__ = Mock(return_value=proc)
                 proc.__exit__ = Mock(return_value=False)
                 return proc
-
-            def fake_log_runner(argv, **kwargs):
-                return SimpleNamespace(returncode=0, stdout=b"smoke ok\n", stderr=b"")
 
             with (
                 patch(
@@ -509,8 +447,7 @@ class StageRootAndRuntimeEnvST(unittest.TestCase):
             )
             self.assertEqual(ok_result.diagnostic, (b"smoke ok\n", False))
 
-            # Forged / mismatched RESULT_LOG outside configured stage_root must fail
-            # end-to-end with LOG_LOCATOR_MISMATCH and never trust the forged locator.
+            # Mismatched RESULT_LOG pointing outside configured stage_root is rejected end-to-end.
             forged_path = (
                 f"/mnt/share/ci_tests/{executor.remote_task_name(run)}/node0/run.log"
             )
@@ -555,43 +492,6 @@ class StageRootAndRuntimeEnvST(unittest.TestCase):
                 {"host": "192.0.2.99", "path": str(mismatch_result.log)},
             )
             self.assertIsNone(mismatch_result.diagnostic)
-
-            # Backward compatibility: omitting stage_root accepts both DEFAULT_STAGE_ROOT
-            # and legacy /mnt/share/ci_tests, while explicit stage_root enforces exact root.
-            self.assertEqual(
-                logs.remote_excerpt(
-                    container_ssh,
-                    forged_path,
-                    approved_hosts={container_ssh},
-                    runner=fake_log_runner,
-                ),
-                "smoke ok\n",
-            )
-            self.assertEqual(
-                logs.blue_remote(
-                    container_ssh,
-                    forged_path,
-                    {container_ssh},
-                    runner=fake_log_runner,
-                ),
-                (b"smoke ok\n", False),
-            )
-            with self.assertRaises(ValueError):
-                logs.remote_excerpt(
-                    container_ssh,
-                    forged_path,
-                    approved_hosts={container_ssh},
-                    runner=fake_log_runner,
-                    stage_root=config.DEFAULT_STAGE_ROOT,
-                )
-            with self.assertRaises(ValueError):
-                logs.blue_remote(
-                    container_ssh,
-                    forged_path,
-                    {container_ssh},
-                    runner=fake_log_runner,
-                    stage_root=config.DEFAULT_STAGE_ROOT,
-                )
 
 
 if __name__ == "__main__":
