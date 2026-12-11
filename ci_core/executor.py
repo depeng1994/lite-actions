@@ -31,6 +31,7 @@ from ci_core.contract import (
 )
 from ci_core.logs import metadata, select_remote
 from ci_core.permissions import DIAGNOSTIC_DIR_MODE, DIAGNOSTIC_FILE_MODE
+from ci_core.ssh_runner import StageDiskLow, stage_root_for
 from ci_core.task_cgroup import reclaim_task_cgroup, task_cgroup
 
 BASE = Path(__file__).resolve().parents[1]
@@ -793,13 +794,22 @@ def remote_preflight(
             )
             if not isinstance(kill_host, str) or not kill_host or "/" in kill_host:
                 raise ValueError("NPU reclaim requires a host-only SSH alias")
+        stage_root = None if (cleanup or verify_only) else stage_root_for(pool, node)
         if case.get("docker"):
             probe_host = execution_node(
                 node,
                 case["docker"],
                 start_if_stopped=start_containers and not cleanup,
                 on_event=on_container_event,
+                stage_root=stage_root,
             )["ssh"]
+        if not cleanup and not verify_only:
+            from ci_core.config import resolve_stage_policy
+            from ci_core.ssh_runner import check_stage_disk
+
+            min_free_gb, retention_days = resolve_stage_policy(pool, node)
+            if min_free_gb > 0:
+                check_stage_disk(probe_host, stage_root, min_free_gb, retention_days)
         # Explicit preemption is bound to the execution host and its PID table.
         if host_pids:
             probe_host = kill_host
@@ -1257,7 +1267,7 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                 stream.write(
                     f"ERROR: case interrupted rc={rc}; verifying remote cleanup\n"
                 )
-        except ExternalNpuOccupancy as exc:
+        except (ExternalNpuOccupancy, StageDiskLow) as exc:
             if not announced and not child_started:
                 reclaim_started = False
                 raise
@@ -1291,13 +1301,13 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
             )
             if announced or reclaim_started or launched_lease:
                 from ci_core.ssh_runner import (
-                    DEST_ROOT,
                     allocations,
                     owned_processes_gone,
                     revoke_remote_lease,
                 )
                 from ci_core.ssh_runner import cancel as cancel_owned
 
+                pool_cfg = pools[case["pool"]]
                 all_revoked_hosts: set[str] = set()
                 for attempt in range(3):
                     try:
@@ -1306,7 +1316,7 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                         if child_started and not prelaunch_busy:
                             for node in allocations(case, pools):
                                 destination = (
-                                    f"{DEST_ROOT}/{remote_task_name(run)}"
+                                    f"{stage_root_for(pool_cfg, node)}/{remote_task_name(run)}"
                                     f"/node{node['position']}"
                                 )
                                 cancel_owned(node, destination, log_dir.name)
@@ -1351,7 +1361,7 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                             and (ranks_dispatching or not launched_lease)
                         ):
                             for node in allocations(case, pools):
-                                destination = f"{DEST_ROOT}/{remote_task_name(run)}/node{node['position']}"
+                                destination = f"{stage_root_for(pool_cfg, node)}/{remote_task_name(run)}/node{node['position']}"
                                 owned_processes_gone(node, destination, log_dir.name)
                         if launched_lease and not revoke_ok:
                             for host, detail in sorted(revoke_errors.items()):
@@ -1390,19 +1400,25 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
     try:
         from ci_core.config import execution_node
 
+        pool_cfg = pools[case["pool"]]
         location = metadata(logfile)
         selected_hosts = {n["host_id"] for n in case["allocation"]}
+        node_by_host = {
+            n["host_id"]: n for n in pool_cfg["nodes"] if n["host_id"] in selected_hosts
+        }
         endpoints = {
             execution_node(n, case["docker"])["ssh"]: n["host_id"]
-            for n in pools[case["pool"]]["nodes"]
-            if n["host_id"] in selected_hosts
+            for n in node_by_host.values()
         }
         approved = set(endpoints)
+        managed = endpoints.get(location["host"])
+        node_stage_root = (
+            stage_root_for(pool_cfg, node_by_host.get(managed))
+            if managed in node_by_host
+            else stage_root_for(pool_cfg)
+        )
         locator = None
         if "_ci_worker_address" in run:
-            from ci_core.ssh_runner import DEST_ROOT
-
-            managed = endpoints.get(location["host"])
             rank = next(
                 (
                     i
@@ -1411,7 +1427,7 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                 ),
                 None,
             )
-            path = f"{DEST_ROOT}/{remote_task_name(run)}/node{rank}/run.log"
+            path = f"{node_stage_root}/{remote_task_name(run)}/node{rank}/run.log"
             if rank is None or location["path"] != path:
                 raise ValueError("LOG_LOCATOR_MISMATCH")
             locator = {"host": managed, "path": path}
@@ -1422,6 +1438,7 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                 rc,
                 approved_hosts=approved,
                 require_loss=case["kind"] == "train",
+                stage_root=node_stage_root,
             )
         except (RuntimeError, OSError, subprocess.SubprocessError):
             excerpt = select_remote(
@@ -1430,9 +1447,11 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                 rc,
                 approved_hosts=approved,
                 require_loss=case["kind"] == "train",
+                stage_root=node_stage_root,
             )
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
         locator = None
+        node_stage_root = None
         excerpt = summarize(logfile, rc)[-18:]
         excerpt.append(f"Log collection failed: {type(exc).__name__}")
         if rc == 0:
@@ -1443,7 +1462,12 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
 
         try:
             if locator:
-                diagnostic = blue_remote(location["host"], location["path"], approved)
+                diagnostic = blue_remote(
+                    location["host"],
+                    location["path"],
+                    approved,
+                    stage_root=node_stage_root,
+                )
             # The internal management/preflight transcript is never a public asset.
         except (ValueError, OSError, subprocess.SubprocessError):
             pass  # Diagnostic transport must not rewrite the actual test outcome.

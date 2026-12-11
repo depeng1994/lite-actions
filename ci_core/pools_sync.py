@@ -5,7 +5,7 @@ import hashlib
 import json
 
 from ci_core import transport
-from ci_core.config import checked_pools
+from ci_core.config import checked_pools, resolve_stage_root
 from ci_core.resources import resource_keys
 
 # 排空即标准下线（停 NPU Collector / Qrun Only 与 Root Workspace 自动拉起并停容器），恢复调度时反向拉起。
@@ -64,6 +64,7 @@ def verify(worker, workers, old, envelope, command):
 
     def mark_unavailable(node, failure_reason):
         unavailable.append({"host_id": node["host_id"], "reason": failure_reason})
+        node.pop("probe_stage_root", None)
         node["paused"] = True
         node["probe_paused"] = True
         node["probe_unavailable"] = True
@@ -95,6 +96,8 @@ def verify(worker, workers, old, envelope, command):
             fingerprint = node.get("machine_fingerprint")
             host = node["host_id"]
             former = local.get(host, {})
+            stage_root = resolve_stage_root(pool, node)
+            environments = node.get("environments", {})
             binding_fields = (
                 "ssh",
                 "host_ssh",
@@ -103,10 +106,16 @@ def verify(worker, workers, old, envelope, command):
                 "environments",
                 "machine_fingerprint",
             )
-            changed = any(
-                node.get(field) != former.get(field) for field in binding_fields
+            stage_root_unverified = bool(environments) and (
+                former.get("probe_stage_root") != stage_root
+            )
+            changed = (
+                any(node.get(field) != former.get(field) for field in binding_fields)
+                or stage_root_unverified
             )
             if not changed:
+                if "probe_stage_root" in former:
+                    node["probe_stage_root"] = former["probe_stage_root"]
                 if former.get("probe_unavailable"):
                     mark_unavailable(
                         node,
@@ -118,13 +127,14 @@ def verify(worker, workers, old, envelope, command):
 
                 if not fingerprint:
                     raise ValueError("MACHINE_FINGERPRINT_REQUIRED")
-                environments = node.get("environments", {})
                 if environments:
                     for environment in environments:
-                        probe_node(node, environment)
+                        probe_node(node, environment, stage_root=stage_root)
                 else:
                     probe_machine(node)
                 clear_probe_marker(node)
+                if environments:
+                    node["probe_stage_root"] = stage_root
             except Exception as error:
                 failed = True
                 mark_unavailable(node, reason(error))
