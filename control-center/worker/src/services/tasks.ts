@@ -379,49 +379,58 @@ async function insertQueuedCliTask(
     }
   }
 
-  const taskId = spec.explicitTaskId ?? await generateTaskId(db, spec.userId, now);
+  let taskId = spec.explicitTaskId ?? await generateTaskId(db, spec.userId, now);
   let insertResult;
-  try {
-    insertResult = await db.prepare(`
-      INSERT INTO cli_tasks(
-        task_id, version_id, user_id, task_name, pool, status,
-        nnodes, ngpus_per_node, timeout_minute,
-        image_ref, image_digest, gitea_repo, git_ref, git_commit,
-        commands_json, env_json, allocated_nodes_json, exit_codes_json,
-        result_dir, assets_group, stage_timings_json, queue_priority,
-        created_at, updated_at, started_at, finished_at
-      )
-      SELECT
-        ?, ?, ?, ?, ?, 'queued',
-        ?, ?, ?,
-        ?, ?, ?, ?, ?,
-        ?, ?, '[]', '{}',
-        NULL, ?, ?, COALESCE((SELECT MAX(queue_priority) FROM cli_tasks), 0) + 1,
-        ?, ?, NULL, NULL
-      WHERE (
-        SELECT COUNT(*) FROM cli_tasks
-        WHERE user_id=? AND status IN ('queued', 'staging', 'running', 'cancelling')
-      ) < ?
-    `).bind(
-      taskId, spec.versionId, spec.userId, spec.taskName, spec.pool,
-      spec.nnodes, spec.ngpusPerNode, spec.timeoutMinute,
-      spec.imageRef, spec.imageDigest, spec.giteaRepo, spec.gitRef, spec.gitCommit,
-      spec.commandsJson, spec.envJson, spec.assetsGroup, spec.stageTimingsJson,
-      now, now,
-      spec.userId, MAX_UNFINISHED_PER_USER,
-    ).run();
-  } catch (error) {
-    if (spec.explicitTaskId && String(error).includes("UNIQUE constraint failed: cli_tasks.task_id")) {
-      const winner = await db.prepare("SELECT * FROM cli_tasks WHERE task_id=?").bind(spec.explicitTaskId).first<CliTaskRow>();
-      if (winner) {
-        if (winner.user_id !== spec.userId) {
-          throw new HttpError(409, "TASK_ID_CONFLICT", "task_id already exists for another user");
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      insertResult = await db.prepare(`
+        INSERT INTO cli_tasks(
+          task_id, version_id, user_id, task_name, pool, status,
+          nnodes, ngpus_per_node, timeout_minute,
+          image_ref, image_digest, gitea_repo, git_ref, git_commit,
+          commands_json, env_json, allocated_nodes_json, exit_codes_json,
+          result_dir, assets_group, stage_timings_json, queue_priority,
+          created_at, updated_at, started_at, finished_at
+        )
+        SELECT
+          ?, ?, ?, ?, ?, 'queued',
+          ?, ?, ?,
+          ?, ?, ?, ?, ?,
+          ?, ?, '[]', '{}',
+          NULL, ?, ?, COALESCE((SELECT MAX(queue_priority) FROM cli_tasks), 0) + 1,
+          ?, ?, NULL, NULL
+        WHERE (
+          SELECT COUNT(*) FROM cli_tasks
+          WHERE user_id=? AND status IN ('queued', 'staging', 'running', 'cancelling')
+        ) < ?
+      `).bind(
+        taskId, spec.versionId, spec.userId, spec.taskName, spec.pool,
+        spec.nnodes, spec.ngpusPerNode, spec.timeoutMinute,
+        spec.imageRef, spec.imageDigest, spec.giteaRepo, spec.gitRef, spec.gitCommit,
+        spec.commandsJson, spec.envJson, spec.assetsGroup, spec.stageTimingsJson,
+        now, now,
+        spec.userId, MAX_UNFINISHED_PER_USER,
+      ).run();
+      break;
+    } catch (error) {
+      if (String(error).includes("UNIQUE constraint failed: cli_tasks.task_id")) {
+        if (spec.explicitTaskId) {
+          const winner = await db.prepare("SELECT * FROM cli_tasks WHERE task_id=?").bind(spec.explicitTaskId).first<CliTaskRow>();
+          if (winner) {
+            if (winner.user_id !== spec.userId) {
+              throw new HttpError(409, "TASK_ID_CONFLICT", "task_id already exists for another user");
+            }
+            return {created: false, row: winner};
+          }
+        } else if (attempt < 4) {
+          taskId = `${beijingTimestamp(now)}-${spec.userId}-${crypto.randomUUID().slice(0, 4)}`;
+          continue;
         }
-        return {created: false, row: winner};
       }
+      throw error;
     }
-    throw error;
   }
+  if (!insertResult) throw new HttpError(500, "TASK_CREATE_FAILED");
 
   if (insertResult.meta.changes !== 1) {
     throw new HttpError(
