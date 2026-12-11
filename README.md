@@ -183,6 +183,9 @@ case's `worker`, `target_pool`, and topology explicit.
   same path and allowlist checks. Model-owned fields such as `DATASET_PATH`
   remain in the case definition. Checkpoint input paths require an explicit
   case value.
+- A container that `case_environments` does not list accepts
+  `/usr/local/Ascend/ascend-toolkit/set_env.sh` as `ASCEND_SET_ENV_PATH`, also
+  when the case omits the path.
 - The plan digest and result schema describe the submitted request, so the
   result's `docker` can be null. Worker execution uses the resolved, pinned
   container binding.

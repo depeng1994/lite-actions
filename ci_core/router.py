@@ -1338,36 +1338,17 @@ class Router:
                 if run.get("_ci_provider") == "gitcode":
                     self.client_for(run).validate_current(run)
                 raw_env = definition["env_vars"]
-            from ci_core.registry import validate_case_environment
+            from ci_core.registry import approve_case_environment
 
-            # The model selects values; only the deployment may authorize
-            # ASCEND_SET_ENV_PATH and any explicitly constrained keys.
-            rules = (
-                self.workers[getattr(self, "zone", self.worker)]
-                .get("case_environments", {})
-                .get(case["docker"], {})
+            # The model selects values; the deployment decides what the container of the case accepts.
+            environment = approve_case_environment(
+                raw_env,
+                self.workers[getattr(self, "zone", self.worker)].get(
+                    "case_environments"
+                ),
+                case["docker"],
+                kind=item["kind"],
             )
-            raw_env = dict(raw_env)
-            keys = (
-                ("ASCEND_SET_ENV_PATH", "HF_ASSETS_PATH")
-                if item["kind"] == "train"
-                else ("ASCEND_SET_ENV_PATH",)
-            )
-            for name in keys:
-                allowed = rules.get(name)
-                if name not in raw_env and isinstance(allowed, list) and allowed:
-                    raw_env[name] = allowed[0]
-            environment = validate_case_environment(raw_env, kind=item["kind"])
-            approved_setup = rules.get("ASCEND_SET_ENV_PATH")
-            if type(approved_setup) is not list or (
-                environment.get("ASCEND_SET_ENV_PATH") not in approved_setup
-            ):
-                raise ValueError("MODEL_ENV_NOT_APPROVED")
-            if any(
-                k in rules and (type(rules[k]) is not list or v not in rules[k])
-                for k, v in environment.items()
-            ):
-                raise ValueError("MODEL_ENV_NOT_APPROVED")
             case = {**case, "verified_env": environment}
             if run.get("_ci_source"):
                 case = {**case, "native_source": run["_ci_source"]}

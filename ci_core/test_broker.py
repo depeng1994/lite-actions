@@ -41,7 +41,7 @@ from ci_core.permissions import (
     PRIVATE_FILE_MODE,
 )
 from ci_core.plan import verify_definition
-from ci_core.registry import validate_case_environment
+from ci_core.registry import approve_case_environment
 from ci_core.reporting import case_passed, post, progress, report
 from ci_core.resources import ResourceBusy
 from ci_core.scheduler import candidates
@@ -881,30 +881,12 @@ class TestBrokerServer:
                     archive, item, defaults, repo=source_repo
                 )
             raw_env = dict(definition["env_vars"])
-        rules = (
-            self.workers[self.zone].get("case_environments", {}).get(case["docker"], {})
+        return approve_case_environment(
+            raw_env,
+            self.workers[self.zone].get("case_environments"),
+            case["docker"],
+            kind=item["kind"],
         )
-        keys = (
-            ("ASCEND_SET_ENV_PATH", "HF_ASSETS_PATH")
-            if item["kind"] == "train"
-            else ("ASCEND_SET_ENV_PATH",)
-        )
-        for name in keys:
-            allowed = rules.get(name)
-            if name not in raw_env and isinstance(allowed, list) and allowed:
-                raw_env[name] = allowed[0]
-        environment = validate_case_environment(raw_env, kind=item["kind"])
-        approved_setup = rules.get("ASCEND_SET_ENV_PATH")
-        if type(approved_setup) is not list or (
-            environment.get("ASCEND_SET_ENV_PATH") not in approved_setup
-        ):
-            raise ValueError("MODEL_ENV_NOT_APPROVED")
-        if any(
-            k in rules and (type(rules[k]) is not list or v not in rules[k])
-            for k, v in environment.items()
-        ):
-            raise ValueError("MODEL_ENV_NOT_APPROVED")
-        return environment
 
     def _publish_result(
         self,

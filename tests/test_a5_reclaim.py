@@ -1,6 +1,9 @@
 """A5 host-PID reclaim safety, evidence and cleanup regression tests."""
 
 import json
+import os
+import re
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -115,6 +118,38 @@ class ReclaimTests(unittest.TestCase):
                 ascend_env="/usr/local/Ascend/ascend-toolkit/set_env.sh",
             )
         return commands
+
+    def test_missing_toolkit_setup_is_named_before_the_occupancy_probe(self):
+        with tempfile.TemporaryDirectory() as folder:
+            table = Path(folder) / "npu-smi.txt"
+            table.write_text(A5_950_EMPTY)
+
+            def transport(host, script, **kwargs):
+                # Run the whole probe as the container would, with a stand-in for npu-smi.
+                probe = subprocess.run(
+                    ["bash", "-c", 'npu-smi() { cat "$NPU_SMI_TABLE"; }; ' + script],
+                    capture_output=True,
+                    text=True,
+                    env={**os.environ, "NPU_SMI_TABLE": str(table)},
+                )
+                return SimpleNamespace(returncode=probe.returncode, stdout=probe.stdout)
+
+            with (
+                patch(
+                    "ci_core.config.execution_node",
+                    return_value={"ssh": self.container_ssh},
+                ),
+                patch("ci_core.transport.run", side_effect=transport) as run,
+            ):
+                missing = "/nonexistent/set_env.sh"
+                with self.assertRaisesRegex(
+                    RuntimeError, "ASCEND_SET_ENV_PATH_MISSING .*" + re.escape(missing)
+                ):
+                    remote_preflight(self.case, {"a5": self.pool}, ascend_env=missing)
+                setup = Path(folder) / "set_env.sh"
+                setup.write_text("true\n")
+                remote_preflight(self.case, {"a5": self.pool}, ascend_env=str(setup))
+                self.assertIn("npu-smi info", run.call_args.args[1])
 
     def test_ascend950dt_inventory_and_host_pid_rows(self):
         _verified_inventory(A5_950_BUSY, "card", list(range(8)))

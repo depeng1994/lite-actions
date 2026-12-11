@@ -736,6 +736,7 @@ def remote_preflight(
     if not case.get("allocation"):
         return
     from ci_core.config import execution_node, legacy_reclaim, node_preempts
+    from ci_core.ssh_runner import TOOLKIT_SETUP_MISSING, toolkit_setup
     from ci_core.transport import run as transport_run
 
     pool = pools[case["pool"]]
@@ -757,7 +758,8 @@ def remote_preflight(
 
     command = "npu-smi info"
     if ascend_env:
-        command = "source " + shlex.quote(ascend_env) + " >/dev/null 2>&1 && " + command
+        # The same prefix that launches a case: a missing setup is named, not silenced.
+        command = toolkit_setup(ascend_env) + command
     targets = []
     on_container_event = _container_event_sink(evidence)
     for request in case["allocation"]:
@@ -826,6 +828,10 @@ def remote_preflight(
             check_cancel()
             proc = transport_run(probe_host, probe_command, timeout=60, check=False)
         if proc.returncode != 0:
+            if ascend_env and TOOLKIT_SETUP_MISSING in str(proc.stdout or ""):
+                raise RuntimeError(
+                    f"ASCEND_SET_ENV_PATH_MISSING host={request['host_id']} path={ascend_env}"
+                )
             raise RuntimeError(f"NPU occupancy query failed on {request['host_id']}")
         found = _process_rows(
             proc.stdout,
