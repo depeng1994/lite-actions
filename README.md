@@ -52,6 +52,10 @@ assets are configured; DSV4 cases queue on the asset-ready `:153` node.
 The bound container can run as any user. A user other than root needs write access to
 `/mnt/share/ci_tests` and `/run/lite-actions-leases`, and the proof that no job process
 remains covers the processes of that user only; no lease cgroup is created without root.
+This is independent of the login of the SSH alias: the occupancy policy `preempt` ends
+the processes of other users on the host and therefore needs an alias that logs in as
+root. A node reached through another login has to use `wait`, because a reclaim that
+cannot end a process fails the case instead of letting it wait.
 
 ## GitHub workflow and model cases
 
@@ -109,8 +113,8 @@ another task's progress or pending result. The production launcher derives its s
 `docker` names an existing container or a shared logical environment. Trusted
 per-node `environments` entries pin its full container ID, image ID and image reference. The executor does not create containers,
 pull images, or choose among ambiguous candidates. It checks the running container
-and current image tag before NPU admission. NPU execution requires root-level PID
-visibility in the execution namespace so cleanup can verify every marked descendant. Different jobs use isolated directories.
+and current image tag before NPU admission. NPU execution runs as the user of the bound
+container; the needs of a user other than root are described under Deployment. Different jobs use isolated directories.
 
 ```bash
 python3 scripts/preflight.py --worker-id blue
