@@ -7,6 +7,7 @@ model repository at the exact GitHub SHA. No GitHub credential reaches nodes.
 from __future__ import annotations
 
 import argparse
+import base64
 import fcntl
 import gzip
 import json
@@ -115,6 +116,22 @@ def model_archive(
             git_env["GIT_CONFIG_COUNT"] = str(config_count + 1)
             git_env[f"GIT_CONFIG_KEY_{config_count}"] = "http.extraheader"
             git_env[f"GIT_CONFIG_VALUE_{config_count}"] = f"PRIVATE-TOKEN: {token}"
+    if provider == "github":
+        # A private model repository needs the token of the Worker to fetch its commit.
+        try:
+            from ci_core.github import authorization
+
+            token = authorization()
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            token = ""
+        if token:
+            config_count = int(git_env.get("GIT_CONFIG_COUNT", "0"))
+            git_env["GIT_CONFIG_COUNT"] = str(config_count + 1)
+            git_env[f"GIT_CONFIG_KEY_{config_count}"] = "http.extraheader"
+            git_env[f"GIT_CONFIG_VALUE_{config_count}"] = (
+                "Authorization: Basic "
+                + base64.b64encode(f"x-access-token:{token}".encode()).decode()
+            )
     if provider == "gitcode":
         # GitCode's web front door rejects Git's default User-Agent with 418.
         # Keep the override scoped to GitCode source fetches and pass it through

@@ -1,5 +1,6 @@
 """CPU contract tests for GitCode source profiles and PR lifecycle."""
 
+import base64
 import io
 import json
 import os
@@ -581,6 +582,76 @@ class SourceProfileTests(unittest.TestCase):
         )
         with tarfile.open(archive, "r:gz") as content:
             self.assertEqual(content.extractfile("marker").read(), b"user-agent")
+
+    def test_github_fetch_carries_the_token_of_the_worker(self):
+        source = self.root / "github-source"
+        source.mkdir()
+        subprocess.run(["git", "init", "-q", str(source)], check=True)
+        (source / "marker").write_text("private commit", encoding="utf-8")
+        subprocess.run(["git", "-C", str(source), "add", "marker"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(source),
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "user.name=Fixture",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+            check=True,
+        )
+        sha = subprocess.check_output(
+            ["git", "-C", str(source), "rev-parse", "HEAD"], text=True
+        ).strip()
+        work = self.root / "github-work"
+        work.mkdir()
+        home = self.root / "github-home"
+        home.mkdir()
+        subprocess.run(
+            [
+                "git",
+                "config",
+                "--file",
+                str(home / ".gitconfig"),
+                f"url.file://{source}.insteadOf",
+                "https://github.com/cann-framework/vllm-ascend.git",
+            ],
+            check=True,
+        )
+        env = {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_CONFIG_COUNT": "0",
+            "LITE_ACTIONS_GITHUB_TOKEN": "fixture-token",
+        }
+        with (
+            patch.dict(os.environ, env),
+            patch("ci_core.ssh_runner.ROOT", self.root),
+            patch("ci_core.ssh_runner.subprocess.run", wraps=subprocess.run) as run,
+        ):
+            archive = model_archive(
+                sha, work, source_repo="cann-framework/vllm-ascend", provider="github"
+            )
+        fetch = next(
+            call
+            for call in run.call_args_list
+            if call.args
+            and call.args[0][:3] == ["git", "-C", str(work / "repo")]
+            and "fetch" in call.args[0]
+        )
+        credentials = base64.b64encode(b"x-access-token:fixture-token").decode()
+        self.assertEqual(
+            fetch.kwargs["env"]["GIT_CONFIG_VALUE_0"],
+            "Authorization: Basic " + credentials,
+        )
+        with tarfile.open(archive, "r:gz") as content:
+            self.assertEqual(content.extractfile("marker").read(), b"private commit")
 
 
 if __name__ == "__main__":
