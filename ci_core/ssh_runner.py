@@ -11,6 +11,7 @@ import fcntl
 import gzip
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -18,6 +19,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -27,10 +29,10 @@ from ci_core.config import (
     execution_pools,
     resolve_stage_policy,
     resolve_stage_root,
+    validate_stage_root,
 )
 from ci_core.contract import PRELAUNCH_BUSY_EXIT, RANK_DISPATCH_MARKER
 from ci_core.contract import REPO as MODEL_REPO
-from ci_core.egress_policy import Deferred
 from ci_core.logs import sanitized_lines
 from ci_core.registry import SELECTOR
 from ci_core.scheduler import validate_allocation
@@ -46,26 +48,190 @@ def stage_root_for(pool: dict | None, node: dict | None = None) -> str:
     return resolve_stage_root(pool, node, fallback=DEST_ROOT)
 
 
+class StageDiskLow(Exception):
+    """Execution node stage_root free space remains below watermark after pruning."""
+
+
+_PRUNE_STAGE_CODE = """\
+import os, shutil, sys, time
+from pathlib import Path
+
+root = Path(sys.argv[1])
+retention_days = int(sys.argv[2])
+keep = set(sys.argv[3].splitlines()) if sys.argv[3] else set()
+prune_cache = sys.argv[4] == "1"
+min_bytes = int(sys.argv[5])
+
+if not root.is_dir():
+    sys.exit(0)
+now = time.time()
+cutoff = now - retention_days * 86400
+
+
+def has_recent_activity(entry: Path) -> bool:
+    try:
+        if entry.lstat().st_mtime >= cutoff:
+            return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    for dirpath, _dirnames, filenames in os.walk(entry, followlinks=False):
+        try:
+            if os.lstat(dirpath).st_mtime >= cutoff:
+                return True
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        for name in filenames:
+            try:
+                if os.lstat(os.path.join(dirpath, name)).st_mtime >= cutoff:
+                    return True
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+    return False
+
+
+def is_live_run(entry: Path) -> bool:
+    try:
+        children = list(entry.iterdir())
+    except OSError:
+        return True
+    for node_dir in children:
+        if not node_dir.is_dir() or node_dir.is_symlink():
+            continue
+        intent = node_dir / "job.intent"
+        if not intent.is_file():
+            continue
+        if (node_dir / "exit_code.txt").exists() or (
+            node_dir / "cleanup_verified.txt"
+        ).exists():
+            continue
+        try:
+            marker = intent.read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            return True
+        if not marker:
+            continue
+        tag = b"LITE_CI_JOB_ID=" + marker.encode()
+        pgid_file = node_dir / "job.pgid"
+        if pgid_file.is_file():
+            try:
+                pgid = pgid_file.read_text(encoding="utf-8", errors="ignore").strip()
+                if pgid.isdecimal():
+                    env = Path(f"/proc/{pgid}/environ").read_bytes().split(b"\\x00")
+                    if tag in env:
+                        return True
+            except OSError:
+                pass
+        try:
+            for proc_entry in os.scandir("/proc"):
+                if not proc_entry.name.isdecimal():
+                    continue
+                try:
+                    if tag in Path(f"/proc/{proc_entry.name}/environ").read_bytes().split(b"\\x00"):
+                        return True
+                except OSError:
+                    continue
+        except OSError:
+            pass
+    return False
+
+
+for entry in sorted(root.iterdir(), key=lambda p: p.name):
+    if (
+        entry.name.startswith(".")
+        or entry.name in keep
+        or not entry.is_dir()
+        or entry.is_symlink()
+    ):
+        continue
+    try:
+        if has_recent_activity(entry) or is_live_run(entry):
+            continue
+        shutil.rmtree(entry, ignore_errors=True)
+    except OSError:
+        continue
+
+cache_dir = root / ".archive-cache"
+if prune_cache and cache_dir.is_dir():
+    entries = []
+    for item in cache_dir.iterdir():
+        try:
+            st = item.lstat()
+        except OSError:
+            continue
+        if item.is_file() or item.is_symlink():
+            entries.append((st.st_mtime, item))
+    entries.sort(key=lambda pair: (pair[0], pair[1].name))
+    remaining = []
+    for mtime, item in entries:
+        if mtime < cutoff:
+            try:
+                item.unlink(missing_ok=True)
+            except OSError:
+                pass
+        else:
+            remaining.append((mtime, item))
+    if min_bytes > 0:
+        recent_cutoff = now - 600
+        for mtime, item in remaining:
+            if shutil.disk_usage(root).free >= min_bytes:
+                break
+            if mtime >= recent_cutoff:
+                continue
+            try:
+                item.unlink(missing_ok=True)
+            except OSError:
+                pass
+"""
+
+
+def _prune_stage_command(
+    stage_root: str,
+    retention_days: int = DEFAULT_STAGE_RETENTION_DAYS,
+    *,
+    keep_names: Iterable[str] = (),
+    prune_cache: bool = False,
+    min_free_bytes: int = 0,
+) -> str:
+    checked_root = validate_stage_root(stage_root, "stage_root")
+    keep_payload = "\n".join(sorted({name for name in keep_names if name}))
+    return (
+        f"test -d {q(checked_root)} && "
+        f"python3 -c {q(_PRUNE_STAGE_CODE)} {q(checked_root)} "
+        f"{int(retention_days)} {q(keep_payload)} "
+        f"{'1' if prune_cache else '0'} {max(0, int(min_free_bytes))}"
+    )
+
+
 def prune_expired_runs(
     host: str,
     stage_root: str,
     retention_days: int = DEFAULT_STAGE_RETENTION_DAYS,
     *,
     keep_name: str | None = None,
+    keep_names: Iterable[str] = (),
+    prune_cache: bool = False,
+    min_free_bytes: int = 0,
 ) -> None:
     if retention_days < 1:
         return
-    keep_clause = f" ! -name {q(keep_name)}" if keep_name else ""
+    keep = set(keep_names)
+    if keep_name:
+        keep.add(keep_name)
+    cmd = _prune_stage_command(
+        stage_root,
+        retention_days,
+        keep_names=keep,
+        prune_cache=prune_cache,
+        min_free_bytes=min_free_bytes,
+    )
     try:
-        ssh(
-            host,
-            f"test -d {q(stage_root)} && "
-            f"find {q(stage_root)} -mindepth 1 -maxdepth 1 -type d "
-            f"! -name '.*'{keep_clause} -mtime +{int(retention_days)} "
-            f"-exec rm -rf -- {{}} +",
-            timeout=60,
-            check=False,
-        )
+        ssh(host, cmd, timeout=60, check=False)
     except (RuntimeError, OSError, subprocess.TimeoutExpired):
         pass
 
@@ -75,7 +241,10 @@ def check_stage_disk(
     stage_root: str,
     min_free_gb: int,
     retention_days: int = DEFAULT_STAGE_RETENTION_DAYS,
+    *,
+    keep_names: Iterable[str] = (),
 ) -> None:
+    checked_root = validate_stage_root(stage_root, "stage_root")
     if min_free_gb <= 0:
         return
     min_bytes = min_free_gb * 1024 * 1024 * 1024
@@ -83,23 +252,32 @@ def check_stage_disk(
     def free_bytes() -> int:
         res = ssh(
             host,
-            f"mkdir -p -- {q(stage_root)} && df -PB1 {q(stage_root)} | awk 'NR==2 {{print $4}}'",
+            f"mkdir -p -- {q(checked_root)} && df -PB1 {q(checked_root)} | awk 'NR==2 {{print $4}}'",
             timeout=30,
         )
         raw = res.stdout.strip()
         if not raw.isdigit():
-            raise RuntimeError(f"failed to query free space on {host}:{stage_root}")
+            raise RuntimeError(f"failed to query free space on {host}:{checked_root}")
         return int(raw)
 
     avail = free_bytes()
     if avail < min_bytes:
-        prune_expired_runs(host, stage_root, retention_days)
+        prune_expired_runs(
+            host,
+            checked_root,
+            retention_days,
+            keep_names=keep_names,
+            prune_cache=True,
+            min_free_bytes=min_bytes,
+        )
         avail = free_bytes()
     if avail < min_bytes:
-        raise Deferred(
-            f"STAGE_DISK_LOW host={host} stage_root={stage_root} "
+        raise StageDiskLow(
+            f"STAGE_DISK_LOW host={host} stage_root={checked_root} "
             f"avail_bytes={avail} min_free_gb={min_free_gb}"
         )
+
+
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 STAMP = re.compile(r"[0-9A-Za-z_-]+\Z")
 LEASE_ID = re.compile(r"[0-9A-Za-z_-]{1,64}\Z")
@@ -316,7 +494,6 @@ def stage(
     node: dict, base: str, archive: Path, sha: str, test_case: str | None = None
 ) -> str:
     import hashlib
-    import posixpath
 
     host = node["ssh"]
     dest = f"{base}/node{node['position']}"
@@ -329,9 +506,14 @@ def stage(
     if type(retention_days) is int and retention_days >= 1:
         keep_name = posixpath.basename(base)
         prune_cmd = (
-            f"find {q(stage_root)} -mindepth 1 -maxdepth 1 -type d "
-            f"! -name '.*' ! -name {q(keep_name)} -mtime +{int(retention_days)} "
-            "-exec rm -rf -- {} + 2>/dev/null || true; "
+            _prune_stage_command(
+                stage_root,
+                retention_days,
+                keep_names=(keep_name,),
+                prune_cache=True,
+                min_free_bytes=0,
+            )
+            + " 2>/dev/null || true; "
         )
 
     def checked_step(phase, command):
@@ -1193,7 +1375,11 @@ def run(
     rc = first_error[1] if first_error else 0
     if rc == 0:
         rc = verify(
-            nodes, runner, base, min(360, case["timeout_seconds"] // 5), test_case
+            nodes,
+            runner,
+            posixpath.dirname(dirs[nodes[0]["host_id"]]),
+            min(360, case["timeout_seconds"] // 5),
+            test_case,
         )
     # Dispatcher's log selector chooses a success/error excerpt from this path.
     failed = next(

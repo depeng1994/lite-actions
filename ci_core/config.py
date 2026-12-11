@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import os
+import posixpath
 import re
 import subprocess
 from pathlib import Path
@@ -14,8 +15,8 @@ from ci_core.transport import run
 
 DEFAULT_STAGE_ROOT = "/var/lib/lite-actions/runs"
 DEFAULT_STAGE_RETENTION_DAYS = 3
-_STAGE_ROOT_RE = re.compile(r"^/[A-Za-z0-9_./-]{1,200}$")
-_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_STAGE_ROOT_RE = re.compile(r"\A/[A-Za-z0-9_./-]{1,200}\Z")
+_ENV_KEY_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 _RESERVED_RUNTIME_ENV_KEYS = frozenset(
     {
         "ASCEND_RT_VISIBLE_DEVICES",
@@ -34,13 +35,14 @@ _RESERVED_RUNTIME_ENV_KEYS = frozenset(
 
 
 def validate_stage_root(value, context="pool"):
-    if not isinstance(value, str):
+    if not isinstance(value, str) or "//" in value:
         raise ValueError(f"invalid {context} stage_root")
     normalized = value.rstrip("/")
     if (
         not normalized
         or not _STAGE_ROOT_RE.fullmatch(normalized)
-        or ".." in Path(normalized).parts
+        or posixpath.normpath(normalized) == "/"
+        or not all(part not in ("", ".", "..") for part in normalized.split("/")[1:])
     ):
         raise ValueError(f"invalid {context} stage_root")
     return normalized
@@ -92,10 +94,10 @@ def _has_rw_mount(mounts, target):
         if not isinstance(mount, dict) or mount.get("RW") is not True:
             continue
         dest = mount.get("Destination")
-        if not isinstance(dest, str):
+        if not isinstance(dest, str) or not dest.startswith("/"):
             continue
-        norm_dest = dest.rstrip("/")
-        if norm_dest and (
+        norm_dest = posixpath.normpath(dest)
+        if norm_dest != "/" and (
             norm_target == norm_dest or norm_target.startswith(norm_dest + "/")
         ):
             return True

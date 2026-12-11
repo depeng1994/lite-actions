@@ -10,14 +10,19 @@ from pathlib import Path
 from ci_core.config import DEFAULT_STAGE_ROOT, validate_stage_root
 
 ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+LEGACY_STAGE_ROOT = "/mnt/share/ci_tests"
+_DEFAULT_SAFE_ROOTS = (DEFAULT_STAGE_ROOT, LEGACY_STAGE_ROOT)
 
 
 def safe_log_path(stage_root: str | None = None) -> re.Pattern[str]:
-    root = validate_stage_root(stage_root or DEFAULT_STAGE_ROOT, "stage_root")
-    return re.compile(rf"^{re.escape(root)}/[A-Za-z0-9_-]+/(?:node[0-9]+/)?run\.log$")
+    if stage_root is None:
+        roots = "|".join(re.escape(root) for root in _DEFAULT_SAFE_ROOTS)
+        return re.compile(rf"\A(?:{roots})/[A-Za-z0-9_-]+/(?:node[0-9]+/)?run\.log\Z")
+    root = validate_stage_root(stage_root, "stage_root")
+    return re.compile(rf"\A{re.escape(root)}/[A-Za-z0-9_-]+/(?:node[0-9]+/)?run\.log\Z")
 
 
-SAFE_PATH = safe_log_path(DEFAULT_STAGE_ROOT)
+SAFE_PATH = safe_log_path()
 METRIC = re.compile(r"tps\b|elapsed_time_per_step|\bstep:\s*[1-9]|\bloss:", re.I)
 LOSS = re.compile(r"\bloss\s*[:=]", re.I)
 ERROR = re.compile(

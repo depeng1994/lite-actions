@@ -29,9 +29,9 @@ from ci_core.contract import (
     trusted_gitcode_repositories,
     trusted_repositories,
 )
-from ci_core.egress_policy import Deferred
 from ci_core.logs import metadata, select_remote
 from ci_core.permissions import DIAGNOSTIC_DIR_MODE, DIAGNOSTIC_FILE_MODE
+from ci_core.ssh_runner import StageDiskLow
 from ci_core.task_cgroup import reclaim_task_cgroup, task_cgroup
 
 BASE = Path(__file__).resolve().parents[1]
@@ -794,22 +794,28 @@ def remote_preflight(
             )
             if not isinstance(kill_host, str) or not kill_host or "/" in kill_host:
                 raise ValueError("NPU reclaim requires a host-only SSH alias")
+        stage_root = None
+        if not cleanup and not verify_only:
+            from ci_core.ssh_runner import stage_root_for
+
+            stage_root = stage_root_for(pool, node)
         if case.get("docker"):
             probe_host = execution_node(
                 node,
                 case["docker"],
                 start_if_stopped=start_containers and not cleanup,
                 on_event=on_container_event,
+                stage_root=stage_root,
             )["ssh"]
         if not cleanup and not verify_only:
             from ci_core.config import resolve_stage_policy
-            from ci_core.ssh_runner import check_stage_disk, stage_root_for
+            from ci_core.ssh_runner import check_stage_disk
 
             min_free_gb, retention_days = resolve_stage_policy(pool, node)
             if min_free_gb > 0:
                 check_stage_disk(
                     probe_host,
-                    stage_root_for(pool, node),
+                    stage_root,
                     min_free_gb,
                     retention_days,
                 )
@@ -1270,13 +1276,7 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                 stream.write(
                     f"ERROR: case interrupted rc={rc}; verifying remote cleanup\n"
                 )
-        except ExternalNpuOccupancy as exc:
-            if not announced and not child_started:
-                reclaim_started = False
-                raise
-            stream.write(f"ERROR: {type(exc).__name__}: {str(exc)[:240]}\n")
-            rc = 125
-        except Deferred as exc:
+        except (ExternalNpuOccupancy, StageDiskLow) as exc:
             if not announced and not child_started:
                 reclaim_started = False
                 raise
