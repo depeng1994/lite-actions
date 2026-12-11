@@ -27,6 +27,7 @@ from ci_core.contract import (
     parse_plan,
     parse_worker_identity,
 )
+from ci_core.egress_policy import Deferred
 from ci_core.executor import ExternalNpuOccupancy, execute
 from ci_core.gitcode import RunChanged
 from ci_core.job_state import JobState, ordered_queued
@@ -1427,6 +1428,18 @@ class Router:
                 self.finish(key, "INFRA_ERROR", 125, ["Occupancy after launch"], False)
             else:
                 # The pump requeues only after the lease is released.
+                return {"allocation": case["allocation"], "until": time.time() + 60}
+        except Deferred as exc:
+            if launched:
+                self.finish(
+                    key,
+                    "INFRA_ERROR",
+                    125,
+                    [f"Deferred after launch: {str(exc)[:160]}"],
+                    False,
+                )
+            else:
+                logging.warning("case deferred %s: %s", key, exc)
                 return {"allocation": case["allocation"], "until": time.time() + 60}
         except subprocess.TimeoutExpired:
             self.finish(
