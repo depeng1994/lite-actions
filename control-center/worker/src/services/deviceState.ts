@@ -1,4 +1,6 @@
-import type {DeviceCardOccupant, DeviceCardState, DeviceGroup, DeviceHealth, OccupancyOccupant, QrunPolicy, WorkerId, WorkerStatus} from "../types/api";
+import type {DeviceCardOccupant, DeviceCardState, DeviceGroup, DeviceHealth, OccupancyOccupant, QrunPolicy, SchedulingMode, WorkerId, WorkerStatus} from "../types/api";
+
+export const SCHEDULING_MODES: readonly SchedulingMode[] = ["qrun", "draining_to_la", "lite-actions", "draining_to_qrun"];
 
 export interface WorkerRow {
   worker_id: WorkerId;
@@ -7,6 +9,7 @@ export interface WorkerRow {
   last_idle_probe_at: number | null;
   last_visibility_probe_at?: number | null;
   applied_rev: number;
+  state_synced_rev?: number;
   code_sha?: string | null;
   active_count: number;
   queued_count: number;
@@ -44,6 +47,12 @@ export interface PoolNode {
   machine_fingerprint?: string;
   qrun_policy?: QrunPolicy;
   qrun_only?: boolean;
+  scheduling_mode?: SchedulingMode;
+  stage_root?: string;
+  stage_min_free_gb?: number;
+  stage_retention_days?: number;
+  runtime_env?: Record<string, string>;
+  assets_group?: string;
   [key: string]: unknown;
 }
 export interface Pool {
@@ -55,12 +64,38 @@ export interface Pool {
   visibility?: "public" | "authenticated";
   qrun_policy?: QrunPolicy;
   qrun_only?: boolean;
+  scheduling_mode?: SchedulingMode;
+  stage_root?: string;
+  stage_min_free_gb?: number;
+  stage_retention_days?: number;
+  runtime_env?: Record<string, string>;
+  assets_group?: string;
   nodes: PoolNode[];
   default_docker?: string;
   verified_multinode_allocations?: RawAllocation[][];
   [key: string]: unknown;
 }
 export type Pools = Record<string, Pool>;
+
+export function resolveNodeSchedulingMode(pool: Pool, node: PoolNode): SchedulingMode {
+  if (node.scheduling_mode) return node.scheduling_mode;
+  if (pool.scheduling_mode) return pool.scheduling_mode;
+  if (pool.observe_only) return "qrun";
+  const qrunOnly = node.qrun_only !== undefined ? node.qrun_only : pool.qrun_only;
+  return qrunOnly === true ? "qrun" : "lite-actions";
+}
+
+export function hostRuntimeEnabled(pool: Pool, node?: PoolNode): boolean {
+  return Boolean(
+    pool.observe_only
+    || pool.qrun_only !== undefined
+    || pool.qrun_policy !== undefined
+    || pool.scheduling_mode !== undefined
+    || node?.qrun_only !== undefined
+    || node?.qrun_policy !== undefined
+    || node?.scheduling_mode !== undefined,
+  );
+}
 
 export function isPoolVisible(pool: Pool, principal?: unknown): boolean {
   return Boolean(principal) || pool.visibility !== "authenticated";
@@ -192,11 +227,14 @@ export function projectDevice(now: number, input: {
   if (node.paused) scopes.push("node");
   if (group.paused) scopes.push("device_group");
 
-  if (pool.observe_only) {
+  const schedulingMode = resolveNodeSchedulingMode(pool, node);
+  if (pool.observe_only || schedulingMode === "qrun" || schedulingMode === "draining_to_la") {
     const lastOnline = observation?.last_online_at ?? null;
     const stale = lastOnline != null && now - lastOnline > 90;
     const freshProbe = (observation?.probe_at ?? 0) > 0 && now - (observation?.probe_at ?? 0) <= 180;
-    const state = observation?.occupancy_state === "idle" && freshProbe ? "CONFIRMED_IDLE" : "UNKNOWN_BUSY";
+    const state = leased
+      ? "LEASED"
+      : (observation?.occupancy_state === "idle" && freshProbe ? "CONFIRMED_IDLE" : "UNKNOWN_BUSY");
     const healthStatus: DeviceHealth["status"] = lastOnline == null ? "PENDING_PROBE" : stale ? "OFFLINE" : "ONLINE";
     return {
       devices: group.devices.slice().sort((a, b) => a - b),
