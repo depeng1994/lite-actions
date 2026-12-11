@@ -20,16 +20,29 @@ LEASE_ROOT = "/run/lite-actions-leases"
 WRITABLE_CHECK = """import os, sys
 for path in sys.argv[1:]:
     while not os.path.exists(path):
-        path = os.path.dirname(path)
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
     if not (os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK)):
         print(path)
         sys.exit(3)
 """
 
 
-def remote_lease_root():
-    """The directory of the lease files on a node."""
-    return (os.environ.get("LITE_ACTIONS_REMOTE_LEASE_DIR", "")).strip() or LEASE_ROOT
+def remote_lease_dir(explicit: str | None = None) -> str:
+    raw = (
+        explicit
+        if explicit is not None
+        else os.environ.get("LITE_ACTIONS_REMOTE_LEASE_DIR", "")
+    ).strip() or LEASE_ROOT
+    if (
+        not raw.startswith("/")
+        or ".." in Path(raw).parts
+        or not re.fullmatch(r"/[A-Za-z0-9_./-]{1,240}", raw)
+    ):
+        raise ValueError("unsafe remote lease directory")
+    return raw
 
 
 def format_pools(pools):
@@ -246,13 +259,13 @@ def execution_pools(root, case):
     return json.loads((root / "config/pools.json").read_text())
 
 
-def _run_node_probe(host, script, *, timeout=45):
+def _run_node_probe(host, script, *, timeout=45, check=True):
     """Run one read-only container check with retries on transient SSH failure."""
     import time
 
     for attempt, delay in enumerate((3, 6, 12, 0)):
         try:
-            return run(host, script, timeout=timeout)
+            result = run(host, script, timeout=timeout, check=check)
         except subprocess.TimeoutExpired:
             if attempt == 3:
                 raise
@@ -260,6 +273,11 @@ def _run_node_probe(host, script, *, timeout=45):
         except RuntimeError as exc:
             if attempt == 3 or "exit=255" not in str(exc):
                 raise
+            time.sleep(delay)
+        else:
+            # A caller that reads the exit code itself still gets a lost connection tried again.
+            if check or result.returncode != 255 or attempt == 3:
+                return result
             time.sleep(delay)
 
 
@@ -347,18 +365,24 @@ def execution_node(node, environment, *, start_if_stopped=False, on_event=None):
     # One read-only round trip: the user of the container has to be able to create the workspace
     # and the lease files. A node that cannot do so fails here, before it is admitted.
     probe = "python3 -c " + shlex.quote(WRITABLE_CHECK)
-    for path in (WORKSPACE_ROOT, remote_lease_root()):
+    for path in (WORKSPACE_ROOT, remote_lease_dir()):
         probe += " " + shlex.quote(path)
     try:
-        result = run(execution_ssh, probe, timeout=45, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        result = _run_node_probe(execution_ssh, probe, timeout=45, check=False)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(
             f"CONTAINER_EXEC_CHECK_FAILED {label} error={type(exc).__name__}: {str(exc)[:80]}"
         ) from exc
-    if result.returncode:
+    # The check itself names the directory it cannot use; any other exit code comes from SSH,
+    # docker or the missing interpreter of the container.
+    if result.returncode == 3:
         raise ValueError(
             f"CONTAINER_DIRECTORIES_NOT_WRITABLE {label} "
             f"path={result.stdout.strip()[:180]}"
+        )
+    if result.returncode:
+        raise RuntimeError(
+            f"CONTAINER_EXEC_CHECK_FAILED {label} exit={result.returncode}"
         )
     if start_if_stopped:
         emit("CONTAINER_READY", f"{label} image={env['image_id'][:19]}")

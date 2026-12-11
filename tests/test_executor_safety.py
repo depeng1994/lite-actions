@@ -1,5 +1,6 @@
 """CPU checks for cancellation and external occupancy through the real executor."""
 
+import os
 import tempfile
 import threading
 import unittest
@@ -201,23 +202,33 @@ class ExecutorSafetyTests(unittest.TestCase):
         from tests.test_node_occupancy import EMPTY
 
         with tempfile.TemporaryDirectory() as folder:
-            # A directory that does not exist yet is writable through its nearest existing ancestor.
+            # A directory that does not exist yet is writable through its nearest existing ancestor;
+            # a path without any existing ancestor ends the search instead of turning forever.
             for paths, code, reported in (
                 ((folder, folder + "/not/created/yet"), 0, ""),
                 ((folder, "/dev/null/under-a-file"), 3, "/dev/null"),
+                (("relative/leases",), 3, ""),
             ):
                 with self.subTest(paths=paths):
                     probe = subprocess.run(
                         [sys.executable, "-c", WRITABLE_CHECK, *paths],
                         capture_output=True,
                         text=True,
+                        timeout=30,
                     )
                     self.assertEqual(probe.returncode, code)
                     self.assertEqual(probe.stdout.strip(), reported)
         container = "a" * 64
         image = "sha256:" + "b" * 64
-        for code in (0, 3):
-            with self.subTest(probe_exit=code):
+        # A lost SSH connection is tried again; a directory that cannot be used and a failing
+        # interpreter of the container are told apart.
+        for exits, error in (
+            ([0], None),
+            ([255, 0], None),
+            ([3], "CONTAINER_DIRECTORIES_NOT_WRITABLE"),
+            ([127], "CONTAINER_EXEC_CHECK_FAILED"),
+        ):
+            with self.subTest(probe_exits=exits):
                 calls = []
 
                 def config_run(host, command, **kwargs):
@@ -236,8 +247,9 @@ class ExecutorSafetyTests(unittest.TestCase):
                         return SimpleNamespace(stdout=image)
                     if command.startswith("python3 -c "):
                         calls.append("exec")
+                        code = exits[min(calls.count("exec"), len(exits)) - 1]
                         return SimpleNamespace(
-                            returncode=code, stdout="/mnt" if code else ""
+                            returncode=code, stdout="/mnt" if code == 3 else ""
                         )
                     raise AssertionError(command)
 
@@ -260,18 +272,64 @@ class ExecutorSafetyTests(unittest.TestCase):
                     stack.enter_context(
                         patch("ci_core.transport.run", side_effect=occupancy)
                     )
+                    stack.enter_context(patch("time.sleep"))
                     mocks.launch.side_effect = launch
                     result = execute(self.case, self.run, root=self.root)
                 log = result.log.read_text()
                 self.assertIn("exec", calls)
-                if code:
-                    self.assertEqual(result.exit_code, 125)
-                    self.assertIn("CONTAINER_DIRECTORIES_NOT_WRITABLE", log)
-                    self.assertIn("path=/mnt", log)
-                    mocks.launch.assert_not_called()
-                else:
+                if error is None:
                     self.assertEqual(result.exit_code, 0)
                     self.assertIn("launch", calls)
+                    self.assertGreaterEqual(calls.count("exec"), len(exits))
+                else:
+                    self.assertEqual(result.exit_code, 125)
+                    self.assertIn(error, log)
+                    mocks.launch.assert_not_called()
+                    if exits == [3]:
+                        self.assertIn("path=/mnt", log)
+
+    def test_relative_lease_directory_is_refused_before_the_container_is_asked(self):
+        import json
+
+        from ci_core.config import execution_node
+
+        node = {
+            "host_id": "node-154",
+            "ssh": "node-154",
+            "environments": {
+                "training": {
+                    "container_id": "a" * 64,
+                    "image_id": "sha256:" + "b" * 64,
+                    "image_ref": "fixture:tag",
+                }
+            },
+        }
+
+        def transport(host, command, **kwargs):
+            if command.startswith("docker inspect "):
+                return SimpleNamespace(
+                    stdout=json.dumps(
+                        {
+                            "Name": "/fixture-ci",
+                            "Id": "a" * 64,
+                            "Image": "sha256:" + "b" * 64,
+                            "State": {"Running": True, "Status": "running"},
+                        }
+                    )
+                )
+            if command.startswith("docker image inspect "):
+                return SimpleNamespace(stdout="sha256:" + "b" * 64)
+            raise AssertionError(f"unexpected command: {command}")
+
+        with (
+            patch.dict(
+                os.environ, {"LITE_ACTIONS_REMOTE_LEASE_DIR": "relative/leases"}
+            ),
+            patch("ci_core.config.run", side_effect=transport) as probes,
+            self.assertRaisesRegex(ValueError, "unsafe remote lease directory"),
+        ):
+            execution_node(node, "training")
+        self.assertEqual(probes.call_count, 2)
 
     def test_stopped_container_is_not_started_by_read_only_resolution(self):
         import json
