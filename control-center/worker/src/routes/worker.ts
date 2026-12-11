@@ -52,16 +52,10 @@ export function workerRoutes(router: Router) {
       now, input.idle_ts == null ? null : Math.min(now, integer(input.idle_ts, "last idle probe")),
       input.probe_ts == null ? null : Math.min(now, integer(input.probe_ts, "last visibility probe")),
       integer(input.eu ?? 0, "egress used"), now).first<{need_snapshot: number; pending_commands: number; latest_revision: number}>();
-    const transitioned = await reconcileDrainingToQrun(context, context.workerId!);
-    if (transitioned.length && stats) {
-      const refreshed = await db.prepare(`
-        SELECT (SELECT COUNT(*) FROM commands WHERE worker_id=? AND status='PENDING') AS pending_commands,
-          COALESCE((SELECT MAX(revision) FROM pools_configs),0) AS latest_revision
-      `).bind(context.workerId).first<{pending_commands: number; latest_revision: number}>();
-      if (refreshed) {
-        stats.pending_commands = refreshed.pending_commands;
-        stats.latest_revision = refreshed.latest_revision;
-      }
+    const {transitioned, revision} = await reconcileDrainingToQrun(context, context.workerId!);
+    if (transitioned.length && stats && revision !== null) {
+      stats.pending_commands += 1;
+      stats.latest_revision = revision;
     }
     return Response.json({ok: true, ...stats, need_snapshot: Boolean(stats?.need_snapshot)});
   });

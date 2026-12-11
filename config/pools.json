@@ -244,8 +244,7 @@
       "VLLM_CACHE_ROOT": "/local_cache/vllm",
       "HF_HOME": "/local_cache/hf",
       "XDG_CACHE_HOME": "/local_cache/xdg",
-      "PYTHONPYCACHEPREFIX": "/local_cache/pycache",
-      "TMPDIR": "<run_dir>/tmp"
+      "PYTHONPYCACHEPREFIX": "/local_cache/pycache"
     },
     "notes": "A5 400G cluster (a5-271..a5-286, 10.200.0.(7+4N) over bond0). Nodes start in qrun mode and switch per node via scheduling mode draining.",
     "nodes": [

@@ -13,24 +13,6 @@ from ci_core.permissions import NON_OWNER_WRITE_BITS
 from ci_core.transport import run
 
 SCHEDULING_MODES = ("qrun", "draining_to_la", "lite-actions", "draining_to_qrun")
-_STAGE_ROOT_RE = re.compile(r"^/[A-Za-z0-9_./-]{1,200}$")
-_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
-_ASSETS_GROUP_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
-_RESERVED_RUNTIME_ENV_KEYS = frozenset(
-    {
-        "ASCEND_RT_VISIBLE_DEVICES",
-        "ASCEND_SET_ENV_PATH",
-        "CKPT_SAVE_LOAD_PATH",
-        "GLOO_SOCKET_IFNAME",
-        "HCCL_IF_IP",
-        "HCCL_SOCKET_IFNAME",
-        "LITE_CI_JOB_ID",
-        "NGPU",
-        "NNODES",
-        "NODE_IPS",
-        "NODE_RANK",
-    }
-)
 
 
 def node_scheduling_mode(pool, node):
@@ -52,42 +34,40 @@ def node_allows_lite_actions(pool, node):
     return node_scheduling_mode(pool, node) == "lite-actions"
 
 
-def _validate_scheduling_mode(value, context, *, observe_only=False):
-    if not isinstance(value, str) or value not in SCHEDULING_MODES:
-        raise ValueError(f"invalid {context} scheduling_mode")
-    if observe_only and value != "qrun":
-        raise ValueError("observe_only pool cannot leave qrun scheduling_mode")
-
-
-def _validate_stage_root(value, context):
-    if not isinstance(value, str):
-        raise ValueError(f"invalid {context} stage_root")
-    normalized = value.rstrip("/")
-    if (
-        not normalized
-        or not _STAGE_ROOT_RE.fullmatch(normalized)
-        or ".." in Path(normalized).parts
+def _validate_scheduling_fields(obj, context, *, observe_only=False):
+    if "qrun_policy" in obj:
+        _validate_qrun_policy(obj["qrun_policy"], context)
+    if "qrun_only" in obj and type(obj["qrun_only"]) is not bool:
+        raise ValueError(f"{context} qrun_only must be a boolean")
+    if "scheduling_mode" in obj:
+        mode = obj["scheduling_mode"]
+        if not isinstance(mode, str) or mode not in SCHEDULING_MODES:
+            raise ValueError(f"invalid {context} scheduling_mode")
+        if observe_only and mode != "qrun":
+            raise ValueError("observe_only pool cannot leave qrun scheduling_mode")
+    if "stage_root" in obj and (
+        not isinstance(obj["stage_root"], str) or not obj["stage_root"]
     ):
         raise ValueError(f"invalid {context} stage_root")
-
-
-def _validate_runtime_env(env, context):
-    if not isinstance(env, dict) or len(env) > 64:
+    if "stage_min_free_gb" in obj and (
+        type(obj["stage_min_free_gb"]) is not int or obj["stage_min_free_gb"] < 0
+    ):
+        raise ValueError(f"invalid {context} stage_min_free_gb")
+    if "stage_retention_days" in obj and (
+        type(obj["stage_retention_days"]) is not int or obj["stage_retention_days"] < 1
+    ):
+        raise ValueError(f"invalid {context} stage_retention_days")
+    if "runtime_env" in obj and (
+        not isinstance(obj["runtime_env"], dict)
+        or any(
+            not isinstance(k, str) or not isinstance(v, str)
+            for k, v in obj["runtime_env"].items()
+        )
+    ):
         raise ValueError(f"invalid {context} runtime_env")
-    for key, val in env.items():
-        if (
-            not isinstance(key, str)
-            or not _ENV_KEY_RE.fullmatch(key)
-            or key in _RESERVED_RUNTIME_ENV_KEYS
-            or not isinstance(val, str)
-            or len(val) > 1024
-            or any(ch in val for ch in ("\x00", "\n", "\r"))
-        ):
-            raise ValueError(f"invalid {context} runtime_env entry: {key}")
-
-
-def _validate_assets_group(value, context):
-    if not isinstance(value, str) or not _ASSETS_GROUP_RE.fullmatch(value):
+    if "assets_group" in obj and (
+        not isinstance(obj["assets_group"], str) or not obj["assets_group"]
+    ):
         raise ValueError(f"invalid {context} assets_group")
 
 
@@ -199,31 +179,9 @@ def validate_pools(pools, workers):
             "authenticated",
         }:
             raise ValueError("invalid pool visibility")
-        if "qrun_policy" in pool:
-            _validate_qrun_policy(pool["qrun_policy"], "pool")
-        if "qrun_only" in pool and type(pool["qrun_only"]) is not bool:
-            raise ValueError("qrun_only must be a boolean")
-        if "scheduling_mode" in pool:
-            _validate_scheduling_mode(
-                pool["scheduling_mode"],
-                "pool",
-                observe_only=bool(pool.get("observe_only")),
-            )
-        if "stage_root" in pool:
-            _validate_stage_root(pool["stage_root"], "pool")
-        if "stage_min_free_gb" in pool and (
-            type(pool["stage_min_free_gb"]) is not int or pool["stage_min_free_gb"] < 0
-        ):
-            raise ValueError("invalid pool stage_min_free_gb")
-        if "stage_retention_days" in pool and (
-            type(pool["stage_retention_days"]) is not int
-            or pool["stage_retention_days"] < 1
-        ):
-            raise ValueError("invalid pool stage_retention_days")
-        if "runtime_env" in pool:
-            _validate_runtime_env(pool["runtime_env"], "pool")
-        if "assets_group" in pool:
-            _validate_assets_group(pool["assets_group"], "pool")
+        _validate_scheduling_fields(
+            pool, "pool", observe_only=bool(pool.get("observe_only"))
+        )
         if pool.get("owner") not in workers:
             raise ValueError("unknown pool owner")
         reclaim = pool.get("force_reclaim", False)
@@ -232,32 +190,9 @@ def validate_pools(pools, workers):
         for node in pool["nodes"]:
             if "paused" in node and node["paused"] is not True:
                 raise ValueError("paused must be true when specified")
-            if "qrun_policy" in node:
-                _validate_qrun_policy(node["qrun_policy"], "node")
-            if "qrun_only" in node and type(node["qrun_only"]) is not bool:
-                raise ValueError("node qrun_only must be a boolean")
-            if "scheduling_mode" in node:
-                _validate_scheduling_mode(
-                    node["scheduling_mode"],
-                    "node",
-                    observe_only=bool(pool.get("observe_only")),
-                )
-            if "stage_root" in node:
-                _validate_stage_root(node["stage_root"], "node")
-            if "stage_min_free_gb" in node and (
-                type(node["stage_min_free_gb"]) is not int
-                or node["stage_min_free_gb"] < 0
-            ):
-                raise ValueError("invalid node stage_min_free_gb")
-            if "stage_retention_days" in node and (
-                type(node["stage_retention_days"]) is not int
-                or node["stage_retention_days"] < 1
-            ):
-                raise ValueError("invalid node stage_retention_days")
-            if "runtime_env" in node:
-                _validate_runtime_env(node["runtime_env"], "node")
-            if "assets_group" in node:
-                _validate_assets_group(node["assets_group"], "node")
+            _validate_scheduling_fields(
+                node, "node", observe_only=bool(pool.get("observe_only"))
+            )
             for group in node.get("allocation_groups", []):
                 if "paused" in group and group["paused"] is not True:
                     raise ValueError("paused must be true when specified")

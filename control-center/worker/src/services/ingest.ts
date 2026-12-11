@@ -1096,12 +1096,6 @@ export async function ingestHostHeartbeat(context: Context, input: Input) {
       mode = "lite-actions";
       effectiveQrunOnly = false;
     }
-  } else if (!poolObj.observe_only && mode === "draining_to_qrun") {
-    const transitioned = await reconcileDrainingToQrun(context, poolObj.owner);
-    if (transitioned.some(item => item.poolName === poolName && item.hostId === nodeHostId)) {
-      mode = "qrun";
-      effectiveQrunOnly = true;
-    }
   }
 
   return {

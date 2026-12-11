@@ -667,52 +667,23 @@ export function formatClusterOperationDetail(op) {
   return `${op.op}（${op.pool}${op.host_id ? ` / ${op.host_id}` : ""}）`;
 }
 
+const SCHEDULING_MODE_META = {
+  qrun: { label: "qrun", tone: "blue", targetMode: "lite-actions", actionLabel: "切至 LA", draining: false },
+  "lite-actions": { label: "Lite Actions", tone: "teal", targetMode: "qrun", actionLabel: "切至 qrun", draining: false },
+  draining_to_la: { label: "排空→LA", tone: "amber", targetMode: "qrun", actionLabel: "取消切换", draining: true },
+  draining_to_qrun: { label: "排空→qrun", tone: "amber", targetMode: "lite-actions", actionLabel: "取消切换", draining: true },
+};
+
 export function formatSchedulingMode(mode, runtime = null, activeLaLeases = 0) {
+  const meta = SCHEDULING_MODE_META[mode] || SCHEDULING_MODE_META.qrun;
   const syncing = Boolean(runtime?.mode && mode && runtime.mode !== mode);
-  if (mode === "draining_to_la") {
-    const detail = runtime?.active_qrun_jobs != null
-      ? `剩余 ${runtime.active_qrun_jobs} 个 qrun 任务`
-      : "等待 qrun 任务结束";
-    return {
-      label: "排空→LA",
-      tone: "amber",
-      targetMode: "qrun",
-      actionLabel: "取消切换",
-      draining: true,
-      summary: `${detail}${syncing ? " · 同步中…" : ""}`,
-    };
-  }
-  if (mode === "draining_to_qrun") {
-    const detail = activeLaLeases > 0
-      ? `剩余 ${activeLaLeases} 个 LA 租约`
-      : "等待 Worker 确认排空";
-    return {
-      label: "排空→qrun",
-      tone: "amber",
-      targetMode: "lite-actions",
-      actionLabel: "取消切换",
-      draining: true,
-      summary: `${detail}${syncing ? " · 同步中…" : ""}`,
-    };
-  }
-  if (mode === "lite-actions") {
-    return {
-      label: "Lite Actions",
-      tone: "teal",
-      targetMode: "qrun",
-      actionLabel: "切至 qrun",
-      draining: false,
-      summary: syncing ? "同步中…" : "",
-    };
-  }
-  return {
-    label: "qrun",
-    tone: "blue",
-    targetMode: "lite-actions",
-    actionLabel: "切至 LA",
-    draining: false,
-    summary: syncing ? "同步中…" : "",
-  };
+  const detail = mode === "draining_to_la"
+    ? (runtime?.active_qrun_jobs != null ? `剩余 ${runtime.active_qrun_jobs} 个 qrun 任务` : "等待 qrun 任务结束")
+    : mode === "draining_to_qrun"
+      ? (activeLaLeases > 0 ? `剩余 ${activeLaLeases} 个 LA 租约` : "等待 Worker 确认排空")
+      : "";
+  const summary = [detail, syncing ? "同步中…" : ""].filter(Boolean).join(" · ");
+  return { ...meta, summary };
 }
 
 export function formatQrunOnlySummary(enabled, runtime) {

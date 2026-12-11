@@ -405,6 +405,9 @@ export function ResourceDetail({ id, target, blockStart, cases, nodes, config, c
   const node = impact.affectedNodes.find((item) => item.id === target.nodeId || item.id === target.node);
   const state = node ? flagFor(config, node, target.group) : config.flags[target.id];
   const observeOnly = Boolean(node?.observeOnly || config.observeOnlyPools?.[`${target.worker}/${target.pool}`]);
+  const modeInfo = !observeOnly && node?.modeSwitchSupported
+    ? formatSchedulingMode(node.schedulingMode, node.qrunRuntime, node.activeLaLeases)
+    : null;
   const health = resourceHealth(impact.affectedNodes, target.group);
   const quarantined = Boolean(target.group ? node?.quarantinedGroups?.includes(target.group) : node?.quarantinedGroups?.length);
   const intervals = impact.affectedNodes.flatMap((member) =>
@@ -428,12 +431,7 @@ export function ResourceDetail({ id, target, blockStart, cases, nodes, config, c
       <Details entries={[
         ...(config.notes?.[clusterNoteKey(target)] ? [["备注", config.notes[clusterNoteKey(target)]]] : []),
         ...(observeOnly ? [["调度模式", "仅观测（不接受 Lite Actions 调度）"]] : []),
-        ...(!observeOnly && node?.modeSwitchSupported
-          ? (() => {
-              const info = formatSchedulingMode(node.schedulingMode, node.qrunRuntime, node.activeLaLeases);
-              return [["调度模式", `${info.label}${info.summary ? `（${info.summary}）` : ""}`]];
-            })()
-          : []),
+        ...(modeInfo ? [["调度模式", `${modeInfo.label}${modeInfo.summary ? `（${modeInfo.summary}）` : ""}`]] : []),
         ...(node?.observeOnly && (node.qrunRuntime || node.qrunPolicy)
           ? [["qrun-next 超时", formatQrunPolicySummary(node.qrunPolicy, node.qrunRuntime)]]
           : []),

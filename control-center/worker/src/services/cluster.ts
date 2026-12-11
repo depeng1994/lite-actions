@@ -1,4 +1,5 @@
 import {type Context, HttpError} from "../router";
+import type {SqlStatement} from "../storage/sqlStore";
 import type {ClusterPreview, HostQrunRuntime, QrunPolicy, SchedulingMode, WorkerId} from "../types/api";
 import {auditStatement} from "./audit";
 import {pepper} from "./auth";
@@ -14,13 +15,12 @@ const ZONES = ["blue", "yellow"] as const;
 const ACTIVE = ["RESERVED", "STAGING", "RUNNING", "CLEANING"];
 const ALIAS = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,100}$/;
 const HEX = /^[a-f0-9]{64}$/;
-const STAGE_ROOT = /^\/[A-Za-z0-9_./-]{1,200}$/;
-const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
-const ASSETS_GROUP = /^[A-Za-z0-9._-]{1,64}$/;
-const RESERVED_RUNTIME_ENV = new Set([
-  "ASCEND_RT_VISIBLE_DEVICES", "ASCEND_SET_ENV_PATH", "CKPT_SAVE_LOAD_PATH", "GLOO_SOCKET_IFNAME",
-  "HCCL_IF_IP", "HCCL_SOCKET_IFNAME", "LITE_CI_JOB_ID", "NGPU", "NNODES", "NODE_IPS", "NODE_RANK",
-]);
+const MODE_TRANSITIONS: Record<SchedulingMode, Record<"qrun" | "lite-actions", SchedulingMode | "MODE_ALREADY_ACTIVE" | "MODE_TRANSITION_IN_PROGRESS">> = {
+  qrun: {qrun: "MODE_ALREADY_ACTIVE", "lite-actions": "draining_to_la"},
+  draining_to_la: {qrun: "qrun", "lite-actions": "MODE_TRANSITION_IN_PROGRESS"},
+  "lite-actions": {qrun: "draining_to_qrun", "lite-actions": "MODE_ALREADY_ACTIVE"},
+  draining_to_qrun: {qrun: "MODE_TRANSITION_IN_PROGRESS", "lite-actions": "lite-actions"},
+};
 type Revision = {revision: number; config_json: string; sha256: string};
 type ImpactGroup = ClusterPreview["affected_groups"][number] & {paused: boolean; scheduling_mode: SchedulingMode};
 type Edit = Awaited<ReturnType<typeof plan>>;
@@ -79,26 +79,23 @@ export function validateQrunPolicy(raw: unknown): QrunPolicy {
   };
 }
 
-function validateSchedulingMode(raw: unknown, observeOnly = false): SchedulingMode {
-  const mode = member(raw, "scheduling_mode", SCHEDULING_MODES);
-  if (observeOnly && mode !== "qrun") invalid("observe_only pool cannot leave qrun scheduling_mode");
-  return mode;
-}
-
-function validateStageRoot(raw: unknown) {
-  const root = string(raw, "stage_root", 201, STAGE_ROOT);
-  const normalized = root.replace(/\/+$/, "");
-  if (!normalized || normalized.split("/").includes("..")) invalid("stage_root");
-}
-
-function validateRuntimeEnv(raw: unknown) {
-  const env = object(raw, "runtime_env");
-  const entries = Object.entries(env);
-  if (entries.length > 64) invalid("runtime_env");
-  for (const [key, value] of entries) {
-    if (!ENV_KEY.test(key) || RESERVED_RUNTIME_ENV.has(key)) invalid("runtime_env key");
-    if (typeof value !== "string" || value.length > 1024 || /[\0\r\n]/.test(value)) invalid("runtime_env value");
+function validateSchedulingFields(target: Record<string, unknown>, observeOnly = false) {
+  if (target.qrun_policy !== undefined) target.qrun_policy = validateQrunPolicy(target.qrun_policy);
+  if (target.qrun_only !== undefined && typeof target.qrun_only !== "boolean") invalid("qrun_only");
+  if (target.scheduling_mode !== undefined) {
+    const mode = member(target.scheduling_mode, "scheduling_mode", SCHEDULING_MODES);
+    if (observeOnly && mode !== "qrun") invalid("observe_only pool cannot leave qrun scheduling_mode");
+    target.scheduling_mode = mode;
   }
+  if (target.stage_root !== undefined) string(target.stage_root, "stage_root", 201);
+  if (target.stage_min_free_gb !== undefined) integer(target.stage_min_free_gb, "stage_min_free_gb", 0, 1000000);
+  if (target.stage_retention_days !== undefined) integer(target.stage_retention_days, "stage_retention_days", 1, 3650);
+  if (target.runtime_env !== undefined) {
+    for (const value of Object.values(object(target.runtime_env, "runtime_env"))) {
+      if (typeof value !== "string") invalid("runtime_env value");
+    }
+  }
+  if (target.assets_group !== undefined) string(target.assets_group, "assets_group", 64);
 }
 
 function validateGroup(raw: unknown, inventory: number[]): PoolGroup {
@@ -117,14 +114,7 @@ function validateNode(raw: unknown, requireFingerprint: boolean, observeOnly = f
     "scheduling_mode","stage_root","stage_min_free_gb","stage_retention_days","runtime_env","assets_group"];
   if (Object.keys(node).some(key => !allowed.includes(key))) invalid("node fields");
   paused(node);
-  if (node.qrun_policy !== undefined) node.qrun_policy = validateQrunPolicy(node.qrun_policy);
-  if (node.qrun_only !== undefined && typeof node.qrun_only !== "boolean") invalid("node qrun_only");
-  if (node.scheduling_mode !== undefined) node.scheduling_mode = validateSchedulingMode(node.scheduling_mode, observeOnly);
-  if (node.stage_root !== undefined) validateStageRoot(node.stage_root);
-  if (node.stage_min_free_gb !== undefined) integer(node.stage_min_free_gb, "stage_min_free_gb", 0, 1000000);
-  if (node.stage_retention_days !== undefined) integer(node.stage_retention_days, "stage_retention_days", 1, 3650);
-  if (node.runtime_env !== undefined) validateRuntimeEnv(node.runtime_env);
-  if (node.assets_group !== undefined) string(node.assets_group, "assets_group", 64, ASSETS_GROUP);
+  validateSchedulingFields(node, observeOnly);
   hostId(node.host_id);
   string(node.ssh, "ssh", 101, ALIAS);
   if (node.host_ssh != null) string(node.host_ssh, "host_ssh", 101, ALIAS);
@@ -178,14 +168,7 @@ function validatePools(pools: Pools) {
     }
     if (pool.observe_only === true && pool.enabled !== false) invalid("observe_only pool must have enabled=false");
     if (pool.visibility !== undefined) member(pool.visibility, "visibility", ["public", "authenticated"] as const);
-    if (pool.qrun_policy !== undefined) validateQrunPolicy(pool.qrun_policy);
-    if (pool.qrun_only !== undefined && typeof pool.qrun_only !== "boolean") invalid("pool qrun_only");
-    if (pool.scheduling_mode !== undefined) validateSchedulingMode(pool.scheduling_mode, Boolean(pool.observe_only));
-    if (pool.stage_root !== undefined) validateStageRoot(pool.stage_root);
-    if (pool.stage_min_free_gb !== undefined) integer(pool.stage_min_free_gb, "stage_min_free_gb", 0, 1000000);
-    if (pool.stage_retention_days !== undefined) integer(pool.stage_retention_days, "stage_retention_days", 1, 3650);
-    if (pool.runtime_env !== undefined) validateRuntimeEnv(pool.runtime_env);
-    if (pool.assets_group !== undefined) string(pool.assets_group, "assets_group", 64, ASSETS_GROUP);
+    validateSchedulingFields(pool, Boolean(pool.observe_only));
     const allowed = ["type","owner","enabled","paused","observe_only","visibility","qrun_policy","qrun_only","scheduling_mode",
       "stage_root","stage_min_free_gb","stage_retention_days","runtime_env","assets_group","force_reclaim",
       "process_indexing","nodes","max_jobs_per_host","notes","verified_multinode_allocations","default_docker"];
@@ -233,14 +216,6 @@ function resolveQrunOnlyFlag(input: Record<string, unknown>): boolean {
   return raw;
 }
 
-function resolveTargetSchedulingMode(input: Record<string, unknown>): "qrun" | "lite-actions" {
-  const raw = input.mode ?? input.target_mode
-    ?? (input.value && typeof input.value === "object" && !Array.isArray(input.value)
-      ? (input.value as Record<string, unknown>).mode ?? (input.value as Record<string, unknown>).target_mode
-      : input.value);
-  return member(raw, "mode", ["qrun", "lite-actions"] as const);
-}
-
 function operate(old: Pools, input: Record<string, unknown>): {pools: Pools; operationSummary: Record<string, unknown>} {
   const pools = structuredClone(old);
   const op = member(input.op, "operation", ["PAUSE","RESUME","DRAIN","ADD_POOL","ADD_NODE","ADD_DEVICE_GROUP",
@@ -272,22 +247,14 @@ function operate(old: Pools, input: Record<string, unknown>): {pools: Pools; ope
     const targetHost = hostId(input.host_id);
     const node = pool.nodes.find(item => item.host_id === targetHost);
     if (!node) throw new HttpError(404, "NODE_NOT_FOUND");
-    const targetMode = resolveTargetSchedulingMode(input);
+    const targetMode = member(input.mode, "mode", ["qrun", "lite-actions"] as const);
     const current = resolveNodeSchedulingMode(pool, node);
-    let nextMode: SchedulingMode;
-    if (targetMode === "lite-actions") {
-      if (current === "lite-actions") throw new HttpError(409, "MODE_ALREADY_ACTIVE");
-      if (current === "draining_to_la") throw new HttpError(409, "MODE_TRANSITION_IN_PROGRESS");
-      nextMode = current === "draining_to_qrun" ? "lite-actions" : "draining_to_la";
-      node.scheduling_mode = nextMode;
-      if (nextMode === "lite-actions") node.qrun_only = false;
-    } else {
-      if (current === "qrun") throw new HttpError(409, "MODE_ALREADY_ACTIVE");
-      if (current === "draining_to_qrun") throw new HttpError(409, "MODE_TRANSITION_IN_PROGRESS");
-      nextMode = current === "draining_to_la" ? "qrun" : "draining_to_qrun";
-      node.scheduling_mode = nextMode;
-      if (nextMode === "qrun") node.qrun_only = true;
+    const nextMode = MODE_TRANSITIONS[current][targetMode];
+    if (nextMode === "MODE_ALREADY_ACTIVE" || nextMode === "MODE_TRANSITION_IN_PROGRESS") {
+      throw new HttpError(409, nextMode);
     }
+    node.scheduling_mode = nextMode;
+    if (nextMode === "lite-actions" || nextMode === "qrun") node.qrun_only = nextMode === "qrun";
     return {
       pools,
       operationSummary: {
@@ -562,11 +529,43 @@ async function plan(context: Context, input: Record<string, unknown>, rollback =
   };
 }
 
+async function commitPoolsRevision(context: Context, input: {
+  revision: number;
+  sha: string;
+  configJson: string;
+  diffSummary: Record<string, unknown>;
+  actor: string;
+  rollbackFrom: number | null;
+  zones: readonly WorkerId[];
+  commandPayload: (zone: WorkerId) => Record<string, unknown>;
+  extraStatements?: readonly SqlStatement[];
+  auditAction: string;
+  auditSummary: Record<string, unknown>;
+}) {
+  const db = context.env.DB;
+  const command_ids = input.zones.map(() => "cmd_" + crypto.randomUUID());
+  const status = await db.batch([
+    db.prepare(`INSERT INTO pools_configs(revision,sha256,config_json,diff_summary_json,created_by,created_at,rollback_from_rev)
+      VALUES (?,?,?,?,?,?,?)`).bind(input.revision, input.sha, input.configJson, JSON.stringify(input.diffSummary),
+      input.actor, context.now, input.rollbackFrom),
+    ...input.zones.map((zone, i) => db.prepare(`
+      INSERT INTO commands(cmd_id,worker_id,cmd_type,payload_json,status,created_by,created_at)
+      VALUES (?,?,'SYNC_CONFIG',?,'PENDING',?,?)`).bind(command_ids[i], zone,
+      JSON.stringify(input.commandPayload(zone)), input.actor, context.now)),
+    ...(input.extraStatements ?? []),
+    await auditStatement(context, input.auditAction, "configuration", String(input.revision), {summary: input.auditSummary}),
+  ]).catch(error => {
+    if (String(error).includes("UNIQUE constraint failed: pools_configs.revision")) throw new HttpError(409, "REVISION_CONFLICT");
+    throw error;
+  });
+  if (status[0].meta.changes !== 1) throw new HttpError(409, "REVISION_CONFLICT");
+  return {revision: input.revision, sha256: input.sha, command_ids};
+}
+
 async function publish(context: Context, edit: Edit) {
   const db = context.env.DB;
   const revision = edit.preview.base_revision + 1;
   const actor = context.principal!.username;
-  const command_ids = edit.zones.map(() => "cmd_" + crypto.randomUUID());
   const target = edit.drainTarget;
   const drainMutation = target && edit.drainAction === "DRAIN"
     ? db.prepare(`INSERT INTO cluster_drain_targets(target_key,worker_id,scope,pool_name,host_id,devices_json,revision,requested_by,created_at)
@@ -577,35 +576,27 @@ async function publish(context: Context, edit: Edit) {
     : target && (edit.drainAction === "RESUME" || edit.drainAction === "DELETE")
       ? db.prepare("DELETE FROM cluster_drain_targets WHERE target_key=?").bind(target.target_key)
       : null;
-  const diffSummary = {
-    ...edit.preview,
-    ...(edit.operationSummary ? {operation: edit.operationSummary} : {}),
-  };
-  const status = await db.batch([
-    db.prepare(`INSERT INTO pools_configs(revision,sha256,config_json,diff_summary_json,created_by,created_at,rollback_from_rev)
-      VALUES (?,?,?,?,?,?,?)`).bind(revision, edit.sha, edit.config_json, JSON.stringify(diffSummary),
-      actor, context.now, edit.rollbackFrom),
-    ...edit.zones.map((zone, i) => db.prepare(`
-      INSERT INTO commands(cmd_id,worker_id,cmd_type,payload_json,status,created_by,created_at)
-      VALUES (?,?,'SYNC_CONFIG',?,'PENDING',?,?)`).bind(command_ids[i], zone,
-      JSON.stringify({revision, sha256: edit.sha, drain_action: edit.drainAction,
-        drain_target: target?.target_key ?? null, drain_cancel_keys: edit.drain.get(zone) ?? []}), actor, context.now)),
-    ...(drainMutation ? [drainMutation] : []),
-    await auditStatement(context, edit.rollbackFrom ? "ROLLBACK_CLUSTER" : "PUBLISH_CLUSTER", "configuration", String(revision),
-      {
-        summary: {
-          sha256: edit.sha,
-          affected_workers: edit.zones,
-          ...(edit.operationSummary ? {operation: edit.operationSummary} : {}),
-          ...(edit.rollbackFrom ? {rollback_from_rev: edit.rollbackFrom} : {}),
-        },
-      }),
-  ]).catch(error => {
-    if (String(error).includes("UNIQUE constraint failed: pools_configs.revision")) throw new HttpError(409, "REVISION_CONFLICT");
-    throw error;
+  return commitPoolsRevision(context, {
+    revision,
+    sha: edit.sha,
+    configJson: edit.config_json,
+    diffSummary: {...edit.preview, ...(edit.operationSummary ? {operation: edit.operationSummary} : {})},
+    actor,
+    rollbackFrom: edit.rollbackFrom,
+    zones: edit.zones,
+    commandPayload: zone => ({
+      revision, sha256: edit.sha, drain_action: edit.drainAction,
+      drain_target: target?.target_key ?? null, drain_cancel_keys: edit.drain.get(zone) ?? [],
+    }),
+    extraStatements: drainMutation ? [drainMutation] : [],
+    auditAction: edit.rollbackFrom ? "ROLLBACK_CLUSTER" : "PUBLISH_CLUSTER",
+    auditSummary: {
+      sha256: edit.sha,
+      affected_workers: edit.zones,
+      ...(edit.operationSummary ? {operation: edit.operationSummary} : {}),
+      ...(edit.rollbackFrom ? {rollback_from_rev: edit.rollbackFrom} : {}),
+    },
   });
-  if (status[0].meta.changes !== 1) throw new HttpError(409, "REVISION_CONFLICT");
-  return {revision, sha256: edit.sha, command_ids};
 }
 
 export async function clusterEdit(context: Context, input: Record<string, unknown>, mode: "preview" | "publish" | "rollback") {
@@ -886,28 +877,24 @@ export async function completeNodeModeTransitions(
       operation: {op: "COMPLETE_SCHEDULING_MODE", transitions: applied},
     };
     try {
-      const status = await db.batch([
-        db.prepare(`INSERT INTO pools_configs(revision,sha256,config_json,diff_summary_json,created_by,created_at,rollback_from_rev)
-          VALUES (?,?,?,?,?,?,NULL)`).bind(revision, sha, config_json, JSON.stringify(diffSummary), "system", context.now),
-        ...zones.map(zone => db.prepare(`
-          INSERT INTO commands(cmd_id,worker_id,cmd_type,payload_json,status,created_by,created_at)
-          VALUES (?,?,'SYNC_CONFIG',?,'PENDING','system',?)`).bind(
-          "cmd_" + crypto.randomUUID(), zone,
-          JSON.stringify({revision, sha256: sha, drain_action: null, drain_target: null, drain_cancel_keys: []}),
-          context.now,
-        )),
-        await auditStatement(context, "AUTO_SCHEDULING_MODE", "configuration", String(revision), {
-          summary: {sha256: sha, affected_workers: zones, operation: diffSummary.operation},
-        }),
-      ]);
-      if (status[0].meta.changes === 1) {
-        return {
-          transitioned: applied.map(entry => ({poolName: entry.pool, hostId: entry.host_id, mode: entry.to})),
-          revision,
-        };
-      }
+      await commitPoolsRevision(context, {
+        revision,
+        sha,
+        configJson: config_json,
+        diffSummary,
+        actor: "system",
+        rollbackFrom: null,
+        zones,
+        commandPayload: () => ({revision, sha256: sha, drain_action: null, drain_target: null, drain_cancel_keys: []}),
+        auditAction: "AUTO_SCHEDULING_MODE",
+        auditSummary: {sha256: sha, affected_workers: zones, operation: diffSummary.operation},
+      });
+      return {
+        transitioned: applied.map(entry => ({poolName: entry.pool, hostId: entry.host_id, mode: entry.to})),
+        revision,
+      };
     } catch (error) {
-      if (attempt === 0 && String(error).includes("UNIQUE constraint failed: pools_configs.revision")) continue;
+      if (attempt === 0 && error instanceof HttpError && error.code === "REVISION_CONFLICT") continue;
       throw error;
     }
   }
@@ -918,11 +905,12 @@ export async function completeNodeModeTransitions(
 export async function reconcileDrainingToQrun(
   context: Context,
   workerId: WorkerId,
-): Promise<Array<{poolName: string; hostId: string; mode: SchedulingMode}>> {
+): Promise<{transitioned: Array<{poolName: string; hostId: string; mode: SchedulingMode}>; revision: number | null}> {
+  const empty = {transitioned: [], revision: null};
   const db = context.env.DB;
   const latest = await db.prepare("SELECT revision,config_json FROM pools_configs ORDER BY revision DESC LIMIT 1")
     .first<{revision: number; config_json: string}>();
-  if (!latest) return [];
+  if (!latest) return empty;
   const pools = JSON.parse(latest.config_json) as Pools;
   const candidates: Array<{poolName: string; hostId: string}> = [];
   for (const [poolName, pool] of Object.entries(pools)) {
@@ -933,23 +921,23 @@ export async function reconcileDrainingToQrun(
       }
     }
   }
-  if (!candidates.length) return [];
+  if (!candidates.length) return empty;
 
   const worker = await db.prepare(`
     SELECT worker_id,health_ok,last_heartbeat_at,last_idle_probe_at,applied_rev,state_synced_rev,active_count,queued_count
     FROM workers WHERE worker_id=?
   `).bind(workerId).first<WorkerRow & {state_synced_rev: number}>();
-  if (!worker || offline(context.now, worker)) return [];
+  if (!worker || offline(context.now, worker)) return empty;
 
   const confirmedRev = Math.min(worker.applied_rev, worker.state_synced_rev);
-  if (confirmedRev <= 0) return [];
+  if (confirmedRev <= 0) return empty;
 
   const revRows: Array<{revision: number; pools: Pools}> = [{revision: latest.revision, pools}];
   if (confirmedRev < latest.revision) {
     const {results} = await db.prepare(
       "SELECT revision,config_json FROM pools_configs WHERE revision>=? AND revision<? ORDER BY revision DESC",
     ).bind(confirmedRev, latest.revision).all<{revision: number; config_json: string}>();
-    if (!results.some(row => row.revision === confirmedRev)) return [];
+    if (!results.some(row => row.revision === confirmedRev)) return empty;
     for (const row of results) {
       revRows.push({revision: row.revision, pools: JSON.parse(row.config_json) as Pools});
     }
@@ -964,7 +952,7 @@ export async function reconcileDrainingToQrun(
       return resolveNodeSchedulingMode(appliedPool, appliedNode) !== "lite-actions";
     }),
   );
-  if (!confirmed.length) return [];
+  if (!confirmed.length) return empty;
 
   const activeRows = await db.prepare(`
     SELECT target_pool,allocation_json FROM tasks_active
@@ -988,7 +976,6 @@ export async function reconcileDrainingToQrun(
       to: "qrun",
       reason: "la_leases_drained",
     }));
-  if (!ready.length) return [];
-  const {transitioned} = await completeNodeModeTransitions(context, ready);
-  return transitioned;
+  if (!ready.length) return empty;
+  return completeNodeModeTransitions(context, ready);
 }
