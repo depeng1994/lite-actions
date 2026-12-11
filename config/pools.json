@@ -125,143 +125,8 @@
       "night_start_hour": 22,
       "night_end_hour": 8
     },
-    "notes": "faster-rsi A5 private nodes (a5-271/272/274/277/278/281/282/284/285, a5-290..294, a5-299). Observe-only occupancy via host npu-collector; not scheduled by Lite Actions.",
+    "notes": "faster-rsi A5 private nodes (a5-290..294, a5-299). Observe-only occupancy via host npu-collector; not scheduled by Lite Actions.",
     "nodes": [
-      {
-        "host_id": "123.60.114.238:10271",
-        "ssh": "a5-271",
-        "host_ssh": "a5-271",
-        "node_ip": "176.176.3.11",
-        "network_interface": "enp34s0f1",
-        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
-        "allocation_groups": [
-          {
-            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
-            "verified": false
-          }
-        ],
-        "machine_fingerprint": "5fc80a9f4b065aefe5eccda2851979d136ba368294e7a2214fa7952a7bb70ebc"
-      },
-      {
-        "host_id": "123.60.114.238:10272",
-        "ssh": "a5-272",
-        "host_ssh": "a5-272",
-        "node_ip": "176.176.3.15",
-        "network_interface": "enp34s0f1",
-        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
-        "allocation_groups": [
-          {
-            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
-            "verified": false
-          }
-        ],
-        "machine_fingerprint": "c6057a3df3196cd5d31b4757906673053652c670593429ebc2b7eb444287920c"
-      },
-      {
-        "host_id": "123.60.114.238:10274",
-        "ssh": "a5-274",
-        "host_ssh": "a5-274",
-        "node_ip": "176.176.3.23",
-        "network_interface": "enp34s0f1",
-        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
-        "allocation_groups": [
-          {
-            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
-            "verified": false
-          }
-        ],
-        "machine_fingerprint": "50b8785357f08dab6662b68009dca41947a7436446ea73ca5a51bae5133fe92e"
-      },
-      {
-        "host_id": "123.60.114.238:10277",
-        "ssh": "a5-277",
-        "host_ssh": "a5-277",
-        "node_ip": "176.176.3.35",
-        "network_interface": "enp34s0f1",
-        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
-        "allocation_groups": [
-          {
-            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
-            "verified": false
-          }
-        ],
-        "machine_fingerprint": "51d115d222f855d980c96b7e253f7749bf3f13389fd79c753ce369540db06008"
-      },
-      {
-        "host_id": "123.60.114.238:10278",
-        "ssh": "a5-278",
-        "host_ssh": "a5-278",
-        "node_ip": "176.176.3.39",
-        "network_interface": "enp34s0f1",
-        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
-        "allocation_groups": [
-          {
-            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
-            "verified": false
-          }
-        ],
-        "machine_fingerprint": "48287cbadbbe9a6e89f7048211ec8f18708ee9962eb53bd34f50d588e4f37fb7"
-      },
-      {
-        "host_id": "123.60.114.238:10281",
-        "ssh": "a5-281",
-        "host_ssh": "a5-281",
-        "node_ip": "176.176.3.51",
-        "network_interface": "enp34s0f1",
-        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
-        "allocation_groups": [
-          {
-            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
-            "verified": false
-          }
-        ],
-        "machine_fingerprint": "6fb34178b51e807a078a9505ac217fbf7539ae3d62308b6085e1ce83fd6f9c08"
-      },
-      {
-        "host_id": "123.60.114.238:10282",
-        "ssh": "a5-282",
-        "host_ssh": "a5-282",
-        "node_ip": "176.176.3.55",
-        "network_interface": "enp34s0f1",
-        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
-        "allocation_groups": [
-          {
-            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
-            "verified": false
-          }
-        ],
-        "machine_fingerprint": "b1980f63e0190e338d75685b943efe5d642b1bf15750914a079b4abec5a7e531"
-      },
-      {
-        "host_id": "123.60.114.238:10284",
-        "ssh": "a5-284",
-        "host_ssh": "a5-284",
-        "node_ip": "176.176.3.63",
-        "network_interface": "enp34s0f1",
-        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
-        "allocation_groups": [
-          {
-            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
-            "verified": false
-          }
-        ],
-        "machine_fingerprint": "ecbd7165713ea0df9df34b77e503249ea8ed607388033dd130023fb9067737d4"
-      },
-      {
-        "host_id": "123.60.114.238:10285",
-        "ssh": "a5-285",
-        "host_ssh": "a5-285",
-        "node_ip": "176.176.3.67",
-        "network_interface": "enp34s0f1",
-        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
-        "allocation_groups": [
-          {
-            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
-            "verified": false
-          }
-        ],
-        "machine_fingerprint": "b418a6fa80872e816aec030e81c3654d2b566ff2ba3fd2d58ef49313e21b63f5"
-      },
       {
         "host_id": "123.60.114.238:10290",
         "ssh": "a5-290",
@@ -352,6 +217,302 @@
           }
         ],
         "machine_fingerprint": "529e51f8d246afd95d01f4758e0457d4fd50a10d43ff178d42bc73024beb1bcc"
+      }
+    ]
+  },
+  "a5_400g_blue": {
+    "type": "ascend-a5",
+    "owner": "blue",
+    "enabled": false,
+    "visibility": "authenticated",
+    "process_indexing": "card",
+    "qrun_only": true,
+    "qrun_policy": {
+      "day_timeout_min": 30,
+      "night_timeout_min": 120,
+      "night_start_hour": 22,
+      "night_end_hour": 8
+    },
+    "stage_root": "/var/lib/lite-actions/runs",
+    "stage_min_free_gb": 50,
+    "stage_retention_days": 3,
+    "runtime_env": {
+      "ASCEND_CACHE_PATH": "/local_cache/ascend",
+      "TUNE_BANK_PATH": "/local_cache/ascend_tune",
+      "TORCH_EXTENSIONS_DIR": "/local_cache/torch_ext",
+      "TORCHINDUCTOR_CACHE_DIR": "/local_cache/inductor",
+      "TRITON_CACHE_DIR": "/local_cache/triton",
+      "VLLM_CACHE_ROOT": "/local_cache/vllm",
+      "HF_HOME": "/local_cache/hf",
+      "XDG_CACHE_HOME": "/local_cache/xdg",
+      "PYTHONPYCACHEPREFIX": "/local_cache/pycache"
+    },
+    "notes": "A5 400G cluster (a5-271..a5-286, 10.200.0.(7+4N) over bond0). Nodes start in qrun mode and switch per node via scheduling mode draining.",
+    "nodes": [
+      {
+        "host_id": "123.60.114.238:10271",
+        "ssh": "a5-271",
+        "host_ssh": "a5-271",
+        "node_ip": "10.200.0.11",
+        "network_interface": "bond0",
+        "occupancy_policy": "wait",
+        "assets_group": "209",
+        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+        "allocation_groups": [
+          {
+            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
+            "verified": false
+          }
+        ],
+        "machine_fingerprint": "5fc80a9f4b065aefe5eccda2851979d136ba368294e7a2214fa7952a7bb70ebc"
+      },
+      {
+        "host_id": "123.60.114.238:10272",
+        "ssh": "a5-272",
+        "host_ssh": "a5-272",
+        "node_ip": "10.200.0.15",
+        "network_interface": "bond0",
+        "occupancy_policy": "wait",
+        "assets_group": "209",
+        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+        "allocation_groups": [
+          {
+            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
+            "verified": false
+          }
+        ],
+        "machine_fingerprint": "c6057a3df3196cd5d31b4757906673053652c670593429ebc2b7eb444287920c"
+      },
+      {
+        "host_id": "123.60.114.238:10273",
+        "ssh": "a5-273",
+        "host_ssh": "a5-273",
+        "node_ip": "10.200.0.19",
+        "network_interface": "bond0",
+        "occupancy_policy": "wait",
+        "assets_group": "209",
+        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+        "allocation_groups": [
+          {
+            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
+            "verified": false
+          }
+        ]
+      },
+      {
+        "host_id": "123.60.114.238:10274",
+        "ssh": "a5-274",
+        "host_ssh": "a5-274",
+        "node_ip": "10.200.0.23",
+        "network_interface": "bond0",
+        "occupancy_policy": "wait",
+        "assets_group": "209",
+        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+        "allocation_groups": [
+          {
+            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
+            "verified": false
+          }
+        ],
+        "machine_fingerprint": "50b8785357f08dab6662b68009dca41947a7436446ea73ca5a51bae5133fe92e"
+      },
+      {
+        "host_id": "123.60.114.238:10275",
+        "ssh": "a5-275",
+        "host_ssh": "a5-275",
+        "node_ip": "10.200.0.27",
+        "network_interface": "bond0",
+        "occupancy_policy": "wait",
+        "assets_group": "209",
+        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+        "allocation_groups": [
+          {
+            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
+            "verified": false
+          }
+        ]
+      },
+      {
+        "host_id": "123.60.114.238:10276",
+        "ssh": "a5-276",
+        "host_ssh": "a5-276",
+        "node_ip": "10.200.0.31",
+        "network_interface": "bond0",
+        "occupancy_policy": "wait",
+        "assets_group": "209",
+        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+        "allocation_groups": [
+          {
+            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
+            "verified": false
+          }
+        ]
+      },
+      {
+        "host_id": "123.60.114.238:10277",
+        "ssh": "a5-277",
+        "host_ssh": "a5-277",
+        "node_ip": "10.200.0.35",
+        "network_interface": "bond0",
+        "occupancy_policy": "wait",
+        "assets_group": "209",
+        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+        "allocation_groups": [
+          {
+            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
+            "verified": false
+          }
+        ],
+        "machine_fingerprint": "51d115d222f855d980c96b7e253f7749bf3f13389fd79c753ce369540db06008"
+      },
+      {
+        "host_id": "123.60.114.238:10278",
+        "ssh": "a5-278",
+        "host_ssh": "a5-278",
+        "node_ip": "10.200.0.39",
+        "network_interface": "bond0",
+        "occupancy_policy": "wait",
+        "assets_group": "209",
+        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+        "allocation_groups": [
+          {
+            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
+            "verified": false
+          }
+        ],
+        "machine_fingerprint": "48287cbadbbe9a6e89f7048211ec8f18708ee9962eb53bd34f50d588e4f37fb7"
+      },
+      {
+        "host_id": "123.60.114.238:10279",
+        "ssh": "a5-279",
+        "host_ssh": "a5-279",
+        "node_ip": "10.200.0.43",
+        "network_interface": "bond0",
+        "occupancy_policy": "wait",
+        "assets_group": "211",
+        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+        "allocation_groups": [
+          {
+            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
+            "verified": false
+          }
+        ]
+      },
+      {
+        "host_id": "123.60.114.238:10280",
+        "ssh": "a5-280",
+        "host_ssh": "a5-280",
+        "node_ip": "10.200.0.47",
+        "network_interface": "bond0",
+        "occupancy_policy": "wait",
+        "assets_group": "211",
+        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+        "allocation_groups": [
+          {
+            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
+            "verified": false
+          }
+        ]
+      },
+      {
+        "host_id": "123.60.114.238:10281",
+        "ssh": "a5-281",
+        "host_ssh": "a5-281",
+        "node_ip": "10.200.0.51",
+        "network_interface": "bond0",
+        "occupancy_policy": "wait",
+        "assets_group": "211",
+        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+        "allocation_groups": [
+          {
+            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
+            "verified": false
+          }
+        ],
+        "machine_fingerprint": "6fb34178b51e807a078a9505ac217fbf7539ae3d62308b6085e1ce83fd6f9c08"
+      },
+      {
+        "host_id": "123.60.114.238:10282",
+        "ssh": "a5-282",
+        "host_ssh": "a5-282",
+        "node_ip": "10.200.0.55",
+        "network_interface": "bond0",
+        "occupancy_policy": "wait",
+        "assets_group": "211",
+        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+        "allocation_groups": [
+          {
+            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
+            "verified": false
+          }
+        ],
+        "machine_fingerprint": "b1980f63e0190e338d75685b943efe5d642b1bf15750914a079b4abec5a7e531"
+      },
+      {
+        "host_id": "123.60.114.238:10283",
+        "ssh": "a5-283",
+        "host_ssh": "a5-283",
+        "node_ip": "10.200.0.59",
+        "network_interface": "bond0",
+        "occupancy_policy": "wait",
+        "assets_group": "211",
+        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+        "allocation_groups": [
+          {
+            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
+            "verified": false
+          }
+        ]
+      },
+      {
+        "host_id": "123.60.114.238:10284",
+        "ssh": "a5-284",
+        "host_ssh": "a5-284",
+        "node_ip": "10.200.0.63",
+        "network_interface": "bond0",
+        "occupancy_policy": "wait",
+        "assets_group": "211",
+        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+        "allocation_groups": [
+          {
+            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
+            "verified": false
+          }
+        ],
+        "machine_fingerprint": "ecbd7165713ea0df9df34b77e503249ea8ed607388033dd130023fb9067737d4"
+      },
+      {
+        "host_id": "123.60.114.238:10285",
+        "ssh": "a5-285",
+        "host_ssh": "a5-285",
+        "node_ip": "10.200.0.67",
+        "network_interface": "bond0",
+        "occupancy_policy": "wait",
+        "assets_group": "211",
+        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+        "allocation_groups": [
+          {
+            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
+            "verified": false
+          }
+        ],
+        "machine_fingerprint": "b418a6fa80872e816aec030e81c3654d2b566ff2ba3fd2d58ef49313e21b63f5"
+      },
+      {
+        "host_id": "123.60.114.238:10286",
+        "ssh": "a5-286",
+        "host_ssh": "a5-286",
+        "node_ip": "10.200.0.71",
+        "network_interface": "bond0",
+        "occupancy_policy": "wait",
+        "assets_group": "211",
+        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+        "allocation_groups": [
+          {
+            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
+            "verified": false
+          }
+        ]
       }
     ]
   }

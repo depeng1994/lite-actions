@@ -493,9 +493,11 @@ export function App() {
       notify(
         extraOp?.op === "SET_QRUN_ONLY"
           ? `qrun only 已${extraOp.qrun_only ? "开始" : "暂停"}（r${sync.revision}）`
-          : extraOp?.op === "SET_QRUN_POLICY"
-            ? `超时策略 r${sync.revision} 已发布`
-            : `配置 r${sync.revision} 已提交，等待 Worker 应用`,
+          : extraOp?.op === "SET_SCHEDULING_MODE"
+            ? `已发起调度模式切换至 ${extraOp.mode === "lite-actions" ? "Lite Actions" : "qrun"}（r${sync.revision}）`
+            : extraOp?.op === "SET_QRUN_POLICY"
+              ? `超时策略 r${sync.revision} 已发布`
+              : `配置 r${sync.revision} 已提交，等待 Worker 应用`,
       );
       const snapshot = await loadControlCenter(access);
       applySnapshot(snapshot);
@@ -599,11 +601,17 @@ export function App() {
       : `已向任务 ${task.task_name} 下发取消请求`;
   }, { closeModal: true });
 
+  const switchSchedulingMode = (target, nextMode) => publishConfig(
+    target,
+    nextMode === "lite-actions" ? "切换至 Lite Actions" : "切换至 qrun",
+    { operation: { op: "SET_SCHEDULING_MODE", scope: "node", pool: target.pool, host_id: target.node, mode: nextMode } },
+  );
+
   const viewProps = {
     nodes, clusterPools, clusterHistory, cases, cliTasks, timelineCases, config, queueVersion,
     history, historyLoading, historyLoaded: Boolean(historyPage), historyHasMore: Boolean(historyPage?.hasMore),
     historyTotal: historyPage?.historyTotal ?? 0, truncatedByCapacity, purgedNotice, loadMoreHistory,
-    rollbackCluster, saveClusterNote, toggleQrunOnly, canManage, access, open, go, audit, live: dataMode === "live",
+    rollbackCluster, saveClusterNote, toggleQrunOnly, switchSchedulingMode, canManage, access, open, go, audit, live: dataMode === "live",
   };
   const item = modal?.caseId && cases.find(({ id }) => id === modal.caseId);
   const run = modal?.runKey && runs.find((candidate) => workflowKey(candidate) === modal.runKey);

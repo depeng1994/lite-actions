@@ -32,6 +32,26 @@ _RESERVED_RUNTIME_ENV_KEYS = frozenset(
         "NODE_RANK",
     }
 )
+SCHEDULING_MODES = ("qrun", "draining_to_la", "lite-actions", "draining_to_qrun")
+
+
+def node_scheduling_mode(pool, node):
+    """Resolve effective node scheduling mode from generic pool/node fields."""
+    explicit = node.get("scheduling_mode")
+    if explicit is not None:
+        return explicit
+    pool_mode = pool.get("scheduling_mode")
+    if pool_mode is not None:
+        return pool_mode
+    if pool.get("observe_only"):
+        return "qrun"
+    qrun_only = node["qrun_only"] if "qrun_only" in node else pool.get("qrun_only")
+    return "qrun" if qrun_only is True else "lite-actions"
+
+
+def node_allows_lite_actions(pool, node):
+    """Return True only when the node is actively accepting Lite Actions tasks."""
+    return node_scheduling_mode(pool, node) == "lite-actions"
 
 
 def validate_stage_root(value, context="pool"):
@@ -100,6 +120,26 @@ def _validate_runtime_env(env, context):
             or any(ch in val for ch in ("\x00", "\n", "\r"))
         ):
             raise ValueError(f"invalid {context} runtime_env entry: {key}")
+
+
+def _validate_scope_fields(obj, context, *, observe_only=False):
+    if "qrun_policy" in obj:
+        _validate_qrun_policy(obj["qrun_policy"], context)
+    if "qrun_only" in obj and type(obj["qrun_only"]) is not bool:
+        raise ValueError(f"{context} qrun_only must be a boolean")
+    if "scheduling_mode" in obj:
+        mode = obj["scheduling_mode"]
+        if not isinstance(mode, str) or mode not in SCHEDULING_MODES:
+            raise ValueError(f"invalid {context} scheduling_mode")
+        if observe_only and mode != "qrun":
+            raise ValueError("observe_only pool cannot leave qrun scheduling_mode")
+    _validate_stage_fields(obj, context)
+    if "runtime_env" in obj:
+        _validate_runtime_env(obj["runtime_env"], context)
+    if "assets_group" in obj:
+        _validate_assets_group(obj["assets_group"], context)
+    if "agent_bin" in obj:
+        validate_agent_bin(obj["agent_bin"], context)
 
 
 def _has_rw_mount(mounts, target):
@@ -267,17 +307,9 @@ def validate_pools(pools, workers):
             "authenticated",
         }:
             raise ValueError("invalid pool visibility")
-        if "qrun_policy" in pool:
-            _validate_qrun_policy(pool["qrun_policy"], "pool")
-        if "qrun_only" in pool and type(pool["qrun_only"]) is not bool:
-            raise ValueError("qrun_only must be a boolean")
-        _validate_stage_fields(pool, "pool")
-        if "runtime_env" in pool:
-            _validate_runtime_env(pool["runtime_env"], "pool")
-        if "assets_group" in pool:
-            _validate_assets_group(pool["assets_group"], "pool")
-        if "agent_bin" in pool:
-            validate_agent_bin(pool["agent_bin"], "pool")
+        _validate_scope_fields(
+            pool, "pool", observe_only=bool(pool.get("observe_only"))
+        )
         if pool.get("owner") not in workers:
             raise ValueError("unknown pool owner")
         reclaim = pool.get("force_reclaim", False)
@@ -286,15 +318,9 @@ def validate_pools(pools, workers):
         for node in pool["nodes"]:
             if "paused" in node and node["paused"] is not True:
                 raise ValueError("paused must be true when specified")
-            if "qrun_policy" in node:
-                _validate_qrun_policy(node["qrun_policy"], "node")
-            if "qrun_only" in node and type(node["qrun_only"]) is not bool:
-                raise ValueError("node qrun_only must be a boolean")
-            _validate_stage_fields(node, "node")
-            if "assets_group" in node:
-                _validate_assets_group(node["assets_group"], "node")
-            if "agent_bin" in node:
-                validate_agent_bin(node["agent_bin"], "node")
+            _validate_scope_fields(
+                node, "node", observe_only=bool(pool.get("observe_only"))
+            )
             for group in node.get("allocation_groups", []):
                 if "paused" in group and group["paused"] is not True:
                     raise ValueError("paused must be true when specified")
