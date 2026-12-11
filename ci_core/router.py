@@ -16,8 +16,15 @@ from contextlib import ExitStack
 from copy import deepcopy
 from pathlib import Path
 
-from ci_core.config import PoolDefaultError, load_active_pools, runtime_case
+from ci_core.config import (
+    DEFAULT_NODE_CAPABILITIES,
+    PoolDefaultError,
+    allocation_assets_groups,
+    load_active_pools,
+    runtime_case,
+)
 from ci_core.contract import (
+    CLI_PROVIDER,
     LIFECYCLE_KINDS,
     PR_SMOKE_WORKFLOW,
     REPO,
@@ -27,6 +34,7 @@ from ci_core.contract import (
     parse_plan,
     parse_worker_identity,
 )
+from ci_core.control_tasks import TaskLaunchDeferred
 from ci_core.executor import ExternalNpuOccupancy, execute
 from ci_core.gitcode import RunChanged
 from ci_core.job_state import JobState, ordered_queued
@@ -34,6 +42,7 @@ from ci_core.permissions import DIAGNOSTIC_DIR_MODE, DIAGNOSTIC_FILE_MODE
 from ci_core.plan import verify_definition
 from ci_core.reporting import (
     body_for,
+    cli_result_payload,
     post,
     progress,
     progress_body,
@@ -70,7 +79,8 @@ def _is_pr_smoke(run):
 
 
 def task_key(run, item):
-    prefix = "gitcode:" if run.get("_ci_provider") == "gitcode" else ""
+    provider = run.get("_ci_provider", "github")
+    prefix = f"{provider}:" if provider != "github" else ""
     dispatch = f":{run['_ci_dispatch_id']}" if run.get("_ci_dispatch_id") else ""
     return f"{prefix}{run.get('_ci_repo', REPO)}:{run['id']}:{run.get('run_attempt', 1)}{dispatch}:{item['case_id']}"
 
@@ -95,7 +105,9 @@ def eligible_topologies(case, pools, *, include_paused=False):
         for allocation in options
         if all(
             case.get("kind", "train")
-            in inventory[n["host_id"]].get("capabilities", ["train", "npu_smoke"])
+            in inventory[n["host_id"]].get(
+                "capabilities", list(DEFAULT_NODE_CAPABILITIES)
+            )
             for n in allocation
         )
     ]
@@ -140,7 +152,7 @@ def queue_telemetry(worker, pools, records, quarantine):
     for key, record in ordered_queued(records):
         item = record["item"]
         pool, kind = item["target_pool"], item["kind"]
-        if kind not in {"train", "npu_smoke"}:
+        if kind not in {"train", "npu_smoke", "cli"}:
             continue
         queue = rows.setdefault((pool, kind), [])
         try:
@@ -172,10 +184,14 @@ TRAIN_QUEUE_TIMEOUT_SECONDS = 72 * 3600
 def queue_timeout(kind):
     return {
         "train": TRAIN_QUEUE_TIMEOUT_SECONDS,
+        "cli": TRAIN_QUEUE_TIMEOUT_SECONDS,
         "worker_probe": 3600,
         "test_worker_deploy": 3600,
         "test_worker_cleanup": 3600,
     }.get(kind)
+
+
+_UNSET = object()
 
 
 class Router:
@@ -234,6 +250,9 @@ class Router:
             self.root, worker
         )
         self.config_lock = threading.Lock()
+        task_client = getattr(self.client, "control_tasks", None) or self.client
+        if getattr(task_client, "owned_pools", _UNSET) is None:
+            task_client.owned_pools = self.owned_pool_names
         self.config_verification = None
         self.config_executor = None
         self.draining = set()
@@ -351,6 +370,13 @@ class Router:
     def _zone_name(instance):
         zone = getattr(instance, "zone", None)
         return zone if isinstance(zone, str) else instance.worker
+
+    def owned_pool_names(self) -> set[str]:
+        zone = Router._zone_name(self)
+        with self.config_lock:
+            return {
+                name for name, pool in self.pools.items() if pool.get("owner") == zone
+            }
 
     def control_view(self):
         from ci_core.idle_probe import group_id
@@ -618,9 +644,12 @@ class Router:
     def transition(self, key, phase, **fields):
         self.state.update(key, phase=phase, **fields)
         r = self.state.read()[key]
-        if Router._zone_name(self) == "yellow":
+        is_cli = r["run"].get("_ci_provider") == CLI_PROVIDER
+        if Router._zone_name(self) == "yellow" and not is_cli:
             if phase == "QUEUED":
                 self.maybe_ack(key, r)
+            return
+        if is_cli and phase not in {"STAGING", "RUNNING"}:
             return
         if r.get("last_sent_phase") == phase:
             return
@@ -641,8 +670,11 @@ class Router:
                     r["digest"],
                     phase,
                     r.get("progress_id"),
+                    allocation=r.get("allocation") if is_cli else None,
                 )
             self.state.update(key, progress_id=ident, last_sent_phase=phase)
+        except TaskLaunchDeferred:
+            raise
         except Exception:
             logging.warning("progress pending for %s", key)
 
@@ -680,7 +712,7 @@ class Router:
                 self.state.update(key, progress_id=ident, last_sent_phase="QUEUED")
                 return
             client = self.client_for(run)
-            if n:
+            if n and run.get("_ci_provider") != CLI_PROVIDER:
                 target = progress_body(run, item, r["digest"], "QUEUED")
                 matches = [
                     c
@@ -775,8 +807,32 @@ class Router:
         for admitted in self.state.admit([(key, record)]):
             self.transition(admitted, "QUEUED")
 
+    def _sync_cli_queue_priority(self, run):
+        raw_prio = (run.get("_ci_task") or {}).get("queue_priority")
+        if type(raw_prio) is not int:
+            return
+        task_id = str(run["id"])
+        for key, record in self.state.read().items():
+            if (
+                record.get("phase") == "QUEUED"
+                and record.get("run", {}).get("_ci_provider") == CLI_PROVIDER
+                and str(record.get("run", {}).get("id")) == task_id
+                and record.get("queue_rank") != raw_prio
+            ):
+                self.state.update(key, queue_rank=raw_prio)
+
     def _admit_plan(self, run, plan, *, generic_source=None):
-        owned = [c for c in plan["cases"] if c["worker"] == self.worker]
+        if run.get("_ci_provider") == CLI_PROVIDER:
+            task_worker = (run.get("_ci_task") or {}).get("worker")
+            if task_worker is not None and task_worker != self.worker:
+                return
+        owned_pools = self.owned_pool_names()
+        owned = [
+            c
+            for c in plan["cases"]
+            if c["worker"] == self.worker
+            and (c.get("kind") != "cli" or c.get("target_pool") in owned_pools)
+        ]
         if not owned or all(task_key(run, c) in self.state.read() for c in owned):
             return
         if generic_source is not None:
@@ -806,22 +862,33 @@ class Router:
                         "path": str(self.case_folder(key) / "pipeline.log"),
                     },
                 )
-                body_for(run, item, minimal, local_worker=self.worker)
-            entries.append(
-                (
-                    key,
-                    dict(
-                        phase="QUEUED",
-                        repo=run.get("_ci_repo", REPO),
-                        run=run,
-                        item=item,
-                        digest=plan["plan_digest"],
-                        defaults=plan["defaults"],
-                        queued_at=time.time(),
-                        use_instance_id=counts[item["test_id"]] > 1,
-                    ),
-                )
+                if run.get("_ci_provider") == CLI_PROVIDER:
+                    cli_payload = cli_result_payload(
+                        run, item, minimal, local_worker=self.worker
+                    )
+                    client = self.client_for(run)
+                    if hasattr(client, "_fit_report_budget"):
+                        client._fit_report_budget(
+                            f"/api/v1/worker/tasks/{run['id']}/report",
+                            dict(cli_payload),
+                        )
+                else:
+                    body_for(run, item, minimal, local_worker=self.worker)
+            entry_record = dict(
+                phase="QUEUED",
+                repo=run.get("_ci_repo", REPO),
+                run=run,
+                item=item,
+                digest=plan["plan_digest"],
+                defaults=plan["defaults"],
+                queued_at=time.time(),
+                use_instance_id=counts[item["test_id"]] > 1,
             )
+            if item.get("kind") == "cli":
+                raw_prio = (run.get("_ci_task") or {}).get("queue_priority")
+                if type(raw_prio) is int:
+                    entry_record["queue_rank"] = raw_prio
+            entries.append((key, entry_record))
         if (
             run.get("_ci_provider") == "gitcode"
             and run.get("_ci_pr_number")
@@ -859,6 +926,8 @@ class Router:
             if not owned or all(task_key(run, c) in self.state.read() for c in owned):
                 primary_pending = False
 
+        if run.get("_ci_provider") == CLI_PROVIDER:
+            self._sync_cli_queue_priority(run)
         if primary_pending:
             if getattr(self, "_broker_active", False) is True:
                 if not self.eligible(run):
@@ -880,7 +949,7 @@ class Router:
                     return
                 generic_source = None
                 if (
-                    run.get("_ci_provider") != "gitcode"
+                    run.get("_ci_provider") not in {"gitcode", CLI_PROVIDER}
                     and not _is_self_smoke(run)
                     and not _is_pr_smoke(run)
                 ):
@@ -1058,13 +1127,29 @@ class Router:
         diagnostic=None,
         allocation=None,
         published_by_broker=False,
+        cli_result=None,
     ):
         if getattr(self, "_coordinator_active", False) is True:
             self.coordinator.clear_production_waiter(key)
         r = self.state.read()[key]
         final_allocation = allocation if allocation is not None else r.get("allocation")
+        pool_name = r["item"].get("target_pool")
+        assets_groups = allocation_assets_groups(
+            final_allocation, self.pools.get(pool_name) if pool_name else None
+        )
         if published_by_broker:
-            result = report(r["run"], r["item"], r["digest"], status, rc, lines, clean)
+            result = report(
+                r["run"],
+                r["item"],
+                r["digest"],
+                status,
+                rc,
+                lines,
+                clean,
+                cli_result=cli_result,
+                assets_groups=assets_groups,
+                allocation=final_allocation,
+            )
             if locator is not None:
                 self.finalize_report(result, locator)
             self.state.update(
@@ -1128,7 +1213,18 @@ class Router:
                     raise ValueError
             except Exception:
                 status, rc, lines = "INFRA_ERROR", 125, ["INFRA_PUBLICATION_UNVERIFIED"]
-        result = report(r["run"], r["item"], r["digest"], status, rc, lines, clean)
+        result = report(
+            r["run"],
+            r["item"],
+            r["digest"],
+            status,
+            rc,
+            lines,
+            clean,
+            cli_result=cli_result,
+            assets_groups=assets_groups,
+            allocation=final_allocation,
+        )
         if self.deployment is not None:
             if locator is None:
                 path = self.case_folder(key) / "pipeline.log"
@@ -1306,62 +1402,64 @@ class Router:
                     locator=locator,
                 )
                 return
-            if "env_vars" in item:
-                raw_env = item["env_vars"]
-                if run.get("_ci_provider") == "gitcode":
-                    self.client_for(run).validate_current(run)
-            else:
-                with tempfile.TemporaryDirectory(prefix="lite-definition-") as tmp:
-                    source_repo = run.get("_ci_repo", REPO)
-                    archive = model_archive(
-                        run.get("_ci_execution_sha", run["head_sha"]),
-                        Path(tmp),
-                        source_repo=source_repo,
-                        provider=run.get("_ci_provider", "github"),
-                        fallback_repo=run.get("_ci_source_repo"),
-                        source_pr=(
-                            run["_ci_pr_number"]
-                            if run.get("_ci_source", {}).get("mode") == "merge_result"
-                            else None
-                        ),
-                    )
-                    definition = verify_definition(
-                        archive, item, r["defaults"], repo=source_repo
-                    )
-                if run.get("_ci_provider") == "gitcode":
-                    self.client_for(run).validate_current(run)
-                raw_env = definition["env_vars"]
-            from ci_core.registry import validate_case_environment
+            if item["kind"] != "cli":
+                if "env_vars" in item:
+                    raw_env = item["env_vars"]
+                    if run.get("_ci_provider") == "gitcode":
+                        self.client_for(run).validate_current(run)
+                else:
+                    with tempfile.TemporaryDirectory(prefix="lite-definition-") as tmp:
+                        source_repo = run.get("_ci_repo", REPO)
+                        archive = model_archive(
+                            run.get("_ci_execution_sha", run["head_sha"]),
+                            Path(tmp),
+                            source_repo=source_repo,
+                            provider=run.get("_ci_provider", "github"),
+                            fallback_repo=run.get("_ci_source_repo"),
+                            source_pr=(
+                                run["_ci_pr_number"]
+                                if run.get("_ci_source", {}).get("mode")
+                                == "merge_result"
+                                else None
+                            ),
+                        )
+                        definition = verify_definition(
+                            archive, item, r["defaults"], repo=source_repo
+                        )
+                    if run.get("_ci_provider") == "gitcode":
+                        self.client_for(run).validate_current(run)
+                    raw_env = definition["env_vars"]
+                from ci_core.registry import validate_case_environment
 
-            # The model selects values; only the deployment may authorize
-            # ASCEND_SET_ENV_PATH and any explicitly constrained keys.
-            rules = (
-                self.workers[getattr(self, "zone", self.worker)]
-                .get("case_environments", {})
-                .get(case["docker"], {})
-            )
-            raw_env = dict(raw_env)
-            keys = (
-                ("ASCEND_SET_ENV_PATH", "HF_ASSETS_PATH")
-                if item["kind"] == "train"
-                else ("ASCEND_SET_ENV_PATH",)
-            )
-            for name in keys:
-                allowed = rules.get(name)
-                if name not in raw_env and isinstance(allowed, list) and allowed:
-                    raw_env[name] = allowed[0]
-            environment = validate_case_environment(raw_env, kind=item["kind"])
-            approved_setup = rules.get("ASCEND_SET_ENV_PATH")
-            if type(approved_setup) is not list or (
-                environment.get("ASCEND_SET_ENV_PATH") not in approved_setup
-            ):
-                raise ValueError("MODEL_ENV_NOT_APPROVED")
-            if any(
-                k in rules and (type(rules[k]) is not list or v not in rules[k])
-                for k, v in environment.items()
-            ):
-                raise ValueError("MODEL_ENV_NOT_APPROVED")
-            case = {**case, "verified_env": environment}
+                # The model selects values; only the deployment may authorize
+                # ASCEND_SET_ENV_PATH and any explicitly constrained keys.
+                rules = (
+                    self.workers[getattr(self, "zone", self.worker)]
+                    .get("case_environments", {})
+                    .get(case["docker"], {})
+                )
+                raw_env = dict(raw_env)
+                keys = (
+                    ("ASCEND_SET_ENV_PATH", "HF_ASSETS_PATH")
+                    if item["kind"] == "train"
+                    else ("ASCEND_SET_ENV_PATH",)
+                )
+                for name in keys:
+                    allowed = rules.get(name)
+                    if name not in raw_env and isinstance(allowed, list) and allowed:
+                        raw_env[name] = allowed[0]
+                environment = validate_case_environment(raw_env, kind=item["kind"])
+                approved_setup = rules.get("ASCEND_SET_ENV_PATH")
+                if type(approved_setup) is not list or (
+                    environment.get("ASCEND_SET_ENV_PATH") not in approved_setup
+                ):
+                    raise ValueError("MODEL_ENV_NOT_APPROVED")
+                if any(
+                    k in rules and (type(rules[k]) is not list or v not in rules[k])
+                    for k, v in environment.items()
+                ):
+                    raise ValueError("MODEL_ENV_NOT_APPROVED")
+                case = {**case, "verified_env": environment}
             if run.get("_ci_source"):
                 case = {**case, "native_source": run["_ci_source"]}
             subrun = {
@@ -1399,16 +1497,20 @@ class Router:
                 launched = False
                 raise ExternalNpuOccupancy("New occupancy before rank dispatch")
             self.transition(key, "CLEANING")
-            from ci_core.reporting import case_passed
+            is_cli = item["kind"] == "cli"
+            if is_cli:
+                valid = True
+            else:
+                from ci_core.reporting import case_passed
 
-            valid = case_passed(execution.log, item["test_id"])
+                valid = case_passed(execution.log, item["test_id"])
             status = (
                 "CANCELLED"
                 if cancel.is_set() or execution.exit_code == 130
                 else "TIMED_OUT"
                 if execution.exit_code == 124
                 else "INFRA_ERROR"
-                if not execution.release_verified
+                if (is_cli and execution.infra_error) or not execution.release_verified
                 else "PASS"
                 if execution.exit_code == 0 and valid
                 else "FAIL"
@@ -1421,6 +1523,17 @@ class Router:
                 execution.release_verified,
                 locator=execution.locator,
                 diagnostic=execution.diagnostic,
+                cli_result=execution.cli_result,
+            )
+        except TaskLaunchDeferred as exc:
+            if not launched:
+                return {"defer_until": time.time() + exc.retry_after}
+            self.finish(
+                key,
+                "INFRA_ERROR",
+                125,
+                [f"Control Center conflict after launch: {exc.reason}"],
+                False,
             )
         except ExternalNpuOccupancy:
             if launched:
@@ -1470,17 +1583,27 @@ class Router:
                         self.finish(key, "CANCELLED", 130, ["Cancelled before launch"])
                     else:
                         current = self.state.read()[key]
+                        extra = (
+                            {
+                                "defer_until": retry["defer_until"],
+                                "last_sent_phase": None,
+                            }
+                            if "defer_until" in retry
+                            else {
+                                "unavailable": [
+                                    row
+                                    for row in current.get("unavailable", [])
+                                    if row["until"] > time.time()
+                                ]
+                                + [retry]
+                            }
+                        )
                         self.state.update(
                             key,
                             phase="QUEUED",
                             allocation=[],
                             quarantined=False,
-                            unavailable=[
-                                row
-                                for row in current.get("unavailable", [])
-                                if row["until"] > time.time()
-                            ]
-                            + [retry],
+                            **extra,
                         )
                 del self.active[key]
                 self.preflight.pop(key, None)
@@ -1510,6 +1633,8 @@ class Router:
                     blocked_pools.add(queue)
                 continue
             if key in self.active:
+                continue
+            if r.get("defer_until", 0) > time.time():
                 continue
             if queue in blocked_pools:
                 continue
@@ -1758,6 +1883,7 @@ class Router:
                     )
             elif (
                 Router._zone_name(self) == "yellow"
+                and run.get("_ci_provider") != CLI_PROVIDER
                 and not r.get("progress_id")
                 and (
                     r["item"]["kind"] != "worker_probe"

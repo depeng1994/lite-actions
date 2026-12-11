@@ -5,6 +5,7 @@ import hashlib
 import http.client
 import json
 import threading
+import time
 import unittest
 import urllib.request
 from collections import Counter
@@ -12,12 +13,14 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
-from ci_core.control_client import ControlClient, task_descriptor
+from ci_core.contract import CLI_PROVIDER
+from ci_core.control_client import TARGET_BYTES, ControlClient, task_descriptor
+from ci_core.control_tasks import ControlCenterTaskClient
 from ci_core.egress_policy import Egress, estimate_http1_request_bytes
 from ci_core.gitcode import GitCodeClient
 from ci_core.github import GitHubClient, ReleaseLogs
 from ci_core.logs import BLUE_BYTES
-from ci_core.reporting import body_for, progress, report
+from ci_core.reporting import body_for, cli_result_payload, progress, report
 from tests import test_control_client as control_tests
 from tests.test_control_client import record
 from tests.test_egress_client_headers import _WireCapture
@@ -25,7 +28,9 @@ from tests.test_egress_client_headers import _WireCapture
 ROOT = Path(__file__).resolve().parents[1]
 WRITES = {"POST", "PUT", "PATCH"}
 UPLOAD_CALLSITE_REGISTRY = {
-    "ci_core/control_client.py:ControlClient._request:Request",
+    "ci_core/control_client.py:ControlTransport._request:Request",
+    "ci_core/control_tasks.py:ControlCenterTaskClient.send_progress:request",
+    "ci_core/control_tasks.py:ControlCenterTaskClient.send_result:request",
     "ci_core/github.py:GitHubClient.request:Request",
     "ci_core/github.py:GitHubClient.send_result:request",
     "ci_core/github.py:ReleaseLogs.api_call:Request",
@@ -455,4 +460,87 @@ class UploadTests(unittest.TestCase):
         self.assertEqual(
             [(tag, body_bytes) for tag, _, _, body_bytes in wire.records],
             [("blue:release_asset", BLUE_BYTES)],
+        )
+
+    def test_cli_report_and_tf_telemetry_stay_under_2000_wire_bytes(self):
+        wire = self.intercept(lambda request: {"ok": True})
+        wire.bound = 1999
+        wire.tag = "yellow:cli_report"
+        worst_host = "a" * 67 + ".example.test"
+        worst_task_id = "20261211-093015-" + ("u" * 112)
+        cfg = self.fixture.cfg | {"control_center": {"url": f"https://{worst_host}"}}
+        policy = Egress("yellow", cfg, clock=lambda: 1000)
+        client = ControlCenterTaskClient("yellow", cfg, "T" * 64, policy=policy)
+        run = {
+            "_ci_provider": CLI_PROVIDER,
+            "_ci_repo": "a00888888/vllm-ascend",
+            "id": worst_task_id,
+            "run_attempt": 1,
+            "head_sha": "a" * 40,
+            "path": CLI_PROVIDER,
+        }
+        item = record()["item"] | {
+            "test_id": "cli_task",
+            "kind": "cli",
+            "worker": "yellow",
+            "target_pool": "pool_yellow",
+            "docker": None,
+            "cli": {"version_id": "a" * 64},
+        }
+        alloc = [
+            {"host_id": "192.0.2.10:22", "devices": list(range(8))},
+            {"host_id": "192.0.2.11:22", "devices": list(range(8))},
+        ]
+        res = report(
+            run,
+            item,
+            "b" * 64,
+            "INFRA_ERROR",
+            125,
+            [f"line-{i:02d}-" + ("x" * 170) for i in range(20)],
+            True,
+            cli_result={
+                "version_id": "a" * 64,
+                "exit_codes": {"0": 0, "1": 1},
+                "result_dir": f"/mnt/share/lite-actions/results/a00888888/{worst_task_id}/",
+                "timings": {"submit_ms": 450, "stage_a_ms": 1200, "stage_b_ms": 3400},
+            },
+            assets_groups={"192.0.2.10:22": "209", "192.0.2.11:22": "211"},
+            allocation=alloc,
+        )
+        client.send_result(
+            worst_task_id, cli_result_payload(run, item, res, local_worker="yellow")
+        )
+        self.assertEqual(len(wire.records), 1)
+        self.assertLess(wire.records[0][2], 2000)
+        control = ControlClient(
+            "yellow",
+            cfg,
+            "T" * 64,
+            policy,
+            threading.Event(),
+            lambda: {"records": {}, "devices": [], "queues": {}},
+        )
+        now = int(time.time())
+        control._capture(
+            {
+                "k1": {
+                    "phase": "PENDING_REPORT",
+                    "run": run,
+                    "item": item,
+                    "allocation": alloc,
+                    "queued_at": now - 10,
+                    "phase_timestamps": {"QUEUED": now - 10, "FINISHED": now},
+                    "report": res,
+                }
+            }
+        )
+        tf = next(e for e in control.outbox.view()["events"] if e.get("t") == "TF")
+        self.assertNotIn("ecs", tf)
+        self.assertNotIn("tms", tf)
+        self.assertLess(
+            estimate_http1_request_bytes(
+                control._request("events", {"w": "yellow", "i": "abcd1234", "ev": [tf]})
+            ),
+            TARGET_BYTES,
         )

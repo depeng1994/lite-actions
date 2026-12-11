@@ -166,6 +166,9 @@ def task_descriptor(key, record, *, reporter_id=None):
         "tm": record.get("phase_timestamps", {}),
         "reliable": int(bool(record.get("phase_timestamps", {}).get("QUEUED"))),
     }
+    cli_meta = item.get("cli") if isinstance(item.get("cli"), dict) else None
+    if cli_meta and cli_meta.get("version_id"):
+        result["vid"] = _bounded(cli_meta["version_id"], 32)
     compact = {name: value for name, value in result.items() if value is not None}
     # Under worst-case identity lengths + 80-char origin + 64-char Bearer token,
     # trim optional display fields dynamically so one TU / snapshot task item
@@ -242,8 +245,10 @@ class ControlOutbox:
         self.change(advance)
 
 
-class ControlClient:
-    def __init__(self, worker, cfg, token, policy, wake, view, *, clock=time.monotonic):
+class ControlTransport:
+    """Shared Control Center HTTPS/proxy/egress transport."""
+
+    def __init__(self, worker, cfg, token, policy, *, extra_headers=None):
         if not re.fullmatch(r"[!-~]{16,64}", token or ""):
             raise ValueError("INVALID_CONTROL_MACHINE_TOKEN")
         self.worker = worker
@@ -253,7 +258,7 @@ class ControlClient:
             if "proxy" in cfg["control_center"]
             else None
         )
-        self.outbox = ControlOutbox(cfg["state_dir"])
+        self.policy = policy
         self.headers = {
             "Authorization": "Bearer " + token,
             "Content-Type": "application/json",
@@ -261,33 +266,22 @@ class ControlClient:
             # fingerprint. Keep the client identity explicit for the
             # production worker transport.
             "User-Agent": "lite-actions-control-client/1.0",
+            **(extra_headers or {}),
         }
-        self.policy = policy
-        self.wake = wake
-        self.view = view
-        self.clock = clock
-        self.stop = threading.Event()
-        self.next_heartbeat = 0
-        self.need_snapshot = True
-        self.rebase_before = None
-        self._test_reporters = {}
-        self._test_lock = threading.Lock()
-        self.thread = threading.Thread(
-            target=self.run, name="control-center", daemon=True
-        )
 
-    def _request(self, route, payload=None):
+    def _request(self, route, payload=None, *, method=None):
+        path = route if route.startswith("/") else "/api/v1/worker/" + route
         return urllib.request.Request(
-            self.origin + "/api/v1/worker/" + route,
+            self.origin + path,
             data=None if payload is None else _encode(payload),
             headers=self.headers,
-            method="GET" if payload is None else "POST",
+            method=method or ("GET" if payload is None else "POST"),
         )
 
-    def _send(self, route, payload=None):
-        request = self.policy.before(
-            self._request(route, payload), repo="", provider="control"
-        )
+    def _send(self, route, payload=None, *, method=None, timeout=5, unique_keys=False):
+        request = self._request(route, payload, method=method)
+        if self.policy is not None:
+            request = self.policy.before(request, repo="", provider="control")
         # Keep environment proxies disabled by default. A proxy is used only
         # when explicitly present in the root-owned deployment configuration.
         proxy_handlers = {"https": self.proxy} if self.proxy is not None else {}
@@ -300,11 +294,35 @@ class ControlClient:
                 )
             )
         opener = urllib.request.build_opener(*handlers)
-        with opener.open(request, timeout=5) as response:
+        with opener.open(request, timeout=timeout) as response:
             data = response.read(RESPONSE_LIMIT + 1)
         if len(data) > RESPONSE_LIMIT:
             raise ValueError("CONTROL_RESPONSE_TOO_LARGE")
+        if not data:
+            return None
+        if unique_keys:
+            from ci_core.registry import _unique
+
+            return json.loads(data, object_pairs_hook=_unique)
         return json.loads(data)
+
+
+class ControlClient(ControlTransport):
+    def __init__(self, worker, cfg, token, policy, wake, view, *, clock=time.monotonic):
+        super().__init__(worker, cfg, token, policy)
+        self.outbox = ControlOutbox(cfg["state_dir"])
+        self.wake = wake
+        self.view = view
+        self.clock = clock
+        self.stop = threading.Event()
+        self.next_heartbeat = 0
+        self.need_snapshot = True
+        self.rebase_before = None
+        self._test_reporters = {}
+        self._test_lock = threading.Lock()
+        self.thread = threading.Thread(
+            target=self.run, name="control-center", daemon=True
+        )
 
     def packets(self, route, items, packet, *, max_items=100, budget=TARGET_BYTES):
         # Pack using conservative headers and the actual UTF-8 serialization.
@@ -432,18 +450,33 @@ class ControlClient:
             if phase in TERMINAL:
                 if alloc != current.get("allocation", []):
                     events.extend(self._lease_parts(base, tid, now, alloc))
-                events.append(
-                    {
-                        "t": "TF",
-                        "tid": tid,
-                        "ts": finished or now,
-                        "tm": task["tm"],
-                        "st": report.get("status", "INFRA_ERROR"),
-                        "ec": report.get("exit_code"),
-                        "cv": int(bool(report.get("cleanup_verified"))),
-                        "qu": int(bool(record.get("quarantined"))),
-                    }
-                )
+                tf_event = {
+                    "t": "TF",
+                    "tid": tid,
+                    "ts": finished or now,
+                    "tm": task["tm"],
+                    "st": report.get("status", "INFRA_ERROR"),
+                    "ec": report.get("exit_code"),
+                    "cv": int(bool(report.get("cleanup_verified"))),
+                    "qu": int(bool(record.get("quarantined"))),
+                }
+                if report.get("version_id"):
+                    tf_event["vid"] = _bounded(report["version_id"], 64)
+                if report.get("assets_group"):
+                    tf_event["ag"] = _bounded(report["assets_group"], 32)
+                if report.get("result_dir"):
+                    tf_event["rd"] = _bounded(report["result_dir"], 160)
+                    probe = {**base, "ev": [{**tf_event, "s": 999999999999}]}
+                    overflow = estimate_http1_request_bytes(
+                        self._request("events", probe)
+                    ) - (TARGET_BYTES - 1)
+                    if overflow > 0:
+                        trimmed = max(0, len(tf_event["rd"].encode()) - overflow)
+                        if trimmed > 0:
+                            tf_event["rd"] = _bounded(tf_event["rd"], trimmed)
+                        else:
+                            tf_event.pop("rd", None)
+                events.append(tf_event)
             elif phase != current.get("phase") or task["tm"] != current.get("times"):
                 events.append(
                     {

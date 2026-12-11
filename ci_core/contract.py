@@ -77,9 +77,31 @@ TARGET_TEST_SUFFIX = re.compile(r"^id([0-9]{1,20})a([0-9]{1,4})\Z")
 SHA40 = re.compile(r"^[0-9a-f]{40}\Z")
 TEST = re.compile(r"[a-z][a-z0-9_]{0,79}\Z")
 LIFECYCLE_KINDS = frozenset({"test_worker_deploy", "test_worker_cleanup"})
+CLI_PROVIDER = "lite-cli"
+
+
+def is_valid_cli_repo(repo) -> bool:
+    return isinstance(repo, str) and bool(REPOSITORY.fullmatch(repo))
+
+
+CLI_IMAGE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,440}@sha256:[0-9a-f]{64}\Z")
+CLI_GIT_REF = re.compile(r"^refs/runs/[A-Za-z0-9][A-Za-z0-9._/-]{0,127}\Z")
+CLI_VERSION_ID = re.compile(r"^[0-9a-f]{12,64}\Z")
+CLI_ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
+CLI_USER = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
+CLI_TASK_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
+CLI_BASE_IMAGE_ID = re.compile(r"^(?:sha256:)?[0-9a-f]{12,64}\Z")
+CLI_FORBIDDEN_ENV_KEYS = frozenset({"BASH_ENV", "ENV", "SHELLOPTS", "IFS"})
+CLI_MAX_NODES = 16
+CLI_MAX_GPUS_PER_NODE = 16
+CLI_MAX_TIMEOUT_MINUTES = 240
+CLI_MAX_ENV_KEYS = 128
+CLI_MAX_CMD_LEN = 4096
+CLI_MAX_ENV_VAL_LEN = 4096
 KINDS = {
     "train",
     "npu_smoke",
+    "cli",
     "worker_probe",
     "test_worker_deploy",
     "test_worker_cleanup",
@@ -105,7 +127,7 @@ CASE_KEYS = {
     "docker",
     "execution_timeout_seconds",
 }
-OPTIONAL_CASE_KEYS = {"env_vars", "lifecycle"}
+OPTIONAL_CASE_KEYS = {"env_vars", "lifecycle", "cli"}
 
 
 def parse_worker_identity(worker_id: object) -> dict:
@@ -225,6 +247,156 @@ def validate_lifecycle_payload(kind, lifecycle, *, worker, run=None):
     return dict(lifecycle)
 
 
+def _validate_cli_env_map(raw, *, context="env"):
+    if not isinstance(raw, dict) or len(raw) > CLI_MAX_ENV_KEYS:
+        raise ValueError(f"invalid cli {context}")
+    cleaned = {}
+    for key, value in raw.items():
+        if (
+            not isinstance(key, str)
+            or not CLI_ENV_KEY.fullmatch(key)
+            or key.startswith("BASH_FUNC_")
+            or key in CLI_FORBIDDEN_ENV_KEYS
+        ):
+            raise ValueError(f"invalid cli {context} key")
+        if (
+            not isinstance(value, str)
+            or len(value) > CLI_MAX_ENV_VAL_LEN
+            or any(ord(c) < 32 or ord(c) == 127 for c in value)
+            or "$(" in value
+            or "`" in value
+        ):
+            raise ValueError(f"invalid cli {context} value")
+        cleaned[key] = value
+    return cleaned
+
+
+def validate_cli_payload(cli, *, nodes, ngpu, timeout_seconds, run=None):
+    if not isinstance(cli, dict):
+        raise ValueError("invalid cli payload")
+    required = {
+        "image_ref",
+        "gitea_repo",
+        "git_ref",
+        "git_commit",
+        "nnodes",
+        "ngpus_per_node",
+        "commands",
+        "env",
+        "timeout_minute",
+        "version_id",
+    }
+    optional = {"node_env", "task_id", "user", "uid", "base_image_id", "submit_ms"}
+    if not required <= set(cli) or set(cli) - required - optional:
+        raise ValueError("invalid cli payload fields")
+    image_ref = cli["image_ref"]
+    if (
+        not isinstance(image_ref, str)
+        or len(image_ref) > 512
+        or ".." in image_ref
+        or "//" in image_ref
+        or not CLI_IMAGE_REF.fullmatch(image_ref)
+    ):
+        raise ValueError("invalid cli image_ref")
+    gitea_repo = cli["gitea_repo"]
+    if not is_valid_cli_repo(gitea_repo):
+        raise ValueError("invalid cli gitea_repo")
+    git_ref = cli["git_ref"]
+    if (
+        not isinstance(git_ref, str)
+        or ".." in git_ref
+        or "//" in git_ref
+        or git_ref.endswith(("/", "."))
+        or not CLI_GIT_REF.fullmatch(git_ref)
+    ):
+        raise ValueError("invalid cli git_ref")
+    git_commit = cli["git_commit"]
+    if not isinstance(git_commit, str) or not SHA40.fullmatch(git_commit):
+        raise ValueError("invalid cli git_commit")
+    if run is not None and run.get("head_sha") and git_commit != run["head_sha"]:
+        raise ValueError("cli git_commit mismatch")
+    nnodes = cli["nnodes"]
+    ngpus = cli["ngpus_per_node"]
+    if (
+        type(nnodes) is not int
+        or type(ngpus) is not int
+        or not 1 <= nnodes <= CLI_MAX_NODES
+        or not 1 <= ngpus <= CLI_MAX_GPUS_PER_NODE
+        or nnodes != nodes
+        or ngpus != ngpu
+    ):
+        raise ValueError("invalid cli resource shape")
+    timeout_minute = cli["timeout_minute"]
+    if (
+        type(timeout_minute) is not int
+        or not 1 <= timeout_minute <= CLI_MAX_TIMEOUT_MINUTES
+        or timeout_minute * 60 != timeout_seconds
+    ):
+        raise ValueError("invalid cli timeout_minute")
+    version_id = cli["version_id"]
+    if not isinstance(version_id, str) or not CLI_VERSION_ID.fullmatch(version_id):
+        raise ValueError("invalid cli version_id")
+    expected_ranks = {str(rank) for rank in range(nnodes)}
+    commands = cli["commands"]
+    if not isinstance(commands, dict) or set(commands) != expected_ranks:
+        raise ValueError("invalid cli rank commands")
+    clean_commands = {}
+    for rank, cmd in commands.items():
+        if (
+            not isinstance(rank, str)
+            or not isinstance(cmd, str)
+            or not cmd.strip()
+            or len(cmd) > CLI_MAX_CMD_LEN
+            or any(ord(c) < 32 or ord(c) == 127 for c in cmd)
+        ):
+            raise ValueError("invalid cli command")
+        clean_commands[rank] = cmd
+    clean_env = _validate_cli_env_map(cli["env"], context="env")
+    result = {
+        "image_ref": image_ref,
+        "gitea_repo": gitea_repo,
+        "git_ref": git_ref,
+        "git_commit": git_commit,
+        "nnodes": nnodes,
+        "ngpus_per_node": ngpus,
+        "commands": clean_commands,
+        "env": clean_env,
+        "timeout_minute": timeout_minute,
+        "version_id": version_id,
+    }
+    if "node_env" in cli:
+        node_env = cli["node_env"]
+        if not isinstance(node_env, dict) or set(node_env) - expected_ranks:
+            raise ValueError("invalid cli node_env ranks")
+        result["node_env"] = {
+            rank: _validate_cli_env_map(values, context="node_env")
+            for rank, values in node_env.items()
+        }
+    for field, pattern in (
+        ("task_id", CLI_TASK_ID),
+        ("user", CLI_USER),
+        ("base_image_id", CLI_BASE_IMAGE_ID),
+    ):
+        if field in cli:
+            value = cli[field]
+            if not isinstance(value, str) or not pattern.fullmatch(value):
+                raise ValueError(f"invalid cli {field}")
+            if field == "task_id" and run is not None and value != str(run["id"]):
+                raise ValueError("cli task_id mismatch")
+            result[field] = value
+    if "uid" in cli:
+        uid = cli["uid"]
+        if type(uid) is not int or not 0 < uid < 2**31:
+            raise ValueError("invalid cli uid")
+        result["uid"] = uid
+    if "submit_ms" in cli:
+        submit_ms = cli["submit_ms"]
+        if type(submit_ms) not in (int, float) or not 0 <= submit_ms <= 3600000:
+            raise ValueError("invalid cli submit_ms")
+        result["submit_ms"] = submit_ms
+    return result
+
+
 def digest(plan):
     return hashlib.sha256(
         json.dumps(
@@ -233,7 +405,7 @@ def digest(plan):
     ).hexdigest()
 
 
-def normalize(test, defaults, order):
+def normalize(test, defaults, order, *, run=None):
     override = getattr(test, "ci_overrides", None) or {}
     if not isinstance(override, dict) or set(override) - {
         "worker",
@@ -278,6 +450,24 @@ def normalize(test, defaults, order):
             raise ValueError("probe cannot request resources")
         pool = docker = None
         nodes = ngpu = 0
+    elif kind == "cli":
+        pool = config.get("target_pool")
+        raw_docker = config.get("docker")
+        if not isinstance(pool, str) or not re.fullmatch(
+            r"[a-z][a-z0-9_-]{0,63}", pool
+        ):
+            raise ValueError("invalid pool")
+        if raw_docker not in (None, ""):
+            raise ValueError("cli cases do not use bound docker environments")
+        docker = None
+        nodes, ngpu = test.nnodes, test.ngpu
+        if (
+            type(nodes) is not int
+            or type(ngpu) is not int
+            or not 1 <= nodes <= CLI_MAX_NODES
+            or not 1 <= ngpu <= CLI_MAX_GPUS_PER_NODE
+        ):
+            raise ValueError("invalid topology")
     else:
         pool, docker = config.get("target_pool"), config.get("docker")
         if not isinstance(pool, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", pool):
@@ -321,10 +511,20 @@ def normalize(test, defaults, order):
         case["lifecycle"] = validate_lifecycle_payload(
             kind, getattr(test, "lifecycle", None), worker=worker
         )
+    if kind == "cli":
+        case["cli"] = validate_cli_payload(
+            getattr(test, "cli", None),
+            nodes=nodes,
+            ngpu=ngpu,
+            timeout_seconds=timeout,
+            run=run,
+        )
     raw_env = getattr(test, "env_vars", None)
     if raw_env is not None:
         if kind == "worker_probe":
             raise ValueError("probe cannot define environment")
+        if kind == "cli":
+            raise ValueError("cli cannot define environment")
         from ci_core.registry import validate_case_environment
 
         case["env_vars"] = validate_case_environment(
@@ -368,8 +568,13 @@ def plan_sha(run):
 
 
 def parse_plan(plan, run, workflow, *, repo=REPO):
-    gitcode = run.get("_ci_provider") == "gitcode"
-    if repo not in (
+    provider = run.get("_ci_provider", "github")
+    gitcode = provider == "gitcode"
+    cli_provider = provider == CLI_PROVIDER
+    if cli_provider:
+        if not is_valid_cli_repo(repo):
+            raise ValueError("unsupported plan repository")
+    elif repo not in (
         trusted_gitcode_repositories() if gitcode else trusted_repositories()
     ):
         raise ValueError("unsupported plan repository")
@@ -387,8 +592,8 @@ def parse_plan(plan, run, workflow, *, repo=REPO):
         raise ValueError("invalid plan structure")
     run_id = plan["run_id"]
     valid_run_id = (
-        isinstance(run_id, str) and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", run_id))
-        if gitcode
+        isinstance(run_id, str) and bool(CLI_TASK_ID.fullmatch(run_id))
+        if (gitcode or cli_provider)
         else type(run_id) is int and run_id > 0
     )
     if (
@@ -454,12 +659,20 @@ def parse_plan(plan, run, workflow, *, repo=REPO):
         extra = {"env_vars": c["env_vars"]} if "env_vars" in c else {}
         if "lifecycle" in c:
             extra["lifecycle"] = c["lifecycle"]
+        if "cli" in c:
+            extra["cli"] = c["cli"]
         if c["kind"] in LIFECYCLE_KINDS:
             if repo != SELF_REPO or workflow != PR_SMOKE_WORKFLOW:
                 raise ValueError("lifecycle requests are restricted to PR smoke")
             validate_lifecycle_payload(
                 c["kind"], c.get("lifecycle"), worker=c["worker"], run=run
             )
+        elif c["kind"] == "cli":
+            pass
+        elif cli_provider:
+            raise ValueError("lite-cli plans may only contain cli cases")
+        elif "cli" in c:
+            raise ValueError("cli payload is only allowed for cli cases")
         expected = normalize(
             SimpleNamespace(
                 test_name=c["test_id"],
@@ -481,7 +694,10 @@ def parse_plan(plan, run, workflow, *, repo=REPO):
             ),
             defaults,
             i,
+            run=run,
         )
+        if c["kind"] == "cli" and expected["cli"]["gitea_repo"] != repo:
+            raise ValueError("cli repository mismatch")
         if expected != c:
             raise ValueError("noncanonical case")
     return items
