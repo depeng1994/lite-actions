@@ -14,15 +14,31 @@ export function workerRoutes(router: Router) {
     if (input.w !== context.workerId) throw new HttpError(403, "WORKER_MISMATCH");
     const instance = string(input.i, "instance", 8, /^[a-f0-9]{8}$/);
     const sha = string(input.sha ?? "", "code sha", 40, /^[a-f0-9]{0,40}$/);
+    const rev = integer(input.rev, "revision");
+    const activeCount = integer(input.act, "active count", 0, 100000);
     const {DB: db} = context.env;
     const now = context.now;
+    const dbActiveCount = await db.prepare(`
+      SELECT COUNT(*) AS n FROM tasks_active
+      WHERE worker_id=? AND COALESCE(reporter_id,worker_id)=?
+        AND phase IN ('RESERVED','STAGING','RUNNING','CLEANING')
+    `).bind(context.workerId, context.workerId).first<number>("n") ?? 0;
+    const stateSyncedRev = activeCount <= dbActiveCount ? rev : 0;
     const stats = await db.prepare(`
-      INSERT INTO workers(worker_id,instance_id,applied_rev,code_sha,health_ok,active_count,queued_count,
+      INSERT INTO workers(worker_id,instance_id,applied_rev,state_synced_rev,code_sha,health_ok,active_count,queued_count,
         last_heartbeat_at,last_idle_probe_at,last_visibility_probe_at,last_egress_used,updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(worker_id) DO UPDATE SET
         need_snapshot=CASE WHEN workers.instance_id<>excluded.instance_id THEN 1 ELSE workers.need_snapshot END,
-        instance_id=excluded.instance_id,applied_rev=excluded.applied_rev,code_sha=excluded.code_sha,
+        instance_id=excluded.instance_id,applied_rev=excluded.applied_rev,
+        state_synced_rev=CASE
+          WHEN excluded.state_synced_rev>0 THEN
+            CASE WHEN workers.instance_id<>excluded.instance_id THEN excluded.state_synced_rev
+              ELSE MAX(workers.state_synced_rev,excluded.state_synced_rev) END
+          WHEN workers.instance_id<>excluded.instance_id THEN 0
+          ELSE workers.state_synced_rev
+        END,
+        code_sha=excluded.code_sha,
         health_ok=excluded.health_ok,active_count=excluded.active_count,queued_count=excluded.queued_count,
         last_heartbeat_at=excluded.last_heartbeat_at,last_idle_probe_at=excluded.last_idle_probe_at,
         last_visibility_probe_at=CASE WHEN excluded.last_visibility_probe_at>COALESCE(workers.last_visibility_probe_at,-1)
@@ -31,8 +47,8 @@ export function workerRoutes(router: Router) {
       RETURNING need_snapshot,
         (SELECT COUNT(*) FROM commands WHERE worker_id=workers.worker_id AND status='PENDING') AS pending_commands,
         COALESCE((SELECT MAX(revision) FROM pools_configs),0) AS latest_revision
-    `).bind(context.workerId, instance, integer(input.rev, "revision"), sha, integer(input.ok, "health", 0, 1),
-      integer(input.act, "active count", 0, 100000), integer(input.q, "queued count", 0, 100000),
+    `).bind(context.workerId, instance, rev, stateSyncedRev, sha, integer(input.ok, "health", 0, 1),
+      activeCount, integer(input.q, "queued count", 0, 100000),
       now, input.idle_ts == null ? null : Math.min(now, integer(input.idle_ts, "last idle probe")),
       input.probe_ts == null ? null : Math.min(now, integer(input.probe_ts, "last visibility probe")),
       integer(input.eu ?? 0, "egress used"), now).first<{need_snapshot: number; pending_commands: number; latest_revision: number}>();
@@ -104,9 +120,6 @@ export function workerRoutes(router: Router) {
         END) WHERE op_id=?`).bind(command.op_id, command.op_id, command.op_id, command.op_id, command.op_id)] : []),
     ]);
     if (changed[0].meta.changes !== 1) throw new HttpError(409, "COMMAND_STATE_CONFLICT");
-    if (sync) {
-      await reconcileDrainingToQrun(context, context.workerId!);
-    }
     return Response.json({ok: true});
   });
 

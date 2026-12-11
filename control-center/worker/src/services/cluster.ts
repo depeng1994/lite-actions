@@ -3,7 +3,7 @@ import type {ClusterPreview, HostQrunRuntime, QrunPolicy, SchedulingMode, Worker
 import {auditStatement} from "./audit";
 import {pepper} from "./auth";
 import {
-  aggregateHealth, type GroupRow, groups, hostRuntimeEnabled, isPoolVisible, overlaps, type Pool, type PoolGroup,
+  aggregateHealth, type GroupRow, groups, hostRuntimeEnabled, isPoolVisible, offline, overlaps, type Pool, type PoolGroup,
   type PoolNode, type Pools, projectDevice, type RawAllocation, resolveNodeSchedulingMode, SCHEDULING_MODES, type WorkerRow,
 } from "./deviceState";
 import {hmac, safeHashEqual, sha256} from "../utils/crypto";
@@ -935,25 +935,35 @@ export async function reconcileDrainingToQrun(
   }
   if (!candidates.length) return [];
 
-  const appliedRev = await db.prepare("SELECT applied_rev FROM workers WHERE worker_id=?")
-    .bind(workerId).first<number>("applied_rev") ?? 0;
-  let appliedPools: Pools | null = null;
-  if (appliedRev === latest.revision) {
-    appliedPools = pools;
-  } else if (appliedRev > 0) {
-    const appliedRow = await db.prepare("SELECT config_json FROM pools_configs WHERE revision=?")
-      .bind(appliedRev).first<{config_json: string}>();
-    if (appliedRow?.config_json) appliedPools = JSON.parse(appliedRow.config_json) as Pools;
-  }
-  if (!appliedPools) return [];
+  const worker = await db.prepare(`
+    SELECT worker_id,health_ok,last_heartbeat_at,last_idle_probe_at,applied_rev,state_synced_rev,active_count,queued_count
+    FROM workers WHERE worker_id=?
+  `).bind(workerId).first<WorkerRow & {state_synced_rev: number}>();
+  if (!worker || offline(context.now, worker)) return [];
 
-  const confirmed = candidates.filter(({poolName, hostId: targetHost}) => {
-    const appliedPool = Object.hasOwn(appliedPools!, poolName) ? appliedPools![poolName] : undefined;
-    if (!appliedPool || appliedPool.enabled === false) return true;
-    const appliedNode = appliedPool.nodes.find(item => item.host_id === targetHost);
-    if (!appliedNode || appliedNode.paused) return true;
-    return resolveNodeSchedulingMode(appliedPool, appliedNode) !== "lite-actions";
-  });
+  const confirmedRev = Math.min(worker.applied_rev, worker.state_synced_rev);
+  if (confirmedRev <= 0) return [];
+
+  const revRows: Array<{revision: number; pools: Pools}> = [{revision: latest.revision, pools}];
+  if (confirmedRev < latest.revision) {
+    const {results} = await db.prepare(
+      "SELECT revision,config_json FROM pools_configs WHERE revision>=? AND revision<? ORDER BY revision DESC",
+    ).bind(confirmedRev, latest.revision).all<{revision: number; config_json: string}>();
+    if (!results.some(row => row.revision === confirmedRev)) return [];
+    for (const row of results) {
+      revRows.push({revision: row.revision, pools: JSON.parse(row.config_json) as Pools});
+    }
+  }
+
+  const confirmed = candidates.filter(({poolName, hostId: targetHost}) =>
+    revRows.every(({pools: snapshotPools}) => {
+      const appliedPool = Object.hasOwn(snapshotPools, poolName) ? snapshotPools[poolName] : undefined;
+      if (!appliedPool || appliedPool.enabled === false) return true;
+      const appliedNode = appliedPool.nodes.find(item => item.host_id === targetHost);
+      if (!appliedNode || appliedNode.paused) return true;
+      return resolveNodeSchedulingMode(appliedPool, appliedNode) !== "lite-actions";
+    }),
+  );
   if (!confirmed.length) return [];
 
   const activeRows = await db.prepare(`

@@ -8,25 +8,6 @@ from ci_core import transport
 from ci_core.config import checked_pools, node_scheduling_mode
 from ci_core.resources import resource_keys
 
-
-def node_runtime_policy(pool, node):
-    """Build the runtime policy payload synced to host /etc/qrun-next/runtime.json."""
-    mode = node_scheduling_mode(pool, node)
-    qrun_only = (
-        node["qrun_only"]
-        if "qrun_only" in node
-        else pool.get("qrun_only", mode in {"qrun", "draining_to_la"})
-    )
-    policy = node.get("qrun_policy") or pool.get("qrun_policy")
-    payload = {
-        "mode": mode,
-        "qrun_only": bool(qrun_only),
-    }
-    if isinstance(policy, dict):
-        payload.update(policy)
-    return payload
-
-
 # 排空即标准下线（停 NPU Collector / Qrun Only 与 Root Workspace 自动拉起并停容器），恢复调度时反向拉起。
 HOST_ACTIONS = {
     "DRAIN": "systemctl disable --now npu-collector 2>/dev/null;"
@@ -69,7 +50,7 @@ def verify(worker, workers, old, envelope, command):
         doc["config_json"] = envelope["config_json"]
     new = checked_pools(doc, workers)
     local = {
-        node["host_id"]: node
+        node["host_id"]: (pool, node)
         for pool in old.values()
         if pool["owner"] == worker
         for node in pool["nodes"]
@@ -113,7 +94,7 @@ def verify(worker, workers, old, envelope, command):
         for node in pool["nodes"]:
             fingerprint = node.get("machine_fingerprint")
             host = node["host_id"]
-            former = local.get(host, {})
+            former_pool, former = local.get(host, ({}, {}))
             if node_scheduling_mode(pool, node) != "lite-actions":
                 if former.get("probe_unavailable"):
                     mark_unavailable(
@@ -129,7 +110,11 @@ def verify(worker, workers, old, envelope, command):
                 "environments",
                 "machine_fingerprint",
             )
-            changed = any(
+            entering_lite_actions = (
+                bool(former)
+                and node_scheduling_mode(former_pool, former) != "lite-actions"
+            )
+            changed = entering_lite_actions or any(
                 node.get(field) != former.get(field) for field in binding_fields
             )
             if not changed:

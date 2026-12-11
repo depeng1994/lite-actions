@@ -758,7 +758,8 @@ export async function ingestSnapshot(context: Context, input: Input) {
           FROM json_each(?)
         )`).bind(reporter.zone, observeOnlyList, JSON.stringify(filteredGroups)),
       ...(filteredGroups.length ? [deviceUpsert(db, filteredGroups, previous.last_snapshot_id == null)] : []),
-      db.prepare("UPDATE workers SET need_snapshot=0,updated_at=? WHERE worker_id=?").bind(context.now, reporter.zone),
+      db.prepare("UPDATE workers SET need_snapshot=0,state_synced_rev=MAX(state_synced_rev,applied_rev),updated_at=? WHERE worker_id=?")
+        .bind(context.now, reporter.zone),
     ]),
     advance(context, instance, seq, sid, reporter),
     db.prepare("DELETE FROM snapshot_staging WHERE worker_id=? AND instance_id=? AND seq<=?").bind(reporter.reporterId, instance, seq),
@@ -1083,7 +1084,7 @@ export async function ingestHostHeartbeat(context: Context, input: Input) {
   let mode: SchedulingMode = resolveNodeSchedulingMode(poolObj, node);
   let effectiveQrunOnly = node.qrun_only ?? poolObj.qrun_only ?? (mode === "qrun" || mode === "draining_to_la");
   if (!poolObj.observe_only && mode === "draining_to_la" && activeQrunJobs === 0
-    && (reportedMode === null || reportedMode === "draining_to_la")) {
+    && reportedMode === "draining_to_la") {
     const {transitioned} = await completeNodeModeTransitions(context, [{
       poolName,
       hostId: nodeHostId,

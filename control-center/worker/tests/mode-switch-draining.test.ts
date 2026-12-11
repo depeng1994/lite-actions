@@ -62,6 +62,18 @@ async function applyPendingSyncs(ts = now) {
   return commands;
 }
 
+const workerHb = (rev: number, act: number, ts = now) => request("/worker/heartbeat", {
+  headers: {Authorization: `Bearer ${blueToken}`},
+  data: {w: "blue", i: "deadbeef", ts, rev, sha: "1234567890abcdef", ok: 1, act, q: 0, eu: 0},
+  now: ts,
+}, config);
+
+const workerEmptySnapshot = (sid: string, seq: number, ts = now) => request("/worker/snapshots", {
+  headers: {Authorization: `Bearer ${blueToken}`},
+  data: {w: "blue", i: "deadbeef", sid, p: 1, n: 1, seq, kind: "task", items: []},
+  now: ts,
+}, config);
+
 const hostHb = (pool: string, hostId: string, qrunRuntime: Record<string, unknown>, ts = now) => request("/host/heartbeat", {
   data: {pool, host_id: hostId, samples: [{ts, cards: [{d: 0, st: "idle"}]}], qrun_runtime: qrunRuntime},
   headers: {Authorization: `Bearer ${hostToken}`},
@@ -78,7 +90,7 @@ beforeAll(async () => {
     VALUES('blue','deadbeef',1,'1234567890abcdef',1,0,0,?,0,?)`).bind(now, now).run();
 });
 
-test("repo pools config validates and draining_to_la waits for host ack and zero active qrun jobs", async () => {
+test("draining_to_la requires strict mode='draining_to_la' host ack and zero active qrun jobs", async () => {
   const cookie = sessionCookie(await signIn("super", "test-super-secret"));
 
   // Observe-only pool cannot switch to lite-actions; plain shared pool rejects host heartbeat.
@@ -105,6 +117,11 @@ test("repo pools config validates and draining_to_la waits for host ack and zero
   expect(staleHb.status).toBe(200);
   expect(await staleHb.json()).toMatchObject({ok: true, mode: "draining_to_la", qrun_only: true});
 
+  // Un-upgraded host reporting mode=null (or omitted) with active_qrun_jobs=0 must NOT prematurely complete draining_to_la.
+  const legacyHb = await hostHb("a5_400g_blue", host281, {active_qrun_jobs: 0}, now + 3);
+  expect(legacyHb.status).toBe(200);
+  expect(await legacyHb.json()).toMatchObject({ok: true, mode: "draining_to_la", qrun_only: true});
+
   // Active qrun jobs remaining keeps the node in draining_to_la.
   const busyHb = await hostHb("a5_400g_blue", host281, {mode: "draining_to_la", active_qrun_jobs: 2}, now + 5);
   expect(busyHb.status).toBe(200);
@@ -116,16 +133,24 @@ test("repo pools config validates and draining_to_la waits for host ack and zero
     scheduling_mode: "draining_to_la",
     mode_switch_supported: true,
     qrun_runtime: {mode: "draining_to_la", active_qrun_jobs: 2},
+    health: {status: "ONLINE"},
   });
 
+  // Unreachable draining_to_la node shows OFFLINE once host heartbeat goes stale (>90s), even when worker is online.
+  expect((await workerHb(2, 0, now + 100)).status).toBe(200);
+  const adminStale = await (await request("/admin/cluster", {cookie, now: now + 100}, config)).json<any>();
+  const nodeStale = adminStale.config.a5_400g_blue.nodes.find((n: any) => n.host_id === host281);
+  expect(nodeStale.health.status).toBe("OFFLINE");
+
   // Once host acknowledges draining_to_la with 0 active qrun jobs, transition completes automatically.
-  const drainedHb = await hostHb("a5_400g_blue", host281, {mode: "draining_to_la", active_qrun_jobs: 0}, now + 10);
+  const drainedHb = await hostHb("a5_400g_blue", host281, {mode: "draining_to_la", active_qrun_jobs: 0}, now + 105);
   expect(drainedHb.status).toBe(200);
   expect(await drainedHb.json()).toMatchObject({ok: true, mode: "lite-actions", qrun_only: false});
 
-  const synced = await applyPendingSyncs(now + 11);
+  const synced = await applyPendingSyncs(now + 106);
   expect(synced).toHaveLength(1);
   expect(synced[0].payload.revision).toBe(3);
+  expect((await workerHb(3, 0, now + 106)).status).toBe(200);
 });
 
 test("draining_to_qrun preserves active LA lease until TF release and prevents dual-scheduler race", async () => {
@@ -140,27 +165,28 @@ test("draining_to_qrun preserves active LA lease until TF release and prevents d
     data: {
       w: "blue", i: "deadbeef", ev: [
         {
-          s: 1, t: "TU", ts: now + 12, p: run.provider, r: run.repo, run: run.run_id, att: run.attempt,
+          s: 1, t: "TU", ts: now + 112, p: run.provider, r: run.repo, run: run.run_id, att: run.attempt,
           cid: caseId, tid: identity.short_tid, lbl: "mode drain test", k: "train", pool: "a5_400g_blue",
           req: [1, 8], ph: "RUNNING", a: [{h: host281, d: [0, 1, 2, 3, 4, 5, 6, 7]}],
-          tm: {QUEUED: now + 11, RUNNING: now + 12}, reliable: 1,
+          tm: {QUEUED: now + 111, RUNNING: now + 112}, reliable: 1,
         },
       ],
     },
-    now: now + 12,
+    now: now + 112,
   }, config);
   expect(startEv.status).toBe(200);
 
   // Admin initiates switch to qrun -> enters draining_to_qrun and reports the active lease in preview.
   const {preview, sync} = await publishOp(cookie, 3, {
     op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5_400g_blue", host_id: host281, mode: "qrun",
-  }, now + 15);
+  }, now + 115);
   expect(preview.active_leases).toEqual([identity.task_uid]);
   expect(sync.revision).toBe(4);
 
-  // Worker applies draining_to_qrun, but active lease is still running -> stays draining_to_qrun.
-  await applyPendingSyncs(now + 16);
-  const hbWhileRunning = await hostHb("a5_400g_blue", host281, {mode: "draining_to_qrun", active_qrun_jobs: 0}, now + 17);
+  // Worker applies draining_to_qrun and heartbeats with the active lease -> stays draining_to_qrun.
+  await applyPendingSyncs(now + 116);
+  expect((await workerHb(4, 1, now + 116)).status).toBe(200);
+  const hbWhileRunning = await hostHb("a5_400g_blue", host281, {mode: "draining_to_qrun", active_qrun_jobs: 0}, now + 117);
   expect(await hbWhileRunning.json()).toMatchObject({ok: true, mode: "draining_to_qrun"});
 
   // Worker reports TF (task finished) -> active leases drop to 0 -> auto-completes draining_to_qrun -> qrun.
@@ -168,53 +194,131 @@ test("draining_to_qrun preserves active LA lease until TF release and prevents d
     headers: {Authorization: `Bearer ${blueToken}`},
     data: {
       w: "blue", i: "deadbeef", ev: [
-        {s: 2, t: "TF", ts: now + 20, tid: identity.short_tid, st: "PASS", cv: 1, ec: 0},
+        {s: 2, t: "TF", ts: now + 120, tid: identity.short_tid, st: "PASS", cv: 1, ec: 0},
       ],
     },
-    now: now + 20,
+    now: now + 120,
   }, config);
   expect(finishEv.status).toBe(200);
 
-  const hbAfterRelease = await hostHb("a5_400g_blue", host281, {mode: "draining_to_qrun", active_qrun_jobs: 0}, now + 21);
+  const hbAfterRelease = await hostHb("a5_400g_blue", host281, {mode: "draining_to_qrun", active_qrun_jobs: 0}, now + 121);
   expect(await hbAfterRelease.json()).toMatchObject({ok: true, mode: "qrun", qrun_only: true});
-  await applyPendingSyncs(now + 22);
+  await applyPendingSyncs(now + 122);
+  expect((await workerHb(5, 0, now + 122)).status).toBe(200);
 });
 
-test("idle draining_to_qrun waits for worker SYNC_CONFIG APPLIED before opening qrun, and draining can be cancelled", async () => {
+test("command-receipt APPLIED alone does not prematurely flip draining_to_qrun before post-apply heartbeat or snapshot", async () => {
   const cookie = sessionCookie(await signIn("super", "test-super-secret"));
-  const currentRev = (await (await request("/admin/cluster", {cookie, now: now + 25}, config)).json<any>()).revision as number;
+  const currentRev = (await (await request("/admin/cluster", {cookie, now: now + 125}, config)).json<any>()).revision as number;
 
   // Start draining_to_la then cancel back to qrun immediately.
   const {sync: drainStart} = await publishOp(cookie, currentRev, {
     op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5_400g_blue", host_id: host281, mode: "lite-actions",
-  }, now + 26);
+  }, now + 126);
   const {sync: cancelled} = await publishOp(cookie, drainStart.revision, {
     op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5_400g_blue", host_id: host281, mode: "qrun",
-  }, now + 27);
-  const afterCancel = await hostHb("a5_400g_blue", host281, {mode: "qrun", active_qrun_jobs: 0}, now + 28);
+  }, now + 127);
+  const afterCancel = await hostHb("a5_400g_blue", host281, {mode: "qrun", active_qrun_jobs: 0}, now + 128);
   expect(await afterCancel.json()).toMatchObject({ok: true, mode: "qrun", qrun_only: true});
-  await applyPendingSyncs(now + 28);
+  await applyPendingSyncs(now + 128);
+  expect((await workerHb(cancelled.revision, 0, now + 128)).status).toBe(200);
 
-  // Move to lite-actions with 0 active leases, then switch to qrun and verify qrun stays closed until worker APPLIED.
-  const {sync: toDrainLa} = await publishOp(cookie, cancelled.revision, {
+  // Move to lite-actions with 0 active leases, then switch to qrun.
+  await publishOp(cookie, cancelled.revision, {
     op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5_400g_blue", host_id: host281, mode: "lite-actions",
-  }, now + 30);
-  await applyPendingSyncs(now + 30);
-  const toLa = await hostHb("a5_400g_blue", host281, {mode: "draining_to_la", active_qrun_jobs: 0}, now + 31);
+  }, now + 130);
+  await applyPendingSyncs(now + 130);
+  const toLa = await hostHb("a5_400g_blue", host281, {mode: "draining_to_la", active_qrun_jobs: 0}, now + 131);
   expect(await toLa.json()).toMatchObject({ok: true, mode: "lite-actions"});
-  await applyPendingSyncs(now + 31);
+  await applyPendingSyncs(now + 131);
+  const laRev = (await (await request("/admin/cluster", {cookie, now: now + 132}, config)).json<any>()).revision as number;
+  expect((await workerHb(laRev, 0, now + 132)).status).toBe(200);
 
-  const laRev = (await (await request("/admin/cluster", {cookie, now: now + 32}, config)).json<any>()).revision as number;
-  await publishOp(cookie, laRev, {
+  const {sync: drainQrun} = await publishOp(cookie, laRev, {
     op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5_400g_blue", host_id: host281, mode: "qrun",
-  }, now + 33);
+  }, now + 133);
 
-  // Before worker confirms SYNC_CONFIG APPLIED, host heartbeat must NOT receive mode="qrun".
-  const beforeApply = await hostHb("a5_400g_blue", host281, {mode: "lite-actions", active_qrun_jobs: 0}, now + 34);
+  // Before worker applies SYNC_CONFIG, host heartbeat must stay draining_to_qrun.
+  const beforeApply = await hostHb("a5_400g_blue", host281, {mode: "lite-actions", active_qrun_jobs: 0}, now + 134);
   expect(await beforeApply.json()).toMatchObject({ok: true, mode: "draining_to_qrun"});
 
-  // Once worker applies SYNC_CONFIG with 0 active leases, draining_to_qrun auto-completes to qrun.
-  await applyPendingSyncs(now + 35);
-  const afterApply = await hostHb("a5_400g_blue", host281, {mode: "draining_to_qrun", active_qrun_jobs: 0}, now + 36);
-  expect(await afterApply.json()).toMatchObject({ok: true, mode: "qrun", qrun_only: true});
+  // Race: worker sends command-receipt APPLIED BEFORE a delayed TU event is ingested.
+  // Command-receipt APPLIED alone MUST NOT prematurely flip draining_to_qrun -> qrun.
+  await applyPendingSyncs(now + 135);
+  const afterApplyOnly = await hostHb("a5_400g_blue", host281, {mode: "draining_to_qrun", active_qrun_jobs: 0}, now + 135);
+  expect(await afterApplyOnly.json()).toMatchObject({ok: true, mode: "draining_to_qrun"});
+
+  // Even a heartbeat reporting act=1 before the delayed TU arrives must NOT advance sync state or flip to qrun.
+  expect((await workerHb(drainQrun.revision, 1, now + 136)).status).toBe(200);
+  const beforeDelayedTu = await hostHb("a5_400g_blue", host281, {mode: "draining_to_qrun", active_qrun_jobs: 0}, now + 136);
+  expect(await beforeDelayedTu.json()).toMatchObject({ok: true, mode: "draining_to_qrun"});
+
+  // Delayed TU arrives from worker outbox -> active lease is recorded and keeps draining_to_qrun open.
+  const run = {provider: "github" as const, repo: "depeng1994/lite-actions", run_id: "9002", attempt: 1};
+  const caseId = "case_001_delayed_tu";
+  const identity = await taskIdentity(run, caseId, null, "blue");
+  const delayedTu = await request("/worker/events", {
+    headers: {Authorization: `Bearer ${blueToken}`},
+    data: {
+      w: "blue", i: "deadbeef", ev: [
+        {
+          s: 3, t: "TU", ts: now + 134, p: run.provider, r: run.repo, run: run.run_id, att: run.attempt,
+          cid: caseId, tid: identity.short_tid, lbl: "delayed tu race", k: "train", pool: "a5_400g_blue",
+          req: [1, 8], ph: "RUNNING", a: [{h: host281, d: [0, 1, 2, 3, 4, 5, 6, 7]}],
+          tm: {QUEUED: now + 133, RUNNING: now + 134}, reliable: 1,
+        },
+      ],
+    },
+    now: now + 137,
+  }, config);
+  expect(delayedTu.status).toBe(200);
+  expect((await workerHb(drainQrun.revision, 1, now + 138)).status).toBe(200);
+  const whileDelayedActive = await hostHb("a5_400g_blue", host281, {mode: "draining_to_qrun", active_qrun_jobs: 0}, now + 138);
+  expect(await whileDelayedActive.json()).toMatchObject({ok: true, mode: "draining_to_qrun"});
+
+  // Once the delayed task finishes (TF) while worker is online and synced at draining_rev, transition completes to qrun.
+  const delayedTf = await request("/worker/events", {
+    headers: {Authorization: `Bearer ${blueToken}`},
+    data: {
+      w: "blue", i: "deadbeef", ev: [
+        {s: 4, t: "TF", ts: now + 140, tid: identity.short_tid, st: "PASS", cv: 1, ec: 0},
+      ],
+    },
+    now: now + 140,
+  }, config);
+  expect(delayedTf.status).toBe(200);
+  const afterDelayedRelease = await hostHb("a5_400g_blue", host281, {mode: "draining_to_qrun", active_qrun_jobs: 0}, now + 141);
+  expect(await afterDelayedRelease.json()).toMatchObject({ok: true, mode: "qrun", qrun_only: true});
+  await applyPendingSyncs(now + 141);
+
+  // Post-apply snapshot also confirms idle draining_to_qrun -> qrun (after APPLIED alone held it back).
+  const qrunRev = (await (await request("/admin/cluster", {cookie, now: now + 142}, config)).json<any>()).revision as number;
+  expect((await workerHb(qrunRev, 0, now + 142)).status).toBe(200);
+  await publishOp(cookie, qrunRev, {
+    op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5_400g_blue", host_id: host281, mode: "lite-actions",
+  }, now + 143);
+  await applyPendingSyncs(now + 143);
+  await hostHb("a5_400g_blue", host281, {mode: "draining_to_la", active_qrun_jobs: 0}, now + 144);
+  await applyPendingSyncs(now + 144);
+  const laRev2 = (await (await request("/admin/cluster", {cookie, now: now + 145}, config)).json<any>()).revision as number;
+  expect((await workerHb(laRev2, 0, now + 145)).status).toBe(200);
+
+  await publishOp(cookie, laRev2, {
+    op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5_400g_blue", host_id: host281, mode: "qrun",
+  }, now + 146);
+  await applyPendingSyncs(now + 147);
+  // APPLIED alone keeps draining_to_qrun.
+  const heldBeforeSnap = await hostHb("a5_400g_blue", host281, {mode: "draining_to_qrun", active_qrun_jobs: 0}, now + 147);
+  expect(await heldBeforeSnap.json()).toMatchObject({ok: true, mode: "draining_to_qrun"});
+  // Post-apply snapshot with 0 active tasks completes draining_to_qrun -> qrun.
+  expect((await workerEmptySnapshot("abcdef0123", 4, now + 148)).status).toBe(200);
+  const afterSnap = await hostHb("a5_400g_blue", host281, {mode: "draining_to_qrun", active_qrun_jobs: 0}, now + 149);
+  expect(await afterSnap.json()).toMatchObject({ok: true, mode: "qrun", qrun_only: true});
+
+  // Unreachable qrun-mode node reports OFFLINE once host heartbeat expires (>90s), even while worker stays online.
+  expect((await workerHb(laRev2 + 2, 0, now + 250)).status).toBe(200);
+  const clusterAfterStaleQrun = await (await request("/admin/cluster", {cookie, now: now + 250}, config)).json<any>();
+  const qrunNode = clusterAfterStaleQrun.config.a5_400g_blue.nodes.find((n: any) => n.host_id === host281);
+  expect(qrunNode.scheduling_mode).toBe("qrun");
+  expect(qrunNode.health.status).toBe("OFFLINE");
 });
