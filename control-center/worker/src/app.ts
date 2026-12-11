@@ -8,6 +8,7 @@ import {clusterRoutes} from "./routes/cluster";
 import {commandRoutes} from "./routes/commands";
 import {hostRoutes} from "./routes/host";
 import {prGateRoutes} from "./routes/prGate";
+import {taskRoutes} from "./routes/tasks";
 import {userRoutes} from "./routes/users";
 import {workerRoutes} from "./routes/worker";
 import {trackCancellations} from "./services/cancellations";
@@ -27,6 +28,7 @@ userRoutes(router);
 workerRoutes(router);
 hostRoutes(router);
 prGateRoutes(router);
+taskRoutes(router);
 
 const publicCache = new PublicCache();
 const publicHeaders = {"Cache-Control": "public, max-age=10", "Content-Type": "application/json"};
