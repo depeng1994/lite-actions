@@ -12,6 +12,60 @@ from ci_core.contract import parse_worker_identity
 from ci_core.permissions import NON_OWNER_WRITE_BITS
 from ci_core.transport import run
 
+# The workspace of a case is created below the stage root of its node, or else of its pool. A node
+# keeps the lease files of its cases in the lease directory.
+DEFAULT_STAGE_ROOT = "/mnt/share/ci_tests"
+LEASE_ROOT = "/run/lite-actions-leases"
+_STAGE_ROOT = re.compile(r"/[A-Za-z0-9_./-]{1,200}")
+# Runs as the user of the container. A directory that does not exist yet counts as writable
+# when its nearest existing ancestor can create it.
+WRITABLE_CHECK = """import os, sys
+for path in sys.argv[1:]:
+    while not os.path.exists(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    if not (os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK)):
+        print(path)
+        sys.exit(3)
+"""
+
+
+def validate_stage_root(value, context="pool"):
+    """An absolute path without an empty, current or parent component."""
+    if not isinstance(value, str) or "//" in value:
+        raise ValueError(f"invalid {context} stage_root")
+    root = value.rstrip("/")
+    if not _STAGE_ROOT.fullmatch(root) or any(
+        part in ("", ".", "..") for part in root.split("/")[1:]
+    ):
+        raise ValueError(f"invalid {context} stage_root")
+    return root
+
+
+def resolve_stage_root(pool, node=None, *, fallback=DEFAULT_STAGE_ROOT):
+    """The stage root that the node of a pool keeps the workspaces of its cases below."""
+    return validate_stage_root(
+        (node or {}).get("stage_root") or (pool or {}).get("stage_root") or fallback,
+        "stage_root",
+    )
+
+
+def remote_lease_dir(explicit: str | None = None) -> str:
+    raw = (
+        explicit
+        if explicit is not None
+        else os.environ.get("LITE_ACTIONS_REMOTE_LEASE_DIR", "")
+    ).strip() or LEASE_ROOT
+    if (
+        not raw.startswith("/")
+        or ".." in Path(raw).parts
+        or not re.fullmatch(r"/[A-Za-z0-9_./-]{1,240}", raw)
+    ):
+        raise ValueError("unsafe remote lease directory")
+    return raw
+
 
 def format_pools(pools):
     text = json.dumps(pools, indent=2) + "\n"
@@ -125,6 +179,8 @@ def validate_pools(pools, workers):
             _validate_qrun_policy(pool["qrun_policy"], "pool")
         if "qrun_only" in pool and type(pool["qrun_only"]) is not bool:
             raise ValueError("qrun_only must be a boolean")
+        if "stage_root" in pool:
+            validate_stage_root(pool["stage_root"], "pool")
         if pool.get("owner") not in workers:
             raise ValueError("unknown pool owner")
         reclaim = pool.get("force_reclaim", False)
@@ -137,6 +193,8 @@ def validate_pools(pools, workers):
                 _validate_qrun_policy(node["qrun_policy"], "node")
             if "qrun_only" in node and type(node["qrun_only"]) is not bool:
                 raise ValueError("node qrun_only must be a boolean")
+            if "stage_root" in node:
+                validate_stage_root(node["stage_root"], "node")
             for group in node.get("allocation_groups", []):
                 if "paused" in group and group["paused"] is not True:
                     raise ValueError("paused must be true when specified")
@@ -227,13 +285,13 @@ def execution_pools(root, case):
     return json.loads((root / "config/pools.json").read_text())
 
 
-def _run_node_probe(host, script, *, timeout=45):
+def _run_node_probe(host, script, *, timeout=45, check=True):
     """Run one read-only container check with retries on transient SSH failure."""
     import time
 
     for attempt, delay in enumerate((3, 6, 12, 0)):
         try:
-            return run(host, script, timeout=timeout)
+            result = run(host, script, timeout=timeout, check=check)
         except subprocess.TimeoutExpired:
             if attempt == 3:
                 raise
@@ -242,12 +300,25 @@ def _run_node_probe(host, script, *, timeout=45):
             if attempt == 3 or "exit=255" not in str(exc):
                 raise
             time.sleep(delay)
+        else:
+            # A caller that reads the exit code itself still gets a lost connection tried again.
+            if check or result.returncode != 255 or attempt == 3:
+                return result
+            time.sleep(delay)
 
 
-def execution_node(node, environment, *, start_if_stopped=False, on_event=None):
+def execution_node(
+    node, environment, *, start_if_stopped=False, on_event=None, stage_root=None
+):
     """Resolve a pinned container; only execution preparation may start it."""
     host = node["ssh"]
     target = f"host={node.get('host_id', host)} environment={environment}"
+    # A caller that knows the pool of the case names its stage root; the node decides otherwise.
+    checked_stage_root = (
+        validate_stage_root(stage_root, "stage_root")
+        if stage_root is not None
+        else resolve_stage_root(None, node)
+    )
     env = node.get("environments", {}).get(environment)
     if not env or not all(
         env.get(k) for k in ("container_id", "image_id", "image_ref")
@@ -325,14 +396,28 @@ def execution_node(node, environment, *, start_if_stopped=False, on_event=None):
             raise ValueError(f"CONTAINER_NOT_RUNNING_AFTER_START {label}")
         emit("CONTAINER_START_OK", label)
     execution_ssh = host + "/" + container
+    # One read-only round trip: the user of the container has to be able to create the workspace
+    # and the lease files. A node that cannot do so fails here, before it is admitted.
+    probe = "python3 -c " + shlex.quote(WRITABLE_CHECK)
+    for path in (checked_stage_root, remote_lease_dir()):
+        probe += " " + shlex.quote(path)
     try:
-        uid = _run_node_probe(execution_ssh, "id -u", timeout=45).stdout.strip()
+        result = _run_node_probe(execution_ssh, probe, timeout=45, check=False)
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(
             f"CONTAINER_EXEC_CHECK_FAILED {label} error={type(exc).__name__}: {str(exc)[:80]}"
         ) from exc
-    if uid != "0":
-        raise ValueError(f"EXECUTION_PID_VISIBILITY_REQUIRED {label}")
+    # The check itself names the directory it cannot use; any other exit code comes from SSH,
+    # docker or the missing interpreter of the container.
+    if result.returncode == 3:
+        raise ValueError(
+            f"CONTAINER_DIRECTORIES_NOT_WRITABLE {label} "
+            f"path={result.stdout.strip()[:180]}"
+        )
+    if result.returncode:
+        raise RuntimeError(
+            f"CONTAINER_EXEC_CHECK_FAILED {label} exit={result.returncode}"
+        )
     if start_if_stopped:
         emit("CONTAINER_READY", f"{label} image={env['image_id'][:19]}")
     return {**node, "ssh": execution_ssh}

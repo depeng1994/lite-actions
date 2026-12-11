@@ -5,7 +5,7 @@ import hashlib
 import json
 
 from ci_core import transport
-from ci_core.config import checked_pools
+from ci_core.config import checked_pools, resolve_stage_root
 from ci_core.resources import resource_keys
 
 # 排空即标准下线（停 NPU Collector / Qrun Only 与 Root Workspace 自动拉起并停容器），恢复调度时反向拉起。
@@ -121,7 +121,11 @@ def verify(worker, workers, old, envelope, command):
                 environments = node.get("environments", {})
                 if environments:
                     for environment in environments:
-                        probe_node(node, environment)
+                        probe_node(
+                            node,
+                            environment,
+                            stage_root=resolve_stage_root(pool, node),
+                        )
                 else:
                     probe_machine(node)
                 clear_probe_marker(node)

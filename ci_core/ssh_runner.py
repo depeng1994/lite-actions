@@ -12,6 +12,7 @@ import fcntl
 import gzip
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -22,7 +23,12 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from ci_core.config import execution_pools
+from ci_core.config import (
+    DEFAULT_STAGE_ROOT,
+    execution_pools,
+    remote_lease_dir,
+    resolve_stage_root,
+)
 from ci_core.contract import PRELAUNCH_BUSY_EXIT, RANK_DISPATCH_MARKER
 from ci_core.contract import REPO as MODEL_REPO
 from ci_core.logs import sanitized_lines
@@ -33,25 +39,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 REPO = f"https://github.com/{MODEL_REPO}.git"
 VLLM = MODEL_REPO == "cann-framework/vllm-ascend"
-DEST_ROOT = "/mnt/share/ci_tests"
+DEST_ROOT = DEFAULT_STAGE_ROOT
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 STAMP = re.compile(r"[0-9A-Za-z_-]+\Z")
 LEASE_ID = re.compile(r"[0-9A-Za-z_-]{1,64}\Z")
 
 
-def remote_lease_dir(explicit: str | None = None) -> str:
-    raw = (
-        explicit
-        if explicit is not None
-        else os.environ.get("LITE_ACTIONS_REMOTE_LEASE_DIR", "")
-    ).strip() or "/run/lite-actions-leases"
-    if (
-        not raw.startswith("/")
-        or ".." in Path(raw).parts
-        or not re.fullmatch(r"/[A-Za-z0-9_./-]{1,240}", raw)
-    ):
-        raise ValueError("unsafe remote lease directory")
-    return raw
+def stage_root_for(pool: dict | None, node: dict | None = None) -> str:
+    return resolve_stage_root(pool, node, fallback=DEST_ROOT)
 
 
 def q(value: object) -> str:
@@ -265,7 +260,9 @@ def allocations(case: dict, pools: dict) -> list[dict]:
         if case.get("docker"):
             from ci_core.config import execution_node
 
-            node = execution_node(node, case["docker"])
+            node = execution_node(
+                node, case["docker"], stage_root=stage_root_for(pool, node)
+            )
         if not node.get("ssh") or not node.get("node_ip"):
             raise ValueError(f"missing SSH/HCCL address for {allocated['host_id']}")
         nodes.append(
@@ -651,22 +648,22 @@ if (folder / 'job.intent').exists() and (folder / 'job.intent').read_text() == m
 
 def owned_processes_gone(node, dest, stamp):
     code = r"""
-import os
 from pathlib import Path
 import sys
 folder=Path(sys.argv[1]); marker=sys.argv[2]
-if os.geteuid()!=0: raise SystemExit('full PID visibility is required for NPU cleanup proof')
 if not (folder/'job.intent').exists() or (folder/'job.intent').read_text()!=marker:
     raise SystemExit('launch intent is unverified')
 finished=(folder/'exit_code.txt').exists()
 cleaned=(folder/'cleanup_verified.txt').exists() and (folder/'cleanup_verified.txt').read_text()==marker
 if not (finished or cleaned): raise SystemExit('completion/cleanup acknowledgement missing')
 tag=('LITE_CI_JOB_ID='+marker).encode()
+# The job runs as the user of this check, so a process whose environment this user
+# cannot read does not belong to it.
 for entry in Path('/proc').glob('[0-9]*'):
     try:
         if tag in (entry/'environ').read_bytes().split(b'\x00'):
             raise SystemExit('owned process remains')
-    except (FileNotFoundError,ProcessLookupError): pass
+    except (FileNotFoundError,ProcessLookupError,PermissionError): pass
 """
     import time
 
@@ -966,9 +963,9 @@ def run(
     ):
         raise ValueError("unsafe run identifier / commit / execution directory")
     pools = execution_pools(root, case)
+    pool = pools[case["pool"]]
     validate_allocation(case, pools, case["allocation"], include_paused=True)
     nodes = allocations(case, pools)
-    base = f"{DEST_ROOT}/{remote_dir}"
     with tempfile.TemporaryDirectory(prefix="lite-ci-stage-") as tmp:
         stage_archive = (
             case.get("_ci_stage_archive")
@@ -1010,7 +1007,14 @@ def run(
         dirs = {}
         with ThreadPoolExecutor(max_workers=len(nodes)) as executor:
             futures = {
-                executor.submit(stage, node, base, archive, sha, test_case): node
+                executor.submit(
+                    stage,
+                    node,
+                    f"{stage_root_for(pool, node)}/{remote_dir}",
+                    archive,
+                    sha,
+                    test_case,
+                ): node
                 for node in nodes
             }
             errors = []
@@ -1138,7 +1142,11 @@ def run(
     rc = first_error[1] if first_error else 0
     if rc == 0:
         rc = verify(
-            nodes, runner, base, min(360, case["timeout_seconds"] // 5), test_case
+            nodes,
+            runner,
+            posixpath.dirname(dirs[nodes[0]["host_id"]]),
+            min(360, case["timeout_seconds"] // 5),
+            test_case,
         )
     # Dispatcher's log selector chooses a success/error excerpt from this path.
     failed = next(

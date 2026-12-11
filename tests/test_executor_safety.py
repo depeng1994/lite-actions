@@ -1,5 +1,6 @@
 """CPU checks for cancellation and external occupancy through the real executor."""
 
+import os
 import tempfile
 import threading
 import unittest
@@ -133,10 +134,10 @@ class ExecutorSafetyTests(unittest.TestCase):
                             raise RuntimeError("SSH operation failed: exit=1")
                         running = start_result == "running"
                         return SimpleNamespace(stdout=container)
-                    if command == "id -u":
+                    if command.startswith("python3 -c "):
                         self.assertTrue(running)
                         calls.append("exec")
-                        return SimpleNamespace(stdout="0")
+                        return SimpleNamespace(returncode=0, stdout="")
                     raise AssertionError(command)
 
                 def occupancy(host, command, **kwargs):
@@ -191,6 +192,215 @@ class ExecutorSafetyTests(unittest.TestCase):
                     self.assertIn("/fixture-ci", log)
                     self.assertIn("status=exited", log)
                     self.assertIn(error, log)
+
+    def test_bound_container_needs_the_directories_of_the_platform(self):
+        import json
+        import subprocess
+        import sys
+
+        from ci_core.config import (
+            DEFAULT_STAGE_ROOT,
+            LEASE_ROOT,
+            WRITABLE_CHECK,
+            execution_node,
+        )
+        from tests.test_node_occupancy import EMPTY
+
+        with tempfile.TemporaryDirectory() as folder:
+            # A directory that does not exist yet is writable through its nearest existing ancestor;
+            # a path without any existing ancestor ends the search instead of turning forever.
+            for paths, code, reported in (
+                ((folder, folder + "/not/created/yet"), 0, ""),
+                ((folder, "/dev/null/under-a-file"), 3, "/dev/null"),
+                (("relative/leases",), 3, ""),
+            ):
+                with self.subTest(paths=paths):
+                    probe = subprocess.run(
+                        [sys.executable, "-c", WRITABLE_CHECK, *paths],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(probe.returncode, code)
+                    self.assertEqual(probe.stdout.strip(), reported)
+        container = "a" * 64
+        image = "sha256:" + "b" * 64
+        # A lost SSH connection is tried again; a directory that cannot be used and a failing
+        # interpreter of the container are told apart.
+        for exits, error in (
+            ([0], None),
+            ([255, 0], None),
+            ([3], "CONTAINER_DIRECTORIES_NOT_WRITABLE"),
+            ([127], "CONTAINER_EXEC_CHECK_FAILED"),
+        ):
+            with self.subTest(probe_exits=exits):
+                calls = []
+
+                def config_run(host, command, **kwargs):
+                    if command.startswith("docker inspect "):
+                        return SimpleNamespace(
+                            stdout=json.dumps(
+                                {
+                                    "Name": "/fixture-ci",
+                                    "Id": container,
+                                    "Image": image,
+                                    "State": {"Running": True, "Status": "running"},
+                                }
+                            )
+                        )
+                    if command.startswith("docker image inspect "):
+                        return SimpleNamespace(stdout=image)
+                    if command.startswith("python3 -c "):
+                        calls.append("exec")
+                        # A pool without a stage root has its cases below the default one.
+                        self.assertTrue(
+                            command.endswith(f" {DEFAULT_STAGE_ROOT} {LEASE_ROOT}")
+                        )
+                        code = exits[min(calls.count("exec"), len(exits)) - 1]
+                        return SimpleNamespace(
+                            returncode=code, stdout="/mnt" if code == 3 else ""
+                        )
+                    raise AssertionError(command)
+
+                def launch(*args, **kwargs):
+                    calls.append("launch")
+                    kwargs["stdout"].write("CASE_RESULT smoke PASS 0\n")
+                    return Mock(poll=Mock(return_value=0), returncode=0)
+
+                def occupancy(host, command, **kwargs):
+                    return SimpleNamespace(returncode=0, stdout=EMPTY)
+
+                stack, mocks = self.boundaries(stub_preflight=False)
+                with stack:
+                    stack.enter_context(
+                        patch("ci_core.config.execution_node", wraps=execution_node)
+                    )
+                    stack.enter_context(
+                        patch("ci_core.config.run", side_effect=config_run)
+                    )
+                    stack.enter_context(
+                        patch("ci_core.transport.run", side_effect=occupancy)
+                    )
+                    stack.enter_context(patch("time.sleep"))
+                    mocks.launch.side_effect = launch
+                    result = execute(self.case, self.run, root=self.root)
+                log = result.log.read_text()
+                self.assertIn("exec", calls)
+                if error is None:
+                    self.assertEqual(result.exit_code, 0)
+                    self.assertIn("launch", calls)
+                    self.assertGreaterEqual(calls.count("exec"), len(exits))
+                else:
+                    self.assertEqual(result.exit_code, 125)
+                    self.assertIn(error, log)
+                    mocks.launch.assert_not_called()
+                    if exits == [3]:
+                        self.assertIn("path=/mnt", log)
+
+    def test_stage_root_of_the_pool_is_the_directory_the_probe_checks(self):
+        import json
+
+        from ci_core.config import execution_node
+        from tests.test_node_occupancy import EMPTY
+
+        # A pool whose nodes keep their cases on their local disk names that stage root.
+        path = self.root / "config" / "pools.json"
+        pools = json.loads(path.read_text())
+        for pool in pools.values():
+            pool["stage_root"] = "/var/lib/lite-actions/runs"
+        path.write_text(json.dumps(pools))
+        container = "a" * 64
+        image = "sha256:" + "b" * 64
+        probes = []
+
+        def config_run(host, command, **kwargs):
+            if command.startswith("docker inspect "):
+                return SimpleNamespace(
+                    stdout=json.dumps(
+                        {
+                            "Name": "/fixture-ci",
+                            "Id": container,
+                            "Image": image,
+                            "State": {"Running": True, "Status": "running"},
+                        }
+                    )
+                )
+            if command.startswith("docker image inspect "):
+                return SimpleNamespace(stdout=image)
+            if command.startswith("python3 -c "):
+                probes.append(command)
+                return SimpleNamespace(returncode=0, stdout="")
+            raise AssertionError(command)
+
+        def launch(*args, **kwargs):
+            kwargs["stdout"].write("CASE_RESULT smoke PASS 0\n")
+            return Mock(poll=Mock(return_value=0), returncode=0)
+
+        stack, mocks = self.boundaries(stub_preflight=False)
+        with stack:
+            stack.enter_context(
+                patch("ci_core.config.execution_node", wraps=execution_node)
+            )
+            stack.enter_context(patch("ci_core.config.run", side_effect=config_run))
+            stack.enter_context(
+                patch(
+                    "ci_core.transport.run",
+                    side_effect=lambda host, command, **kwargs: SimpleNamespace(
+                        returncode=0, stdout=EMPTY
+                    ),
+                )
+            )
+            mocks.launch.side_effect = launch
+            result = execute(self.case, self.run, root=self.root)
+        self.assertEqual(result.exit_code, 0)
+        self.assertTrue(probes)
+        for command in probes:
+            self.assertTrue(
+                command.endswith("/var/lib/lite-actions/runs /run/lite-actions-leases")
+            )
+
+    def test_relative_lease_directory_is_refused_before_the_container_is_asked(self):
+        import json
+
+        from ci_core.config import execution_node
+
+        node = {
+            "host_id": "node-154",
+            "ssh": "node-154",
+            "environments": {
+                "training": {
+                    "container_id": "a" * 64,
+                    "image_id": "sha256:" + "b" * 64,
+                    "image_ref": "fixture:tag",
+                }
+            },
+        }
+
+        def transport(host, command, **kwargs):
+            if command.startswith("docker inspect "):
+                return SimpleNamespace(
+                    stdout=json.dumps(
+                        {
+                            "Name": "/fixture-ci",
+                            "Id": "a" * 64,
+                            "Image": "sha256:" + "b" * 64,
+                            "State": {"Running": True, "Status": "running"},
+                        }
+                    )
+                )
+            if command.startswith("docker image inspect "):
+                return SimpleNamespace(stdout="sha256:" + "b" * 64)
+            raise AssertionError(f"unexpected command: {command}")
+
+        with (
+            patch.dict(
+                os.environ, {"LITE_ACTIONS_REMOTE_LEASE_DIR": "relative/leases"}
+            ),
+            patch("ci_core.config.run", side_effect=transport) as probes,
+            self.assertRaisesRegex(ValueError, "unsafe remote lease directory"),
+        ):
+            execution_node(node, "training")
+        self.assertEqual(probes.call_count, 2)
 
     def test_stopped_container_is_not_started_by_read_only_resolution(self):
         import json
