@@ -159,9 +159,9 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
                     )
                 return result
 
-            def stage(node, base, archive, sha, test_case):
+            def stage(node, base, archive, sha, test_case, **kwargs):
                 nonlocal stage_injected
-                dest = real_stage(node, base, archive, sha, test_case)
+                dest = real_stage(node, base, archive, sha, test_case, **kwargs)
                 if node["host_id"] == hosts[1] and not stage_injected:
                     self.assertEqual(kills, [(hosts[0], 123456)])
                     busy[hosts[1]] = 234567
@@ -486,7 +486,7 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
         }
         launch_cmds = {}
 
-        def fake_stage(node, base, archive, sha, test_case):
+        def fake_stage(node, base, archive, sha, test_case, **_kwargs):
             return f"{base}/node{node['position']}"
 
         def fake_run_remote(host, script, **kwargs):

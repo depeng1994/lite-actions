@@ -49,7 +49,7 @@ from ci_core.resources import (
     shared_resource_lock_root,
 )
 from ci_core.scheduler import candidates
-from ci_core.ssh_runner import model_archive
+from ci_core.ssh_runner import StageDiskLow, model_archive
 from ci_core.worker_probe import probe as probe_worker
 
 
@@ -1427,6 +1427,18 @@ class Router:
                 self.finish(key, "INFRA_ERROR", 125, ["Occupancy after launch"], False)
             else:
                 # The pump requeues only after the lease is released.
+                return {"allocation": case["allocation"], "until": time.time() + 60}
+        except StageDiskLow as exc:
+            if launched:
+                self.finish(
+                    key,
+                    "INFRA_ERROR",
+                    125,
+                    [f"Stage disk low after launch: {str(exc)[:160]}"],
+                    False,
+                )
+            else:
+                logging.warning("stage disk low, deferring %s: %s", key, exc)
                 return {"allocation": case["allocation"], "until": time.time() + 60}
         except subprocess.TimeoutExpired:
             self.finish(

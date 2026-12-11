@@ -55,6 +55,10 @@ export interface Pool {
   visibility?: "public" | "authenticated";
   qrun_policy?: QrunPolicy;
   qrun_only?: boolean;
+  stage_root?: string;
+  stage_min_free_gb?: number;
+  stage_retention_days?: number;
+  runtime_env?: Record<string, string>;
   nodes: PoolNode[];
   default_docker?: string;
   verified_multinode_allocations?: RawAllocation[][];
