@@ -21,7 +21,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from ci_core.config import execution_pools
+from ci_core.config import LEASE_ROOT, WORKSPACE_ROOT, execution_pools
 from ci_core.contract import PRELAUNCH_BUSY_EXIT, RANK_DISPATCH_MARKER
 from ci_core.contract import REPO as MODEL_REPO
 from ci_core.logs import sanitized_lines
@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 REPO = f"https://github.com/{MODEL_REPO}.git"
 VLLM = MODEL_REPO == "cann-framework/vllm-ascend"
-DEST_ROOT = "/mnt/share/ci_tests"
+DEST_ROOT = WORKSPACE_ROOT
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 STAMP = re.compile(r"[0-9A-Za-z_-]+\Z")
 LEASE_ID = re.compile(r"[0-9A-Za-z_-]{1,64}\Z")
@@ -43,7 +43,7 @@ def remote_lease_dir(explicit: str | None = None) -> str:
         explicit
         if explicit is not None
         else os.environ.get("LITE_ACTIONS_REMOTE_LEASE_DIR", "")
-    ).strip() or "/run/lite-actions-leases"
+    ).strip() or LEASE_ROOT
     if (
         not raw.startswith("/")
         or ".." in Path(raw).parts

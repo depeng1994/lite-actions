@@ -133,10 +133,10 @@ class ExecutorSafetyTests(unittest.TestCase):
                             raise RuntimeError("SSH operation failed: exit=1")
                         running = start_result == "running"
                         return SimpleNamespace(stdout=container)
-                    if command == "true":
+                    if command.startswith("python3 -c "):
                         self.assertTrue(running)
                         calls.append("exec")
-                        return SimpleNamespace(stdout="")
+                        return SimpleNamespace(returncode=0, stdout="")
                     raise AssertionError(command)
 
                 def occupancy(host, command, **kwargs):
@@ -191,6 +191,87 @@ class ExecutorSafetyTests(unittest.TestCase):
                     self.assertIn("/fixture-ci", log)
                     self.assertIn("status=exited", log)
                     self.assertIn(error, log)
+
+    def test_bound_container_needs_the_directories_of_the_platform(self):
+        import json
+        import subprocess
+        import sys
+
+        from ci_core.config import WRITABLE_CHECK, execution_node
+        from tests.test_node_occupancy import EMPTY
+
+        with tempfile.TemporaryDirectory() as folder:
+            # A directory that does not exist yet is writable through its nearest existing ancestor.
+            for paths, code, reported in (
+                ((folder, folder + "/not/created/yet"), 0, ""),
+                ((folder, "/dev/null/under-a-file"), 3, "/dev/null"),
+            ):
+                with self.subTest(paths=paths):
+                    probe = subprocess.run(
+                        [sys.executable, "-c", WRITABLE_CHECK, *paths],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(probe.returncode, code)
+                    self.assertEqual(probe.stdout.strip(), reported)
+        container = "a" * 64
+        image = "sha256:" + "b" * 64
+        for code in (0, 3):
+            with self.subTest(probe_exit=code):
+                calls = []
+
+                def config_run(host, command, **kwargs):
+                    if command.startswith("docker inspect "):
+                        return SimpleNamespace(
+                            stdout=json.dumps(
+                                {
+                                    "Name": "/fixture-ci",
+                                    "Id": container,
+                                    "Image": image,
+                                    "State": {"Running": True, "Status": "running"},
+                                }
+                            )
+                        )
+                    if command.startswith("docker image inspect "):
+                        return SimpleNamespace(stdout=image)
+                    if command.startswith("python3 -c "):
+                        calls.append("exec")
+                        return SimpleNamespace(
+                            returncode=code, stdout="/mnt" if code else ""
+                        )
+                    raise AssertionError(command)
+
+                def launch(*args, **kwargs):
+                    calls.append("launch")
+                    kwargs["stdout"].write("CASE_RESULT smoke PASS 0\n")
+                    return Mock(poll=Mock(return_value=0), returncode=0)
+
+                def occupancy(host, command, **kwargs):
+                    return SimpleNamespace(returncode=0, stdout=EMPTY)
+
+                stack, mocks = self.boundaries(stub_preflight=False)
+                with stack:
+                    stack.enter_context(
+                        patch("ci_core.config.execution_node", wraps=execution_node)
+                    )
+                    stack.enter_context(
+                        patch("ci_core.config.run", side_effect=config_run)
+                    )
+                    stack.enter_context(
+                        patch("ci_core.transport.run", side_effect=occupancy)
+                    )
+                    mocks.launch.side_effect = launch
+                    result = execute(self.case, self.run, root=self.root)
+                log = result.log.read_text()
+                self.assertIn("exec", calls)
+                if code:
+                    self.assertEqual(result.exit_code, 125)
+                    self.assertIn("CONTAINER_DIRECTORIES_NOT_WRITABLE", log)
+                    self.assertIn("path=/mnt", log)
+                    mocks.launch.assert_not_called()
+                else:
+                    self.assertEqual(result.exit_code, 0)
+                    self.assertIn("launch", calls)
 
     def test_stopped_container_is_not_started_by_read_only_resolution(self):
         import json

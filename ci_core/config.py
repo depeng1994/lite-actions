@@ -12,6 +12,25 @@ from ci_core.contract import parse_worker_identity
 from ci_core.permissions import NON_OWNER_WRITE_BITS
 from ci_core.transport import run
 
+# Directories that the Worker creates its workspace and its lease files in on a node.
+WORKSPACE_ROOT = "/mnt/share/ci_tests"
+LEASE_ROOT = "/run/lite-actions-leases"
+# Runs as the user of the container. A directory that does not exist yet counts as writable
+# when its nearest existing ancestor can create it.
+WRITABLE_CHECK = """import os, sys
+for path in sys.argv[1:]:
+    while not os.path.exists(path):
+        path = os.path.dirname(path)
+    if not (os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK)):
+        print(path)
+        sys.exit(3)
+"""
+
+
+def remote_lease_root():
+    """The directory of the lease files on a node."""
+    return (os.environ.get("LITE_ACTIONS_REMOTE_LEASE_DIR", "")).strip() or LEASE_ROOT
+
 
 def format_pools(pools):
     text = json.dumps(pools, indent=2) + "\n"
@@ -325,12 +344,22 @@ def execution_node(node, environment, *, start_if_stopped=False, on_event=None):
             raise ValueError(f"CONTAINER_NOT_RUNNING_AFTER_START {label}")
         emit("CONTAINER_START_OK", label)
     execution_ssh = host + "/" + container
+    # One read-only round trip: the user of the container has to be able to create the workspace
+    # and the lease files. A node that cannot do so fails here, before it is admitted.
+    probe = "python3 -c " + shlex.quote(WRITABLE_CHECK)
+    for path in (WORKSPACE_ROOT, remote_lease_root()):
+        probe += " " + shlex.quote(path)
     try:
-        _run_node_probe(execution_ssh, "true", timeout=45)
-    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        result = run(execution_ssh, probe, timeout=45, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(
             f"CONTAINER_EXEC_CHECK_FAILED {label} error={type(exc).__name__}: {str(exc)[:80]}"
         ) from exc
+    if result.returncode:
+        raise ValueError(
+            f"CONTAINER_DIRECTORIES_NOT_WRITABLE {label} "
+            f"path={result.stdout.strip()[:180]}"
+        )
     if start_if_stopped:
         emit("CONTAINER_READY", f"{label} image={env['image_id'][:19]}")
     return {**node, "ssh": execution_ssh}
