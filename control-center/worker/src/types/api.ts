@@ -1,8 +1,8 @@
 export type WorkerId = "blue" | "yellow";
-export type Provider = "github" | "gitcode";
+export type Provider = "github" | "gitcode" | "lite-cli";
 export type Role = "admin" | "super";
 export type Phase = "QUEUED" | "RESERVED" | "STAGING" | "RUNNING" | "CLEANING";
-export type CaseKind = "train" | "npu_smoke" | "worker_probe" | "test_worker_deploy" | "test_worker_cleanup";
+export type CaseKind = "train" | "npu_smoke" | "cli" | "worker_probe" | "test_worker_deploy" | "test_worker_cleanup";
 export type Occupancy = "LEASED" | "UNKNOWN_BUSY" | "CONFIRMED_IDLE";
 export type CommandStatus = "PENDING" | "ACKED" | "APPLIED" | "PARTIAL_APPLIED" | "NOOP" | "CONFLICT" | "FAILED" | "EXPIRED";
 
@@ -301,4 +301,48 @@ export interface WorkflowPriorityOp {
   op_id: string;
   queue_version: number;
   status: "PENDING" | "NOOP" | "APPLIED" | "CONFLICT" | "FAILED";
+}
+
+export type CliTaskStatus =
+  | "queued"
+  | "staging"
+  | "running"
+  | "cancelling"
+  | "passed"
+  | "failed"
+  | "timed_out"
+  | "cancelled";
+
+export interface CliTaskView {
+  task_id: string;
+  version_id: string;
+  user_id: string;
+  task_name: string;
+  pool: string;
+  worker: WorkerId | null;
+  status: CliTaskStatus;
+  nnodes: number;
+  ngpus_per_node: number;
+  shape: string;
+  timeout_minute: number;
+  image_ref: string;
+  image_digest: string;
+  gitea_repo: string;
+  git_ref: string;
+  git_commit: string;
+  commands?: Record<string, string>;
+  env?: Record<string, unknown>;
+  allocated_nodes: unknown[];
+  exit_codes: Record<string, number>;
+  result_dir: string | null;
+  stage_timings: Record<string, number>;
+  queue_priority: number;
+  queue_pos: number | null;
+  can_move_up: boolean;
+  cancel_requested: boolean;
+  can_start?: boolean;
+  created_at: number;
+  updated_at: number;
+  started_at: number | null;
+  finished_at: number | null;
 }

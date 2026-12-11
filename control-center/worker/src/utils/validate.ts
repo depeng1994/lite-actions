@@ -38,8 +38,16 @@ export const CASE_ID = /^case_[0-9]{3}_[a-z][a-z0-9_]{0,79}$/;
 export const TID = /^[a-f0-9]{12}$/;
 export const TEST_WORKER_ID = /^(blue|yellow)-test-id[0-9]{1,20}a[0-9]{1,4}$/;
 export const SHA40 = /^[0-9a-f]{40}$/;
+export const CLI_VERSION_ID = /^[a-f0-9]{12,64}$/;
+export const CLI_USER_ID = /^[A-Za-z0-9_-]{1,64}$/;
+export const IMAGE_DIGEST = /^sha256:[a-f0-9]{64}$/;
+export const CLI_IMAGE_REF = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,440}@sha256:[a-f0-9]{64}$/;
+export const CLI_GIT_REF = /^refs\/runs\/[A-Za-z0-9_-]{1,128}$/;
+export const CLI_TASK_STATUSES = [
+  "queued", "staging", "running", "cancelling", "passed", "failed", "timed_out", "cancelled",
+] as const;
 export const PHASES = ["QUEUED", "RESERVED", "STAGING", "RUNNING", "CLEANING"] as const;
-export const CASE_KINDS = ["npu_smoke", "train", "worker_probe", "test_worker_deploy", "test_worker_cleanup"] as const;
+export const CASE_KINDS = ["npu_smoke", "train", "cli", "worker_probe", "test_worker_deploy", "test_worker_cleanup"] as const;
 export const STATUSES = ["PASS", "FAIL", "TIMED_OUT", "CANCELLED", "INFRA_ERROR", "RESOURCE_TIMEOUT", "NOT_RUN"] as const;
 
 export function isTestWorkerId(value: unknown): value is string {

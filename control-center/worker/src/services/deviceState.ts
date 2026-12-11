@@ -1,3 +1,4 @@
+import type {SqlStore} from "../storage/sqlStore";
 import type {DeviceCardOccupant, DeviceCardState, DeviceGroup, DeviceHealth, OccupancyOccupant, QrunPolicy, WorkerId, WorkerStatus} from "../types/api";
 
 export interface WorkerRow {
@@ -237,4 +238,15 @@ export function projectDevice(now: number, input: {
     ...(occupants.length ? {occupants} : {}),
     ...(cards.length ? {cards} : {}),
   };
+}
+
+export async function loadLatestPools(db: SqlStore): Promise<Pools> {
+  const row = await db.prepare("SELECT config_json FROM pools_configs ORDER BY revision DESC LIMIT 1")
+    .first<{config_json: string}>();
+  if (!row?.config_json) return {};
+  try {
+    return JSON.parse(row.config_json) as Pools;
+  } catch {
+    return {};
+  }
 }

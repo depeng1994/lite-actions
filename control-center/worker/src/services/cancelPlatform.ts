@@ -39,6 +39,7 @@ export async function appJwt(env: Env, now: number): Promise<string> {
 }
 
 export function supportsCancel(env: Env, provider: Provider, repo: string) {
+  if (provider === "lite-cli") return false;
   if (provider === "gitcode") return Boolean(env.GITCODE_CANCEL_TOKEN);
   const row = installations.get(env.GITHUB_APP_ID + "/" + repo.toLowerCase());
   return Boolean(row?.id && row.until > Date.now() / 1000);

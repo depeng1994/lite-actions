@@ -63,8 +63,8 @@ export const initialNodes = [];
 export const accounts = [];
 
 export const statusTone = {
-  "排队中": "amber", "准备中": "blue", "运行中": "teal", "清理中": "amber",
-  "成功": "teal", "失败": "red", "已取消": "gray",
+  "排队中": "amber", "准备中": "blue", "运行中": "teal", "清理中": "amber", "取消中": "amber",
+  "成功": "teal", "失败": "red", "超时": "red", "已取消": "gray",
 };
 
 export function workflowKey({platform, repo, id, attempt, isTest}) {

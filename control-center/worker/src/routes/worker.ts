@@ -55,7 +55,7 @@ export function workerRoutes(router: Router) {
       const row = object(value, "pool receipt");
       return {
         p: string(row.p, "pool", 64, POOL),
-        k: member(row.k, "kind", ["train", "npu_smoke"] as const),
+        k: member(row.k, "kind", ["train", "npu_smoke", "cli"] as const),
         st: member(row.st, "pool status", ["APPLIED", "NOOP", "CONFLICT", "FAILED"] as const),
         c: integer(row.c, "pool count", 0, 100000),
       };

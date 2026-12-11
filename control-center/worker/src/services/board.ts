@@ -71,7 +71,7 @@ async function summaries(context: Context, rows: TaskRow[]): Promise<TaskSummary
       allocation: allocations,
       ...estimate(samples.get(durationKey(shape)) ?? [], context.now, row.running_at ?? row.reserved_at),
       can_move_up: row.phase === "QUEUED" && row.is_test !== 1 && kind !== "worker_probe"
-        && kind !== "test_worker_deploy" && kind !== "test_worker_cleanup" && (row.queue_pos ?? 0) > 0,
+        && kind !== "test_worker_deploy" && kind !== "test_worker_cleanup" && kind !== "cli" && (row.queue_pos ?? 0) > 0,
       cancel_supported: Boolean(row.phase) && canCancel(context, provider, repo), run_url: runUrl(row),
     };
   }));
