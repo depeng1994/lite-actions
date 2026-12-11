@@ -1,8 +1,11 @@
 import {type Context, HttpError} from "../router";
-import type {ClusterPreview, HostQrunRuntime, QrunPolicy, WorkerId} from "../types/api";
+import type {ClusterPreview, HostQrunRuntime, QrunPolicy, SchedulingMode, WorkerId} from "../types/api";
 import {auditStatement} from "./audit";
 import {pepper} from "./auth";
-import {aggregateHealth, type GroupRow, groups, isPoolVisible, overlaps, type Pool, type PoolGroup, type PoolNode, type Pools, projectDevice, type RawAllocation, type WorkerRow} from "./deviceState";
+import {
+  aggregateHealth, type GroupRow, groups, hostRuntimeEnabled, isPoolVisible, overlaps, type Pool, type PoolGroup,
+  type PoolNode, type Pools, projectDevice, type RawAllocation, resolveNodeSchedulingMode, SCHEDULING_MODES, type WorkerRow,
+} from "./deviceState";
 import {hmac, safeHashEqual, sha256} from "../utils/crypto";
 import {nodeIdentity} from "../utils/mask";
 import {array, devices, hostId, integer, invalid, member, object, POOL, string} from "../utils/validate";
@@ -11,8 +14,15 @@ const ZONES = ["blue", "yellow"] as const;
 const ACTIVE = ["RESERVED", "STAGING", "RUNNING", "CLEANING"];
 const ALIAS = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,100}$/;
 const HEX = /^[a-f0-9]{64}$/;
+const STAGE_ROOT = /^\/[A-Za-z0-9_./-]{1,200}$/;
+const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const ASSETS_GROUP = /^[A-Za-z0-9._-]{1,64}$/;
+const RESERVED_RUNTIME_ENV = new Set([
+  "ASCEND_RT_VISIBLE_DEVICES", "ASCEND_SET_ENV_PATH", "CKPT_SAVE_LOAD_PATH", "GLOO_SOCKET_IFNAME",
+  "HCCL_IF_IP", "HCCL_SOCKET_IFNAME", "LITE_CI_JOB_ID", "NGPU", "NNODES", "NODE_IPS", "NODE_RANK",
+]);
 type Revision = {revision: number; config_json: string; sha256: string};
-type ImpactGroup = ClusterPreview["affected_groups"][number] & {paused: boolean};
+type ImpactGroup = ClusterPreview["affected_groups"][number] & {paused: boolean; scheduling_mode: SchedulingMode};
 type Edit = Awaited<ReturnType<typeof plan>>;
 const GROUP_KEY = ["pool_name","worker_id","host_id","devices"] as const;
 const configTag = (pool: Pool, node: PoolNode, group: PoolGroup) =>
@@ -26,6 +36,7 @@ function configGroups(pools: Pools): ImpactGroup[] {
   return Object.entries(pools).flatMap(([pool_name, pool]) => groups(pool).map(({node, group}) => ({
     worker_id: pool.owner, pool_name, host_id: node.host_id, devices: [...group.devices].sort((a,b) => a-b),
     paused: configTag(pool, node, group),
+    scheduling_mode: resolveNodeSchedulingMode(pool, node),
   })));
 }
 
@@ -68,6 +79,28 @@ export function validateQrunPolicy(raw: unknown): QrunPolicy {
   };
 }
 
+function validateSchedulingMode(raw: unknown, observeOnly = false): SchedulingMode {
+  const mode = member(raw, "scheduling_mode", SCHEDULING_MODES);
+  if (observeOnly && mode !== "qrun") invalid("observe_only pool cannot leave qrun scheduling_mode");
+  return mode;
+}
+
+function validateStageRoot(raw: unknown) {
+  const root = string(raw, "stage_root", 201, STAGE_ROOT);
+  const normalized = root.replace(/\/+$/, "");
+  if (!normalized || normalized.split("/").includes("..")) invalid("stage_root");
+}
+
+function validateRuntimeEnv(raw: unknown) {
+  const env = object(raw, "runtime_env");
+  const entries = Object.entries(env);
+  if (entries.length > 64) invalid("runtime_env");
+  for (const [key, value] of entries) {
+    if (!ENV_KEY.test(key) || RESERVED_RUNTIME_ENV.has(key)) invalid("runtime_env key");
+    if (typeof value !== "string" || value.length > 1024 || /[\0\r\n]/.test(value)) invalid("runtime_env value");
+  }
+}
+
 function validateGroup(raw: unknown, inventory: number[]): PoolGroup {
   const group = object(raw, "allocation_group");
   paused(group);
@@ -77,14 +110,21 @@ function validateGroup(raw: unknown, inventory: number[]): PoolGroup {
   if (Object.keys(group).some(key => !["devices", "verified", "paused"].includes(key))) invalid("group fields");
   return {...group, devices: ids, verified: group.verified} as PoolGroup;
 }
-function validateNode(raw: unknown, requireFingerprint: boolean) {
+function validateNode(raw: unknown, requireFingerprint: boolean, observeOnly = false) {
   const node = object(raw, "node");
   const allowed = ["host_id","ssh","host_ssh","broadcast_ssh","node_ip","network_interface","device_ids","allocation_groups",
-    "capabilities","machine_fingerprint","environments","paused","occupancy_policy","priority","pythonpath","qrun_policy","qrun_only"];
+    "capabilities","machine_fingerprint","environments","paused","occupancy_policy","priority","pythonpath","qrun_policy","qrun_only",
+    "scheduling_mode","stage_root","stage_min_free_gb","stage_retention_days","runtime_env","assets_group"];
   if (Object.keys(node).some(key => !allowed.includes(key))) invalid("node fields");
   paused(node);
   if (node.qrun_policy !== undefined) node.qrun_policy = validateQrunPolicy(node.qrun_policy);
   if (node.qrun_only !== undefined && typeof node.qrun_only !== "boolean") invalid("node qrun_only");
+  if (node.scheduling_mode !== undefined) node.scheduling_mode = validateSchedulingMode(node.scheduling_mode, observeOnly);
+  if (node.stage_root !== undefined) validateStageRoot(node.stage_root);
+  if (node.stage_min_free_gb !== undefined) integer(node.stage_min_free_gb, "stage_min_free_gb", 0, 1000000);
+  if (node.stage_retention_days !== undefined) integer(node.stage_retention_days, "stage_retention_days", 1, 3650);
+  if (node.runtime_env !== undefined) validateRuntimeEnv(node.runtime_env);
+  if (node.assets_group !== undefined) string(node.assets_group, "assets_group", 64, ASSETS_GROUP);
   hostId(node.host_id);
   string(node.ssh, "ssh", 101, ALIAS);
   if (node.host_ssh != null) string(node.host_ssh, "host_ssh", 101, ALIAS);
@@ -140,7 +180,14 @@ function validatePools(pools: Pools) {
     if (pool.visibility !== undefined) member(pool.visibility, "visibility", ["public", "authenticated"] as const);
     if (pool.qrun_policy !== undefined) validateQrunPolicy(pool.qrun_policy);
     if (pool.qrun_only !== undefined && typeof pool.qrun_only !== "boolean") invalid("pool qrun_only");
-    const allowed = ["type","owner","enabled","paused","observe_only","visibility","qrun_policy","qrun_only","force_reclaim",
+    if (pool.scheduling_mode !== undefined) validateSchedulingMode(pool.scheduling_mode, Boolean(pool.observe_only));
+    if (pool.stage_root !== undefined) validateStageRoot(pool.stage_root);
+    if (pool.stage_min_free_gb !== undefined) integer(pool.stage_min_free_gb, "stage_min_free_gb", 0, 1000000);
+    if (pool.stage_retention_days !== undefined) integer(pool.stage_retention_days, "stage_retention_days", 1, 3650);
+    if (pool.runtime_env !== undefined) validateRuntimeEnv(pool.runtime_env);
+    if (pool.assets_group !== undefined) string(pool.assets_group, "assets_group", 64, ASSETS_GROUP);
+    const allowed = ["type","owner","enabled","paused","observe_only","visibility","qrun_policy","qrun_only","scheduling_mode",
+      "stage_root","stage_min_free_gb","stage_retention_days","runtime_env","assets_group","force_reclaim",
       "process_indexing","nodes","max_jobs_per_host","notes","verified_multinode_allocations","default_docker"];
     if (Object.keys(pool).some(key => !allowed.includes(key))) invalid("pool fields");
     if (pool.max_jobs_per_host != null) integer(pool.max_jobs_per_host, "max_jobs_per_host", 1, 64);
@@ -148,7 +195,7 @@ function validatePools(pools: Pools) {
     if (pool.notes != null) string(pool.notes, "notes", 2048);
     const groupsByNode = new Map<string, Set<string>>();
     for (const raw of array(pool.nodes, "nodes", 64)) {
-      const node = validateNode(raw, false);
+      const node = validateNode(raw, false, Boolean(pool.observe_only));
       if (hosts.has(node.host_id) || (node.machine_fingerprint && fingerprints.has(node.machine_fingerprint))) {
         throw new HttpError(409, "DUPLICATE_NODE");
       }
@@ -173,7 +220,8 @@ function validatePools(pools: Pools) {
 }
 
 type ClusterOp = "PAUSE" | "RESUME" | "DRAIN" | "ADD_POOL" | "ADD_NODE" | "ADD_DEVICE_GROUP" |
-  "DELETE_POOL" | "DELETE_NODE" | "DELETE_DEVICE_GROUP" | "SET_OCCUPANCY_POLICY" | "SET_QRUN_POLICY" | "SET_QRUN_ONLY";
+  "DELETE_POOL" | "DELETE_NODE" | "DELETE_DEVICE_GROUP" | "SET_OCCUPANCY_POLICY" | "SET_QRUN_POLICY" | "SET_QRUN_ONLY" |
+  "SET_SCHEDULING_MODE";
 
 function resolveQrunOnlyFlag(input: Record<string, unknown>): boolean {
   const raw = input.qrun_only !== undefined
@@ -185,10 +233,19 @@ function resolveQrunOnlyFlag(input: Record<string, unknown>): boolean {
   return raw;
 }
 
+function resolveTargetSchedulingMode(input: Record<string, unknown>): "qrun" | "lite-actions" {
+  const raw = input.mode ?? input.target_mode
+    ?? (input.value && typeof input.value === "object" && !Array.isArray(input.value)
+      ? (input.value as Record<string, unknown>).mode ?? (input.value as Record<string, unknown>).target_mode
+      : input.value);
+  return member(raw, "mode", ["qrun", "lite-actions"] as const);
+}
+
 function operate(old: Pools, input: Record<string, unknown>): {pools: Pools; operationSummary: Record<string, unknown>} {
   const pools = structuredClone(old);
   const op = member(input.op, "operation", ["PAUSE","RESUME","DRAIN","ADD_POOL","ADD_NODE","ADD_DEVICE_GROUP",
-    "DELETE_POOL","DELETE_NODE","DELETE_DEVICE_GROUP","SET_OCCUPANCY_POLICY","SET_QRUN_POLICY","SET_QRUN_ONLY"] as const) as ClusterOp;
+    "DELETE_POOL","DELETE_NODE","DELETE_DEVICE_GROUP","SET_OCCUPANCY_POLICY","SET_QRUN_POLICY","SET_QRUN_ONLY",
+    "SET_SCHEDULING_MODE"] as const) as ClusterOp;
   const name = string(input.pool, "pool", 64, POOL);
   if (!name || ["__proto__","constructor","prototype"].includes(name)) invalid("pool");
   const pool = Object.hasOwn(pools, name) ? pools[name] : undefined;
@@ -208,6 +265,35 @@ function operate(old: Pools, input: Record<string, unknown>): {pools: Pools; ope
   if (op === "DELETE_POOL") {
     delete pools[name];
     return {pools, operationSummary: {op, pool: name}};
+  }
+  if (op === "SET_SCHEDULING_MODE") {
+    if (pool.observe_only) throw new HttpError(409, "OBSERVE_ONLY_POOL");
+    if (input.scope !== undefined && input.scope !== "node") invalid("scope");
+    const targetHost = hostId(input.host_id);
+    const node = pool.nodes.find(item => item.host_id === targetHost);
+    if (!node) throw new HttpError(404, "NODE_NOT_FOUND");
+    const targetMode = resolveTargetSchedulingMode(input);
+    const current = resolveNodeSchedulingMode(pool, node);
+    let nextMode: SchedulingMode;
+    if (targetMode === "lite-actions") {
+      if (current === "lite-actions") throw new HttpError(409, "MODE_ALREADY_ACTIVE");
+      if (current === "draining_to_la") throw new HttpError(409, "MODE_TRANSITION_IN_PROGRESS");
+      nextMode = current === "draining_to_qrun" ? "lite-actions" : "draining_to_la";
+      node.scheduling_mode = nextMode;
+      if (nextMode === "lite-actions") node.qrun_only = false;
+    } else {
+      if (current === "qrun") throw new HttpError(409, "MODE_ALREADY_ACTIVE");
+      if (current === "draining_to_qrun") throw new HttpError(409, "MODE_TRANSITION_IN_PROGRESS");
+      nextMode = current === "draining_to_la" ? "qrun" : "draining_to_qrun";
+      node.scheduling_mode = nextMode;
+      if (nextMode === "qrun") node.qrun_only = true;
+    }
+    return {
+      pools,
+      operationSummary: {
+        op, pool: name, scope: "node", host_id: targetHost, mode: targetMode, from_mode: current, next_mode: nextMode,
+      },
+    };
   }
   if (op === "SET_QRUN_POLICY" || op === "SET_QRUN_ONLY") {
     if (op === "SET_QRUN_ONLY" && !pool.observe_only) throw new HttpError(403, "OBSERVE_ONLY_REQUIRED");
@@ -351,11 +437,14 @@ async function plan(context: Context, input: Record<string, unknown>, rollback =
     return group.host_id === target.host_id && JSON.stringify(group.devices) === JSON.stringify(target.devices);
   };
   const affected = [
-    ...before.filter(group => !following.has(groupKey(group)) || following.get(groupKey(group))!.paused !== group.paused ||
-      (isDrain && matchesTarget(group))),
+    ...before.filter(group => {
+      const nextGroup = following.get(groupKey(group));
+      return !nextGroup || nextGroup.paused !== group.paused || nextGroup.scheduling_mode !== group.scheduling_mode
+        || (isDrain && matchesTarget(group));
+    }),
     ...after.filter(group => !prior.has(groupKey(group))),
   ];
-  const affected_groups = affected.map(({paused: _, ...group}) => group);
+  const affected_groups = affected.map(({paused: _, scheduling_mode: __, ...group}) => group);
   const affected_combinations = Object.entries(old).flatMap(([pool_name, pool]) =>
     (pool.verified_multinode_allocations ?? []).filter(bundle => affected.some(group =>
       group.pool_name === pool_name && overlaps(group.host_id, group.devices, bundle)))
@@ -543,7 +632,7 @@ export async function cluster(context: Context) {
     db.prepare("SELECT * FROM device_group_states"),
     db.prepare(`SELECT worker_id,target_pool,allocation_json FROM tasks_active
       WHERE phase IN ('RESERVED','STAGING','RUNNING','CLEANING')`),
-    db.prepare("SELECT pool_name,host_id,qrun_effective_timeout_sec,qrun_policy_json,qrun_only,reported_at FROM host_runtime_states"),
+    db.prepare("SELECT pool_name,host_id,qrun_effective_timeout_sec,qrun_policy_json,qrun_only,scheduling_mode,active_qrun_jobs,reported_at FROM host_runtime_states"),
     ...(context.principal ? [db.prepare(`SELECT revision,sha256,created_at,created_by,rollback_from_rev,diff_summary_json
       FROM pools_configs ORDER BY revision DESC LIMIT 50`),
       db.prepare("SELECT target_key,note FROM cluster_resource_notes")] : []),
@@ -561,7 +650,8 @@ export async function cluster(context: Context) {
     .map(row => ({worker_id: row.worker_id, target_pool: row.target_pool, allocation: JSON.parse(row.allocation_json || "[]") as RawAllocation[]}));
   const runtimeRows = (results[6].results ?? []) as Array<{
     pool_name: string; host_id: string; qrun_effective_timeout_sec: number | null;
-    qrun_policy_json: string | null; qrun_only: number | null; reported_at: number;
+    qrun_policy_json: string | null; qrun_only: number | null;
+    scheduling_mode: SchedulingMode | null; active_qrun_jobs: number | null; reported_at: number;
   }>;
   const runtimeMap = new Map<string, HostQrunRuntime>(runtimeRows.map(row => {
     let applied_policy: QrunPolicy | null = null;
@@ -572,6 +662,8 @@ export async function cluster(context: Context) {
       effective_timeout_sec: row.qrun_effective_timeout_sec ?? null,
       applied_policy,
       qrun_only: row.qrun_only == null ? null : Boolean(row.qrun_only),
+      mode: row.scheduling_mode ?? null,
+      active_qrun_jobs: row.active_qrun_jobs ?? null,
       reported_at: row.reported_at ?? null,
     }];
   }));
@@ -617,6 +709,10 @@ export async function cluster(context: Context) {
           }));
           const nodeHealth = aggregateHealth(allocation_groups.map(group => group.health));
           const qrunRuntime = runtimeMap.get(JSON.stringify([poolName, node.host_id])) ?? null;
+          const schedulingMode = resolveNodeSchedulingMode(value, node);
+          const activeLaLeases = activeLeases.filter(lease =>
+            lease.worker_id === value.owner && lease.target_pool === poolName
+            && lease.allocation.some(alloc => alloc.host_id === node.host_id)).length;
           return {
             ...node,
             draining: isNodeDraining(poolName, node.host_id),
@@ -625,6 +721,9 @@ export async function cluster(context: Context) {
             last_online_at: nodeHealth.last_online_at,
             qrun_policy: node.qrun_policy ?? null,
             qrun_only: node.qrun_only ?? null,
+            scheduling_mode: schedulingMode,
+            mode_switch_supported: !value.observe_only && hostRuntimeEnabled(value, node),
+            active_la_leases: activeLaLeases,
             ...(qrunRuntime ? {qrun_runtime: qrunRuntime} : {}),
             allocation_groups,
           };
@@ -667,6 +766,7 @@ export async function cluster(context: Context) {
             ...await nodeIdentity(pepper(context), node.host_id, false),
             paused: Boolean(node.paused),
             draining: isNodeDraining(poolName, node.host_id),
+            scheduling_mode: resolveNodeSchedulingMode(value, node),
             quarantined: allocation_groups.some(group => group.quarantined),
             health: nodeHealth,
             last_online_at: nodeHealth.last_online_at,
@@ -741,4 +841,144 @@ export async function setClusterNote(context: Context, input: Record<string, unk
     await auditStatement(context, "CLUSTER_NOTE_SET", "configuration", key, {summary: {note}}),
   ]);
   return {note};
+}
+
+export interface NodeModeTransition {
+  poolName: string;
+  hostId: string;
+  from: "draining_to_la" | "draining_to_qrun";
+  to: "lite-actions" | "qrun";
+  reason: string;
+}
+
+/** Atomically complete draining scheduling-mode transitions without disrupting in-flight jobs. */
+export async function completeNodeModeTransitions(
+  context: Context,
+  transitions: readonly NodeModeTransition[],
+): Promise<{transitioned: Array<{poolName: string; hostId: string; mode: SchedulingMode}>; revision: number | null}> {
+  if (!transitions.length) return {transitioned: [], revision: null};
+  const db = context.env.DB;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const base = await db.prepare("SELECT revision,config_json,sha256 FROM pools_configs ORDER BY revision DESC LIMIT 1")
+      .first<Revision>();
+    if (!base) return {transitioned: [], revision: null};
+    const next = JSON.parse(base.config_json) as Pools;
+    const applied: Array<{pool: string; host_id: string; from: string; to: SchedulingMode; reason: string}> = [];
+    const affectedZones = new Set<WorkerId>();
+    for (const item of transitions) {
+      const pool = Object.hasOwn(next, item.poolName) ? next[item.poolName] : undefined;
+      if (!pool || pool.observe_only) continue;
+      const node = pool.nodes.find(candidate => candidate.host_id === item.hostId);
+      if (!node || resolveNodeSchedulingMode(pool, node) !== item.from) continue;
+      node.scheduling_mode = item.to;
+      node.qrun_only = item.to === "qrun";
+      applied.push({pool: item.poolName, host_id: item.hostId, from: item.from, to: item.to, reason: item.reason});
+      affectedZones.add(pool.owner);
+    }
+    if (!applied.length) return {transitioned: [], revision: null};
+    validatePools(next);
+    const config_json = JSON.stringify(next);
+    const sha = await sha256(config_json);
+    const revision = base.revision + 1;
+    const zones = [...affectedZones];
+    const diffSummary = {
+      base_revision: base.revision,
+      operation: {op: "COMPLETE_SCHEDULING_MODE", transitions: applied},
+    };
+    try {
+      const status = await db.batch([
+        db.prepare(`INSERT INTO pools_configs(revision,sha256,config_json,diff_summary_json,created_by,created_at,rollback_from_rev)
+          VALUES (?,?,?,?,?,?,NULL)`).bind(revision, sha, config_json, JSON.stringify(diffSummary), "system", context.now),
+        ...zones.map(zone => db.prepare(`
+          INSERT INTO commands(cmd_id,worker_id,cmd_type,payload_json,status,created_by,created_at)
+          VALUES (?,?,'SYNC_CONFIG',?,'PENDING','system',?)`).bind(
+          "cmd_" + crypto.randomUUID(), zone,
+          JSON.stringify({revision, sha256: sha, drain_action: null, drain_target: null, drain_cancel_keys: []}),
+          context.now,
+        )),
+        await auditStatement(context, "AUTO_SCHEDULING_MODE", "configuration", String(revision), {
+          summary: {sha256: sha, affected_workers: zones, operation: diffSummary.operation},
+        }),
+      ]);
+      if (status[0].meta.changes === 1) {
+        return {
+          transitioned: applied.map(entry => ({poolName: entry.pool, hostId: entry.host_id, mode: entry.to})),
+          revision,
+        };
+      }
+    } catch (error) {
+      if (attempt === 0 && String(error).includes("UNIQUE constraint failed: pools_configs.revision")) continue;
+      throw error;
+    }
+  }
+  return {transitioned: [], revision: null};
+}
+
+/** Complete draining_to_qrun -> qrun for nodes once the worker stopped scheduling and all LA leases released. */
+export async function reconcileDrainingToQrun(
+  context: Context,
+  workerId: WorkerId,
+): Promise<Array<{poolName: string; hostId: string; mode: SchedulingMode}>> {
+  const db = context.env.DB;
+  const latest = await db.prepare("SELECT revision,config_json FROM pools_configs ORDER BY revision DESC LIMIT 1")
+    .first<{revision: number; config_json: string}>();
+  if (!latest) return [];
+  const pools = JSON.parse(latest.config_json) as Pools;
+  const candidates: Array<{poolName: string; hostId: string}> = [];
+  for (const [poolName, pool] of Object.entries(pools)) {
+    if (pool.owner !== workerId || pool.observe_only) continue;
+    for (const node of pool.nodes) {
+      if (resolveNodeSchedulingMode(pool, node) === "draining_to_qrun") {
+        candidates.push({poolName, hostId: node.host_id});
+      }
+    }
+  }
+  if (!candidates.length) return [];
+
+  const appliedRev = await db.prepare("SELECT applied_rev FROM workers WHERE worker_id=?")
+    .bind(workerId).first<number>("applied_rev") ?? 0;
+  let appliedPools: Pools | null = null;
+  if (appliedRev === latest.revision) {
+    appliedPools = pools;
+  } else if (appliedRev > 0) {
+    const appliedRow = await db.prepare("SELECT config_json FROM pools_configs WHERE revision=?")
+      .bind(appliedRev).first<{config_json: string}>();
+    if (appliedRow?.config_json) appliedPools = JSON.parse(appliedRow.config_json) as Pools;
+  }
+  if (!appliedPools) return [];
+
+  const confirmed = candidates.filter(({poolName, hostId: targetHost}) => {
+    const appliedPool = Object.hasOwn(appliedPools!, poolName) ? appliedPools![poolName] : undefined;
+    if (!appliedPool || appliedPool.enabled === false) return true;
+    const appliedNode = appliedPool.nodes.find(item => item.host_id === targetHost);
+    if (!appliedNode || appliedNode.paused) return true;
+    return resolveNodeSchedulingMode(appliedPool, appliedNode) !== "lite-actions";
+  });
+  if (!confirmed.length) return [];
+
+  const activeRows = await db.prepare(`
+    SELECT target_pool,allocation_json FROM tasks_active
+    WHERE worker_id=? AND phase IN ('RESERVED','STAGING','RUNNING','CLEANING')
+  `).bind(workerId).all<{target_pool: string; allocation_json: string}>();
+  const leasedNodes = new Set<string>();
+  for (const row of activeRows.results) {
+    let allocs: RawAllocation[] = [];
+    try { allocs = JSON.parse(row.allocation_json || "[]") as RawAllocation[]; } catch { allocs = []; }
+    for (const entry of allocs) {
+      leasedNodes.add(`${row.target_pool}\0${entry.host_id}`);
+    }
+  }
+
+  const ready: NodeModeTransition[] = confirmed
+    .filter(item => !leasedNodes.has(`${item.poolName}\0${item.hostId}`))
+    .map(item => ({
+      poolName: item.poolName,
+      hostId: item.hostId,
+      from: "draining_to_qrun",
+      to: "qrun",
+      reason: "la_leases_drained",
+    }));
+  if (!ready.length) return [];
+  const {transitioned} = await completeNodeModeTransitions(context, ready);
+  return transitioned;
 }

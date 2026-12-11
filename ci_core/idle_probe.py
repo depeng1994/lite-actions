@@ -8,6 +8,7 @@ import threading
 import time
 from pathlib import Path
 
+from ci_core.config import node_scheduling_mode
 from ci_core.executor import _process_rows
 from ci_core.permissions import DIAGNOSTIC_DIR_MODE, DIAGNOSTIC_FILE_MODE
 from ci_core.resources import (
@@ -58,6 +59,8 @@ def observe(worker, pools, records, *, execute=run, extra_leased=None):
         ):
             continue
         for node in pool["nodes"]:
+            if node_scheduling_mode(pool, node) == "qrun":
+                continue
             host = node["host_id"]
             available = []
             for group in node.get("allocation_groups", []):
@@ -132,6 +135,8 @@ def observe_health(
         if pool.get("owner") != worker or pool.get("observe_only"):
             continue
         for node in pool["nodes"]:
+            if node_scheduling_mode(pool, node) == "qrun":
+                continue
             host = node["host_id"]
             groups = [group["devices"] for group in node.get("allocation_groups", [])]
             if refresh:

@@ -654,11 +654,65 @@ export function ResourceStatus({ health, configStatus, node, group, quarantined 
 const QRUN_ONLY_TOOLTIP = "此场景下面会每10秒自动kill非Qrun拉起的进程，可以点击暂停和开始";
 
 export function formatClusterOperationDetail(op) {
-  if (!op?.op || !op.pool) return "";
+  if (!op?.op) return "";
+  if (op.op === "COMPLETE_SCHEDULING_MODE" && Array.isArray(op.transitions)) {
+    const items = op.transitions.map((entry) => `${entry.pool}/${entry.host_id}→${entry.to}`).join("、");
+    return `调度模式自动切换完成（${items}）`;
+  }
+  if (!op.pool) return "";
   const target = `${op.pool}${op.host_id ? ` / ${op.host_id}` : " · 整池"}`;
   if (op.op === "SET_QRUN_ONLY") return `qrun only ${op.qrun_only ? "开始" : "暂停"}（${target}）`;
   if (op.op === "SET_QRUN_POLICY") return `qrun 超时策略（${target}）`;
+  if (op.op === "SET_SCHEDULING_MODE") return `调度模式→${op.next_mode || op.mode}（${target}）`;
   return `${op.op}（${op.pool}${op.host_id ? ` / ${op.host_id}` : ""}）`;
+}
+
+export function formatSchedulingMode(mode, runtime = null, activeLaLeases = 0) {
+  const syncing = Boolean(runtime?.mode && mode && runtime.mode !== mode);
+  if (mode === "draining_to_la") {
+    const detail = runtime?.active_qrun_jobs != null
+      ? `剩余 ${runtime.active_qrun_jobs} 个 qrun 任务`
+      : "等待 qrun 任务结束";
+    return {
+      label: "排空→LA",
+      tone: "amber",
+      targetMode: "qrun",
+      actionLabel: "取消切换",
+      draining: true,
+      summary: `${detail}${syncing ? " · 同步中…" : ""}`,
+    };
+  }
+  if (mode === "draining_to_qrun") {
+    const detail = activeLaLeases > 0
+      ? `剩余 ${activeLaLeases} 个 LA 租约`
+      : "等待 Worker 确认排空";
+    return {
+      label: "排空→qrun",
+      tone: "amber",
+      targetMode: "lite-actions",
+      actionLabel: "取消切换",
+      draining: true,
+      summary: `${detail}${syncing ? " · 同步中…" : ""}`,
+    };
+  }
+  if (mode === "lite-actions") {
+    return {
+      label: "Lite Actions",
+      tone: "teal",
+      targetMode: "qrun",
+      actionLabel: "切至 qrun",
+      draining: false,
+      summary: syncing ? "同步中…" : "",
+    };
+  }
+  return {
+    label: "qrun",
+    tone: "blue",
+    targetMode: "lite-actions",
+    actionLabel: "切至 LA",
+    draining: false,
+    summary: syncing ? "同步中…" : "",
+  };
 }
 
 export function formatQrunOnlySummary(enabled, runtime) {
@@ -763,7 +817,7 @@ function NoteCell({ target, note = "", saveNote }) {
   </td>;
 }
 
-function ClusterRow({ target, status, nodes, config, canManage, open, showResource, node, group, observeOnly = false, toggleQrunOnly, saveClusterNote }) {
+function ClusterRow({ target, status, nodes, config, canManage, open, showResource, node, group, observeOnly = false, toggleQrunOnly, switchSchedulingMode, saveClusterNote }) {
   const health = resourceHealth(node ? [node] : nodes, group);
   const quarantined = Boolean(group ? node.quarantinedGroups?.includes(group) : node?.quarantinedGroups?.length);
   const poolKey = poolId(target.worker, target.pool);
@@ -771,6 +825,10 @@ function ClusterRow({ target, status, nodes, config, canManage, open, showResour
   const poolPolicy = poolMeta.qrunPolicy || null;
   const currentPolicy = node ? (node.qrunPolicy || poolPolicy) : poolPolicy;
   const showNodeQrun = !node || !group || node.groups[0] === group;
+  const modeSwitchSupported = Boolean(!observeOnly && node?.modeSwitchSupported);
+  const schedulingModeInfo = modeSwitchSupported && showNodeQrun
+    ? formatSchedulingMode(node.schedulingMode, node.qrunRuntime, node.activeLaLeases)
+    : null;
   const qrunSummary = observeOnly && showNodeQrun
     ? (node ? formatQrunPolicySummary(currentPolicy, node.qrunRuntime) : poolQrunDisplay(poolPolicy, nodes || []))
     : null;
@@ -787,6 +845,8 @@ function ClusterRow({ target, status, nodes, config, canManage, open, showResour
     <td className="nowrap">{group ? `${groupCardCount(node, group)} 卡` : node ? `${node.cards} 卡 · ${node.groups.length} 组` : `${nodes.length} 节点 · ${nodes.reduce((sum, member) => sum + member.cards, 0)} 卡`}</td>
     <td>
       <ResourceStatus health={health} configStatus={status} quarantined={quarantined} node={node} group={group} observeOnly={observeOnly}>
+        {schedulingModeInfo && <Tag tone={schedulingModeInfo.tone}>{schedulingModeInfo.label}</Tag>}
+        {schedulingModeInfo?.summary && <small className="subtle">{schedulingModeInfo.summary}</small>}
         {qrunSummary && <small className="subtle">qrun 超时: {qrunSummary}</small>}
         {showNodeQrun && qrunOnlyState && <small className="subtle" title={QRUN_ONLY_TOOLTIP}>qrun only: {qrunOnlyState.summary}</small>}
       </ResourceStatus>
@@ -804,7 +864,16 @@ function ClusterRow({ target, status, nodes, config, canManage, open, showResour
           <button className="button small" disabled={Boolean(config.pending)} onClick={() => open({ type: "qrun-policy", target: policyTarget, policy: currentPolicy })}>配置超时</button>
           <ClusterControls target={target} state={status} config={config} open={open} withPause={false} />
         </div>
-      : <ClusterControls target={target} state={status} config={config} open={open} />}</td>}
+      : <div className="cluster-actions">
+          {schedulingModeInfo && <button
+            type="button"
+            className={`button small${schedulingModeInfo.draining ? " danger-subtle" : ""}`}
+            disabled={Boolean(config.pending)}
+            title="排空切换节点调度模式，不强杀在跑任务"
+            onClick={() => switchSchedulingMode?.(policyTarget, schedulingModeInfo.targetMode)}
+          >{schedulingModeInfo.actionLabel}</button>}
+          <ClusterControls target={target} state={status} config={config} open={open} />
+        </div>}</td>}
   </tr>;
 }
 
@@ -819,7 +888,7 @@ function syncStatusBadge(workerInfo, appliedRevision, desiredRevision) {
   return { tone: "amber", label: "等待 Worker 应用" };
 }
 
-export function ClusterView({ config, nodes, clusterPools = [], clusterHistory = [], rollbackCluster, saveClusterNote, toggleQrunOnly, canManage, open, audit, renderResourceDetail }) {
+export function ClusterView({ config, nodes, clusterPools = [], clusterHistory = [], rollbackCluster, saveClusterNote, toggleQrunOnly, switchSchedulingMode, canManage, open, audit, renderResourceDetail }) {
   const [worker, setWorker] = useState("Blue");
   const [selected, setSelected] = useState(null);
   const scoped = nodes.filter((node) => node.worker === worker);
@@ -869,7 +938,7 @@ export function ClusterView({ config, nodes, clusterPools = [], clusterHistory =
         <tbody>{pools.map((pool) => {
           const members = scoped.filter((node) => node.pool === pool);
           const target = { id: poolId(worker, pool), label: `${worker} / ${pool}`, worker, pool, type: "Pool" };
-          return <ClusterPool key={pool} target={target} members={members} config={config} open={open} canManage={canManage} showResource={setSelected} toggleQrunOnly={toggleQrunOnly} saveClusterNote={saveClusterNote} />;
+          return <ClusterPool key={pool} target={target} members={members} config={config} open={open} canManage={canManage} showResource={setSelected} toggleQrunOnly={toggleQrunOnly} switchSchedulingMode={switchSchedulingMode} saveClusterNote={saveClusterNote} />;
         })}
         {!pools.length && <tr><td className="empty" colSpan={canManage ? 7 : 5}>暂无已配置资源</td></tr>}
         </tbody>
@@ -901,9 +970,9 @@ export function ClusterView({ config, nodes, clusterPools = [], clusterHistory =
   </main>;
 }
 
-function ClusterPool({ target, members, config, canManage, open, showResource, toggleQrunOnly, saveClusterNote }) {
+function ClusterPool({ target, members, config, canManage, open, showResource, toggleQrunOnly, switchSchedulingMode, saveClusterNote }) {
   const observeOnly = Boolean(config.observeOnlyPools?.[target.id] || members.some((node) => node.observeOnly));
-  const properties = { config, canManage, open, showResource, observeOnly, toggleQrunOnly, saveClusterNote };
+  const properties = { config, canManage, open, showResource, observeOnly, toggleQrunOnly, switchSchedulingMode, saveClusterNote };
   return <>
     <ClusterRow {...properties} target={target} nodes={members} status={config.flags[target.id]} />
     {members.flatMap((node) => (node.groups.length
