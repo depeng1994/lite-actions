@@ -335,6 +335,7 @@ export interface CliTaskView {
   allocated_nodes: unknown[];
   exit_codes: Record<string, number>;
   result_dir: string | null;
+  assets_group: string | null;
   stage_timings: Record<string, number>;
   queue_priority: number;
   queue_pos: number | null;
@@ -345,4 +346,51 @@ export interface CliTaskView {
   updated_at: number;
   started_at: number | null;
   finished_at: number | null;
+}
+
+export type StageTimingKey = "submit_ms" | "stage_a_ms" | "stage_b_ms" | "stage_c_ms";
+
+export interface StageTimingStats {
+  key: StageTimingKey;
+  label: string;
+  sla_ms: number;
+  count: number;
+  min: number | null;
+  p50: number | null;
+  p95: number | null;
+  mean: number | null;
+  max: number | null;
+  sla_pass: boolean | null;
+}
+
+export interface StageAssetsGroupSummary {
+  assets_group: string;
+  task_count: number;
+  stage_b: StageTimingStats;
+}
+
+export interface TaskTimingRow {
+  task_id: string;
+  task_name: string;
+  user_id: string;
+  status: CliTaskStatus;
+  pool: string;
+  assets_group: string | null;
+  stage_timings: Record<string, number>;
+  created_at: number;
+  finished_at: number | null;
+}
+
+export interface TaskTimingsSummary {
+  filters: {
+    pool: string | null;
+    assets_group: string | null;
+    limit: number;
+  };
+  sample_tasks: number;
+  stages: Record<StageTimingKey, StageTimingStats>;
+  stage_b_by_assets_group: StageAssetsGroupSummary[];
+  available_assets_groups: string[];
+  tasks: TaskTimingRow[];
+  now: number;
 }

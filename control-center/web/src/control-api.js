@@ -421,6 +421,14 @@ export async function moveWorkflowUp(run, queueVersion) {
   }});
 }
 export async function priorityOpDetail(opId) { return request(`/admin/workflow-priority-ops/${encodeURIComponent(opId)}`); }
+export async function getCliTaskTimings(access = "public", options = {}) {
+  const query = new URLSearchParams();
+  if (options.pool) query.set("pool", options.pool);
+  if (options.assetsGroup) query.set("assets_group", options.assetsGroup);
+  if (options.limit != null) query.set("limit", String(options.limit));
+  const suffix = query.toString() ? `?${query}` : "";
+  return request(`/${access}/tasks/timings${suffix}`, {signal: options.signal});
+}
 export async function cancelCliTask(taskId) {
   return request(`/tasks/${encodeURIComponent(taskId)}/cancel`, {method: "POST", body: {}});
 }
@@ -439,7 +447,7 @@ export async function deleteUser(userId) { return request(`/admin/users/${encode
 
 export const controlApi = {
   request, getTaskDetail, getSession, login, logout, cancelWorkflow, cancellationDetail,
-  moveWorkflowUp, priorityOpDetail, cancelCliTask, moveCliTaskUp, listAudits,
+  moveWorkflowUp, priorityOpDetail, getCliTaskTimings, cancelCliTask, moveCliTaskUp, listAudits,
   clusterPreview, clusterPublish, clusterRollback, clusterSetNote,
   listUsers, createUser, resetUserKey, deleteUser, loadMoreHistory,
 };
