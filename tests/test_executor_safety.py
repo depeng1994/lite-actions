@@ -198,7 +198,12 @@ class ExecutorSafetyTests(unittest.TestCase):
         import subprocess
         import sys
 
-        from ci_core.config import WRITABLE_CHECK, execution_node
+        from ci_core.config import (
+            DEFAULT_STAGE_ROOT,
+            LEASE_ROOT,
+            WRITABLE_CHECK,
+            execution_node,
+        )
         from tests.test_node_occupancy import EMPTY
 
         with tempfile.TemporaryDirectory() as folder:
@@ -247,6 +252,10 @@ class ExecutorSafetyTests(unittest.TestCase):
                         return SimpleNamespace(stdout=image)
                     if command.startswith("python3 -c "):
                         calls.append("exec")
+                        # A pool without a stage root has its cases below the default one.
+                        self.assertTrue(
+                            command.endswith(f" {DEFAULT_STAGE_ROOT} {LEASE_ROOT}")
+                        )
                         code = exits[min(calls.count("exec"), len(exits)) - 1]
                         return SimpleNamespace(
                             returncode=code, stdout="/mnt" if code == 3 else ""
@@ -287,6 +296,68 @@ class ExecutorSafetyTests(unittest.TestCase):
                     mocks.launch.assert_not_called()
                     if exits == [3]:
                         self.assertIn("path=/mnt", log)
+
+    def test_stage_root_of_the_pool_is_the_directory_the_probe_checks(self):
+        import json
+
+        from ci_core.config import execution_node
+        from tests.test_node_occupancy import EMPTY
+
+        # A pool that keeps its cases on the shared disk names that stage root.
+        path = self.root / "config" / "pools.json"
+        pools = json.loads(path.read_text())
+        for pool in pools.values():
+            pool["stage_root"] = "/mnt/share/ci_tests"
+        path.write_text(json.dumps(pools))
+        container = "a" * 64
+        image = "sha256:" + "b" * 64
+        probes = []
+
+        def config_run(host, command, **kwargs):
+            if command.startswith("docker inspect "):
+                return SimpleNamespace(
+                    stdout=json.dumps(
+                        {
+                            "Name": "/fixture-ci",
+                            "Id": container,
+                            "Image": image,
+                            "State": {"Running": True, "Status": "running"},
+                        }
+                    )
+                )
+            if command.startswith("docker image inspect "):
+                return SimpleNamespace(stdout=image)
+            if command.startswith("python3 -c "):
+                probes.append(command)
+                return SimpleNamespace(returncode=0, stdout="")
+            raise AssertionError(command)
+
+        def launch(*args, **kwargs):
+            kwargs["stdout"].write("CASE_RESULT smoke PASS 0\n")
+            return Mock(poll=Mock(return_value=0), returncode=0)
+
+        stack, mocks = self.boundaries(stub_preflight=False)
+        with stack:
+            stack.enter_context(
+                patch("ci_core.config.execution_node", wraps=execution_node)
+            )
+            stack.enter_context(patch("ci_core.config.run", side_effect=config_run))
+            stack.enter_context(
+                patch(
+                    "ci_core.transport.run",
+                    side_effect=lambda host, command, **kwargs: SimpleNamespace(
+                        returncode=0, stdout=EMPTY
+                    ),
+                )
+            )
+            mocks.launch.side_effect = launch
+            result = execute(self.case, self.run, root=self.root)
+        self.assertEqual(result.exit_code, 0)
+        self.assertTrue(probes)
+        for command in probes:
+            self.assertTrue(
+                command.endswith("/mnt/share/ci_tests /run/lite-actions-leases")
+            )
 
     def test_relative_lease_directory_is_refused_before_the_container_is_asked(self):
         import json

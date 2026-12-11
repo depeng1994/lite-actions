@@ -11,6 +11,7 @@ import fcntl
 import gzip
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -21,7 +22,12 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from ci_core.config import WORKSPACE_ROOT, execution_pools, remote_lease_dir
+from ci_core.config import (
+    DEFAULT_STAGE_ROOT,
+    execution_pools,
+    remote_lease_dir,
+    resolve_stage_root,
+)
 from ci_core.contract import PRELAUNCH_BUSY_EXIT, RANK_DISPATCH_MARKER
 from ci_core.contract import REPO as MODEL_REPO
 from ci_core.logs import sanitized_lines
@@ -32,10 +38,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 REPO = f"https://github.com/{MODEL_REPO}.git"
 VLLM = MODEL_REPO == "cann-framework/vllm-ascend"
-DEST_ROOT = WORKSPACE_ROOT
+DEST_ROOT = DEFAULT_STAGE_ROOT
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 STAMP = re.compile(r"[0-9A-Za-z_-]+\Z")
 LEASE_ID = re.compile(r"[0-9A-Za-z_-]{1,64}\Z")
+
+
+def stage_root_for(pool: dict | None, node: dict | None = None) -> str:
+    return resolve_stage_root(pool, node, fallback=DEST_ROOT)
 
 
 def q(value: object) -> str:
@@ -217,7 +227,9 @@ def allocations(case: dict, pools: dict) -> list[dict]:
         if case.get("docker"):
             from ci_core.config import execution_node
 
-            node = execution_node(node, case["docker"])
+            node = execution_node(
+                node, case["docker"], stage_root=stage_root_for(pool, node)
+            )
         if not node.get("ssh") or not node.get("node_ip"):
             raise ValueError(f"missing SSH/HCCL address for {allocated['host_id']}")
         nodes.append(
@@ -918,9 +930,9 @@ def run(
     ):
         raise ValueError("unsafe run identifier / commit / execution directory")
     pools = execution_pools(root, case)
+    pool = pools[case["pool"]]
     validate_allocation(case, pools, case["allocation"], include_paused=True)
     nodes = allocations(case, pools)
-    base = f"{DEST_ROOT}/{remote_dir}"
     with tempfile.TemporaryDirectory(prefix="lite-ci-stage-") as tmp:
         stage_archive = (
             case.get("_ci_stage_archive")
@@ -962,7 +974,14 @@ def run(
         dirs = {}
         with ThreadPoolExecutor(max_workers=len(nodes)) as executor:
             futures = {
-                executor.submit(stage, node, base, archive, sha, test_case): node
+                executor.submit(
+                    stage,
+                    node,
+                    f"{stage_root_for(pool, node)}/{remote_dir}",
+                    archive,
+                    sha,
+                    test_case,
+                ): node
                 for node in nodes
             }
             errors = []
@@ -1090,7 +1109,11 @@ def run(
     rc = first_error[1] if first_error else 0
     if rc == 0:
         rc = verify(
-            nodes, runner, base, min(360, case["timeout_seconds"] // 5), test_case
+            nodes,
+            runner,
+            posixpath.dirname(dirs[nodes[0]["host_id"]]),
+            min(360, case["timeout_seconds"] // 5),
+            test_case,
         )
     # Dispatcher's log selector chooses a success/error excerpt from this path.
     failed = next(

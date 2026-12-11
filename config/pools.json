@@ -1,6 +1,7 @@
 {
   "a3_shared_blue": {
     "type": "ascend-a3",
+    "stage_root": "/mnt/share/ci_tests",
     "nodes": [
       {
         "host_id": "113.46.17.205:153",

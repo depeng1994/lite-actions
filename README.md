@@ -49,8 +49,14 @@ node. All nodes in a multi-node allocation must support the case kind before any
 lease is taken. The current `:154` deployment is smoke-only until its training
 assets are configured; DSV4 cases queue on the asset-ready `:153` node.
 
-The bound container can run as any user. A user other than root needs write access to
-`/mnt/share/ci_tests` and `/run/lite-actions-leases`, and the proof that no job process
+The workspace of a case is created below the stage root of its node, or else of its pool
+(`stage_root` in `config/pools.json`). Without one it is the local disk of the host,
+`/var/lib/lite-actions/runs`; a pool that still runs on the shared `/mnt/share` names it,
+as `a3_shared_blue` does.
+
+The bound container can run as any user. A user other than root needs write access to the
+stage root of its pool and to the lease directory (`/run/lite-actions-leases` unless
+`LITE_ACTIONS_REMOTE_LEASE_DIR` names another), and the proof that no job process
 remains covers the processes of that user only; no lease cgroup is created without root.
 This is independent of the login of the SSH alias: the occupancy policy `preempt` ends
 the processes of other users on the host and therefore needs an alias that logs in as

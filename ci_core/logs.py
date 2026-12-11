@@ -7,8 +7,20 @@ import shlex
 import subprocess
 from pathlib import Path
 
+from ci_core.config import DEFAULT_STAGE_ROOT
+
 ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-SAFE_PATH = re.compile(r"^/mnt/share/ci_tests/[A-Za-z0-9_-]+/(?:node[0-9]+/)?run\.log$")
+RUN_LOG = r"/[A-Za-z0-9_-]+/(?:node[0-9]+/)?run\.log"
+# The log of a case lies below the stage root of its node. A reader that names no root
+# accepts the default and the shared disk that pools which did not move still use.
+TRUSTED_STAGE_ROOTS = (DEFAULT_STAGE_ROOT, "/mnt/share/ci_tests")
+
+
+def is_run_log(path: str, stage_root: str | None = None) -> bool:
+    roots = TRUSTED_STAGE_ROOTS if stage_root is None else (stage_root,)
+    return any(re.fullmatch(re.escape(root) + RUN_LOG, path) for root in roots)
+
+
 METRIC = re.compile(r"tps\b|elapsed_time_per_step|\bstep:\s*[1-9]|\bloss:", re.I)
 LOSS = re.compile(r"\bloss\s*[:=]", re.I)
 ERROR = re.compile(
@@ -20,10 +32,15 @@ MAX_REMOTE_BYTES = 131072
 
 
 def remote_excerpt(
-    host: str, path: str, *, approved_hosts: set[str], runner=subprocess.run
+    host: str,
+    path: str,
+    *,
+    approved_hosts: set[str],
+    runner=subprocess.run,
+    stage_root: str | None = None,
 ) -> str:
     """Retrieve only the last 128 KiB from approved execution hosts."""
-    if host not in approved_hosts or not SAFE_PATH.fullmatch(path):
+    if host not in approved_hosts or not is_run_log(path, stage_root):
         raise ValueError("untrusted execution log locator")
     command = "tail -c 131072 -- " + shlex.quote(path)
     result = runner(
@@ -98,9 +115,16 @@ def select_remote(
     approved_hosts: set[str],
     runner=subprocess.run,
     require_loss: bool = False,
+    stage_root: str | None = None,
 ) -> list[str]:
     return select_lines(
-        remote_excerpt(host, path, approved_hosts=approved_hosts, runner=runner),
+        remote_excerpt(
+            host,
+            path,
+            approved_hosts=approved_hosts,
+            runner=runner,
+            stage_root=stage_root,
+        ),
         exit_code,
         require_loss=require_loss,
     )
@@ -200,8 +224,10 @@ def blue_diagnostic(raw: bytes, *, limit=BLUE_BYTES):
     return bytes(sink), truncated
 
 
-def blue_remote(host, path, approved, *, runner=subprocess.run):
-    if host not in approved or not SAFE_PATH.fullmatch(path):
+def blue_remote(
+    host, path, approved, *, runner=subprocess.run, stage_root: str | None = None
+):
+    if host not in approved or not is_run_log(path, stage_root):
         raise ValueError("untrusted log location")
     from ci_core.transport import command
 

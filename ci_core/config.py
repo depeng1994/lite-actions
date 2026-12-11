@@ -12,9 +12,11 @@ from ci_core.contract import parse_worker_identity
 from ci_core.permissions import NON_OWNER_WRITE_BITS
 from ci_core.transport import run
 
-# Directories that the Worker creates its workspace and its lease files in on a node.
-WORKSPACE_ROOT = "/mnt/share/ci_tests"
+# The workspace of a case is created below the stage root of its node, or else of its pool.
+# A node keeps the lease files of its cases in the lease directory.
+DEFAULT_STAGE_ROOT = "/var/lib/lite-actions/runs"
 LEASE_ROOT = "/run/lite-actions-leases"
+_STAGE_ROOT = re.compile(r"/[A-Za-z0-9_./-]{1,200}")
 # Runs as the user of the container. A directory that does not exist yet counts as writable
 # when its nearest existing ancestor can create it.
 WRITABLE_CHECK = """import os, sys
@@ -28,6 +30,26 @@ for path in sys.argv[1:]:
         print(path)
         sys.exit(3)
 """
+
+
+def validate_stage_root(value, context="pool"):
+    """An absolute path without an empty, current or parent component."""
+    if not isinstance(value, str) or "//" in value:
+        raise ValueError(f"invalid {context} stage_root")
+    root = value.rstrip("/")
+    if not _STAGE_ROOT.fullmatch(root) or any(
+        part in ("", ".", "..") for part in root.split("/")[1:]
+    ):
+        raise ValueError(f"invalid {context} stage_root")
+    return root
+
+
+def resolve_stage_root(pool, node=None, *, fallback=DEFAULT_STAGE_ROOT):
+    """The stage root that the node of a pool keeps the workspaces of its cases below."""
+    return validate_stage_root(
+        (node or {}).get("stage_root") or (pool or {}).get("stage_root") or fallback,
+        "stage_root",
+    )
 
 
 def remote_lease_dir(explicit: str | None = None) -> str:
@@ -157,6 +179,8 @@ def validate_pools(pools, workers):
             _validate_qrun_policy(pool["qrun_policy"], "pool")
         if "qrun_only" in pool and type(pool["qrun_only"]) is not bool:
             raise ValueError("qrun_only must be a boolean")
+        if "stage_root" in pool:
+            validate_stage_root(pool["stage_root"], "pool")
         if pool.get("owner") not in workers:
             raise ValueError("unknown pool owner")
         reclaim = pool.get("force_reclaim", False)
@@ -169,6 +193,8 @@ def validate_pools(pools, workers):
                 _validate_qrun_policy(node["qrun_policy"], "node")
             if "qrun_only" in node and type(node["qrun_only"]) is not bool:
                 raise ValueError("node qrun_only must be a boolean")
+            if "stage_root" in node:
+                validate_stage_root(node["stage_root"], "node")
             for group in node.get("allocation_groups", []):
                 if "paused" in group and group["paused"] is not True:
                     raise ValueError("paused must be true when specified")
@@ -281,10 +307,18 @@ def _run_node_probe(host, script, *, timeout=45, check=True):
             time.sleep(delay)
 
 
-def execution_node(node, environment, *, start_if_stopped=False, on_event=None):
+def execution_node(
+    node, environment, *, start_if_stopped=False, on_event=None, stage_root=None
+):
     """Resolve a pinned container; only execution preparation may start it."""
     host = node["ssh"]
     target = f"host={node.get('host_id', host)} environment={environment}"
+    # A caller that knows the pool of the case names its stage root; the node decides otherwise.
+    checked_stage_root = (
+        validate_stage_root(stage_root, "stage_root")
+        if stage_root is not None
+        else resolve_stage_root(None, node)
+    )
     env = node.get("environments", {}).get(environment)
     if not env or not all(
         env.get(k) for k in ("container_id", "image_id", "image_ref")
@@ -365,7 +399,7 @@ def execution_node(node, environment, *, start_if_stopped=False, on_event=None):
     # One read-only round trip: the user of the container has to be able to create the workspace
     # and the lease files. A node that cannot do so fails here, before it is admitted.
     probe = "python3 -c " + shlex.quote(WRITABLE_CHECK)
-    for path in (WORKSPACE_ROOT, remote_lease_dir()):
+    for path in (checked_stage_root, remote_lease_dir()):
         probe += " " + shlex.quote(path)
     try:
         result = _run_node_probe(execution_ssh, probe, timeout=45, check=False)
