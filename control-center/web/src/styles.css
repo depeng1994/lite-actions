@@ -326,7 +326,12 @@ code, .mono { font-family: var(--mono); font-size: .94em; letter-spacing: -.25px
 .subnav button:hover { color: var(--accent); }
 .workflow-filters { display: flex; flex-wrap: wrap; gap: 9px 18px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface-raised); }
 .workflow-filters label { display: flex; gap: 8px; align-items: center; font-weight: 650; font-size: 14px; }
-.workflow-filters select { min-height: 34px; padding: 4px 7px; max-width: 100%; background: var(--surface); color: var(--text); border: 1px solid var(--line-strong); border-radius: 4px; }
+.workflow-filters select, .workflow-filters input.cli-user-filter { min-height: 34px; padding: 4px 7px; max-width: 100%; background: var(--surface); color: var(--text); border: 1px solid var(--line-strong); border-radius: 4px; }
+.workflow-filters input.cli-user-filter { width: 150px; font-weight: 400; }
+.cli-tasks-grid { min-width: 1120px; line-height: 1.35; }
+.cli-tasks-grid > thead th, .cli-tasks-grid > tbody > tr > td { padding-inline: clamp(7px, 0.7vw, 12px); white-space: nowrap; }
+.cli-tasks-grid > tbody > tr > td { font-size: 14px; }
+.cli-result-dir { display: inline-block; max-width: 240px; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
 .workflow-count, .workflow-count-main { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
 .workflow-count { justify-content: space-between; margin-block: 12px 8px; font-size: 13px; }
 .workflow-count-main .text-button { font-size: 13px; }

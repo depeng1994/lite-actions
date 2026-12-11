@@ -1,7 +1,7 @@
 import {type Context, HttpError} from "../router";
 import {pepper, principal} from "../services/auth";
 import {hmac, safeHashEqual} from "../utils/crypto";
-import {isTestWorkerId} from "../utils/validate";
+import {CLI_USER_ID, isTestWorkerId, string} from "../utils/validate";
 
 const ALLOWED_TEST_PATHS = new Set(["/api/v1/worker/events", "/api/v1/worker/snapshots"]);
 
@@ -51,5 +51,33 @@ export async function authorize(context: Context): Promise<void> {
     if (!actor) throw new HttpError(401, "GATE_AUTH_REQUIRED");
     context.principal = actor;
     context.gateAuthorized = true;
+  }
+  if (path === "/api/v1/tasks" || path.startsWith("/api/v1/tasks/")) {
+    const authHeader = context.request.headers.get("Authorization");
+    if (authHeader) {
+      const credential = authHeader.match(/^Bearer ([!-~]{16,128})$/)?.[1];
+      if (!credential) throw new HttpError(401, "TASK_AUTH_REQUIRED");
+      const hash = await hmac(pepper(context), credential);
+      const nodeAgent = safeHashEqual(hash, context.env.NODE_AGENT_KEY_HASH);
+      const hostReporter = safeHashEqual(hash, context.env.HOST_REPORTER_KEY_HASH);
+      const blue = safeHashEqual(hash, context.env.WORKER_BLUE_KEY_HASH);
+      const yellow = safeHashEqual(hash, context.env.WORKER_YELLOW_KEY_HASH);
+      const workerMatch = blue !== yellow;
+      if (!nodeAgent && !hostReporter && !workerMatch) {
+        throw new HttpError(401, "TASK_AUTH_REQUIRED");
+      }
+      if (nodeAgent || hostReporter) context.hostAuthorized = true;
+      if (workerMatch) context.workerId = blue ? "blue" : "yellow";
+      const headerUser = context.request.headers.get("X-Lite-User-Id");
+      if (headerUser !== null) {
+        context.taskUserId = string(headerUser.trim(), "user_id", 64, CLI_USER_ID);
+      }
+      context.taskAuthorized = true;
+      return;
+    }
+    const actor = await principal(context);
+    if (!actor) throw new HttpError(401, "TASK_AUTH_REQUIRED");
+    context.principal = actor;
+    context.taskAuthorized = true;
   }
 }

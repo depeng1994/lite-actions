@@ -5,6 +5,7 @@ import { Details, DialogActions, DialogClose, formatOccupantsTooltip, formatQrun
 import { lastSeenDateTime, resourceHealth } from "./resource-health.js";
 import { clusterPreview, getTaskDetail } from "./control-api.js";
 import { commandStatusLabel, commandStatusTone } from "./command-status.js";
+import { cliStatusLabel, cliStatusTone, cliTaskShape } from "./cli-tasks.js";
 import { actionsUrl, computeElapsedMinutes } from "./workflows.js";
 
 async function copyToClipboard(value) {
@@ -244,6 +245,27 @@ export function CancelDialog({ run, cases, close, confirm }) {
       <ul className="impact-list"><li><span>{run.platform} Actions</span><strong>整次运行</strong></li>
         {active.map((item) => <li key={item.id}><span>{item.worker} / {item.pool} · {item.name} · {item.cards}P</span><Status value={item.status} /></li>)}
       </ul>
+    </div>
+    <DialogActions close={close}><button className="button danger" onClick={confirm}><StopCircle size={17} />确认取消</button></DialogActions>
+  </Dialog>;
+}
+
+export function CliTaskCancelDialog({ task, close, confirm }) {
+  const isRunning = task.status === "running" || task.status === "staging";
+  return <Dialog title="取消 CLI 任务" subtitle={`${task.task_id} · ${task.task_name}`} close={close}>
+    <div className="dialog-body">
+      <div className="callout warning"><Warning size={20} /><div>
+        <strong>{isRunning ? "停止运行中的 CLI 任务" : "移除排队中的 CLI 任务"}</strong>
+        <p>{isRunning ? "取消后 Worker 会通知各节点停止任务容器并释放卡资源。" : "取消后任务将立即退出排队队列。"}</p>
+      </div></div>
+      <Details entries={[
+        ["任务 ID", <code key="id">{task.task_id}</code>],
+        ["用户", task.user_id],
+        ["任务名", task.task_name],
+        ["资源池 / 规格", `${task.pool} · ${cliTaskShape(task)}`],
+        ["版本 ID", <code key="ver">{task.version_id}</code>],
+        ["当前状态", <Tag key="st" tone={cliStatusTone(task.status)}>{cliStatusLabel(task.status)}</Tag>],
+      ]} />
     </div>
     <DialogActions close={close}><button className="button danger" onClick={confirm}><StopCircle size={17} />确认取消</button></DialogActions>
   </Dialog>;

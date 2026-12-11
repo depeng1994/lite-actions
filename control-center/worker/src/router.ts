@@ -12,6 +12,7 @@ export interface Env {
   WORKER_BLUE_KEY_HASH?: string;
   WORKER_YELLOW_KEY_HASH?: string;
   HOST_REPORTER_KEY_HASH?: string;
+  NODE_AGENT_KEY_HASH?: string;
   DEV_INSECURE_COOKIE?: string;
   GITHUB_APP_ID?: string;
   GITHUB_APP_PRIVATE_KEY?: string;
@@ -43,6 +44,8 @@ export interface Context {
   workerId?: WorkerId;
   hostAuthorized?: boolean;
   gateAuthorized?: boolean;
+  taskAuthorized?: boolean;
+  taskUserId?: string;
 }
 export type Handler = (context: Context) => Response | Promise<Response>;
 
@@ -57,8 +60,8 @@ export class HttpError extends Error {
   }
 }
 
-export async function body(context: Context): Promise<Record<string, unknown>> {
-  const limit = context.workerId ? 1999 : context.hostAuthorized ? 16 * 1024 : 128 * 1024;
+export async function body(context: Context, maxBytes?: number): Promise<Record<string, unknown>> {
+  const limit = maxBytes ?? (context.workerId ? 1999 : context.hostAuthorized ? 16 * 1024 : 128 * 1024);
   const reader = context.request.body?.getReader();
   const decoder = new TextDecoder("utf-8", {fatal: true, ignoreBOM: false});
   let size = 0;
@@ -76,6 +79,33 @@ export async function body(context: Context): Promise<Record<string, unknown>> {
       text += decoder.decode(value, {stream: true});
     }
     const result = JSON.parse(text + decoder.decode());
+    if (result && typeof result === "object" && !Array.isArray(result)) return result;
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+  }
+  throw new HttpError(400, "INVALID_JSON");
+}
+
+export async function optionalBody(context: Context, maxBytes = 64 * 1024): Promise<Record<string, unknown>> {
+  const reader = context.request.body?.getReader();
+  if (!reader) return {};
+  const decoder = new TextDecoder("utf-8", {fatal: true, ignoreBOM: false});
+  let size = 0;
+  let text = "";
+  try {
+    while (true) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > maxBytes) {
+        await reader.cancel();
+        throw new HttpError(413, "BODY_TOO_LARGE");
+      }
+      text += decoder.decode(value, {stream: true});
+    }
+    const raw = (text + decoder.decode()).trim();
+    if (!raw) return {};
+    const result = JSON.parse(raw);
     if (result && typeof result === "object" && !Array.isArray(result)) return result;
   } catch (error) {
     if (error instanceof HttpError) throw error;
