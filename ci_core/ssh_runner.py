@@ -57,6 +57,17 @@ def q(value: object) -> str:
     return shlex.quote(str(value))
 
 
+TOOLKIT_SETUP_MISSING = "ASCEND_SET_ENV_PATH_MISSING"
+
+
+def toolkit_setup(path: str) -> str:
+    """Shell prefix that loads the CANN setup quietly; a missing one is named before it exits."""
+    return (
+        f"test -r {q(path)} || {{ echo {q(TOOLKIT_SETUP_MISSING + ':')} {q(path)}; exit 1; }} && "
+        f"source {q(path)} >/dev/null 2>&1 && "
+    )
+
+
 def pythonpath_export(node: dict) -> str:
     dependency = q(node["pythonpath"]) + ":" if node.get("pythonpath") else ""
     return f'export PYTHONPATH="$PWD":{dependency}"${{PYTHONPATH:-}}" && '
@@ -409,7 +420,7 @@ def remote_command(
             env[key] = value
             env[hccl_key] = value
     env["CKPT_SAVE_LOAD_PATH"] = dest + "/checkpoints"
-    setup = f"source {q(runner['env_vars']['ASCEND_SET_ENV_PATH'])} >/dev/null 2>&1 && "
+    setup = toolkit_setup(runner["env_vars"]["ASCEND_SET_ENV_PATH"])
     # PID file enables bounded cancellation. Python on the dispatcher always
     # validates job identity before killing its *own* remote process group.
     exports = " ".join(f"{key}={q(value)}" for key, value in env.items())
@@ -901,7 +912,7 @@ def verify(
     exported = " ".join(f"{key}={q(value)}" for key, value in exports.items())
     command = (
         f"cd {q(dest + '/repo')} && "
-        + f"source {q(runner['env_vars']['ASCEND_SET_ENV_PATH'])} >/dev/null 2>&1 && "
+        + toolkit_setup(runner["env_vars"]["ASCEND_SET_ENV_PATH"])
         + f"export {exported} && "
         + pythonpath_export(node)
         + f"python3 -u -m tests.integration_tests.tools.lite_actions.entrypoint verify --test-id {q(test_case)} --output-dir {q(dest + '/output')} > {q(dest + '/verify.log')} 2>&1; "
