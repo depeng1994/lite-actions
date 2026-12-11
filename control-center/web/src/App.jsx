@@ -569,16 +569,12 @@ export function App() {
     { operation: buildScopedOperation("SET_QRUN_ONLY", target, { qrun_only: nextEnabled }) },
   );
 
-  const moveUpCliTask = async (task) => {
+  const runCliTaskAction = async (task, action, { closeModal = false } = {}) => {
     if (!canManage || dataMode !== "live" || busyCliTaskId) return;
     setBusyCliTaskId(task.task_id);
+    if (closeModal) close();
     try {
-      const response = await apiMoveCliTaskUp(task.task_id);
-      if (response?.status === "NOOP") {
-        notify("该任务已在当前资源池队首");
-      } else {
-        notify(`任务 ${task.task_name} 已上移至顺位 ${response?.to_pos ?? 1}`);
-      }
+      notify(await action());
       const snapshot = await loadControlCenter(access);
       applySnapshot(snapshot);
       refreshAudits();
@@ -589,23 +585,19 @@ export function App() {
     }
   };
 
-  const cancelCliTask = async (task) => {
-    if (!canManage || dataMode !== "live" || busyCliTaskId) return;
-    setBusyCliTaskId(task.task_id);
-    close();
-    try {
-      const response = await apiCancelCliTask(task.task_id);
-      const nextStatus = response?.task?.status;
-      notify(nextStatus === "cancelled" ? `任务 ${task.task_name} 已取消` : `已向任务 ${task.task_name} 下发取消请求`);
-      const snapshot = await loadControlCenter(access);
-      applySnapshot(snapshot);
-      refreshAudits();
-    } catch (error) {
-      notify(error.message);
-    } finally {
-      setBusyCliTaskId(null);
-    }
-  };
+  const moveUpCliTask = (task) => runCliTaskAction(task, async () => {
+    const response = await apiMoveCliTaskUp(task.task_id);
+    return response?.status === "NOOP"
+      ? "该任务已在当前资源池队首"
+      : `任务 ${task.task_name} 已上移至顺位 ${response?.to_pos ?? 1}`;
+  });
+
+  const cancelCliTask = (task) => runCliTaskAction(task, async () => {
+    const response = await apiCancelCliTask(task.task_id);
+    return response?.task?.status === "cancelled"
+      ? `任务 ${task.task_name} 已取消`
+      : `已向任务 ${task.task_name} 下发取消请求`;
+  }, { closeModal: true });
 
   const viewProps = {
     nodes, clusterPools, clusterHistory, cases, cliTasks, timelineCases, config, queueVersion,

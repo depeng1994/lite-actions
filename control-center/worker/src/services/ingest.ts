@@ -3,7 +3,7 @@ import {type Context, HttpError} from "../router";
 import type {SqlStatement, SqlStore} from "../storage/sqlStore";
 import type {DeviceCardOccupant, DeviceCardState, OccupancyOccupant, WorkerId} from "../types/api";
 import {validateQrunPolicy} from "./cluster";
-import type {Pools} from "./deviceState";
+import {loadLatestPools, type Pools} from "./deviceState";
 import {taskIdentity} from "../utils/taskIdentity";
 import {
   array, CASE_ID, CASE_KINDS, devices, hostId, integer, invalid, isTestWorkerId, member, nullableInt, nullableString,
@@ -418,17 +418,6 @@ function queueUpsert(db: SqlStore, pages: QueueWrite[]): Statement {
         =json_array_length(queue_orders.candidate_group_idxs_json,'$.options'))
     )
   `).bind(JSON.stringify(pages));
-}
-
-async function loadLatestPools(db: SqlStore): Promise<Pools> {
-  const row = await db.prepare("SELECT config_json FROM pools_configs ORDER BY revision DESC LIMIT 1")
-    .first<{config_json: string}>();
-  if (!row?.config_json) return {};
-  try {
-    return JSON.parse(row.config_json) as Pools;
-  } catch {
-    return {};
-  }
 }
 
 function observeOnlyPoolSet(pools: Pools): Set<string> {

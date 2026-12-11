@@ -5,7 +5,7 @@ import { Details, DialogActions, DialogClose, formatOccupantsTooltip, formatQrun
 import { lastSeenDateTime, resourceHealth } from "./resource-health.js";
 import { clusterPreview, getTaskDetail } from "./control-api.js";
 import { commandStatusLabel, commandStatusTone } from "./command-status.js";
-import { cliStatusLabel, cliStatusTone, cliTaskShape } from "./cli-tasks.js";
+import { cliStatusLabel, cliTaskShape } from "./cli-tasks.js";
 import { actionsUrl, computeElapsedMinutes } from "./workflows.js";
 
 async function copyToClipboard(value) {
@@ -264,7 +264,7 @@ export function CliTaskCancelDialog({ task, close, confirm }) {
         ["任务名", task.task_name],
         ["资源池 / 规格", `${task.pool} · ${cliTaskShape(task)}`],
         ["版本 ID", <code key="ver">{task.version_id}</code>],
-        ["当前状态", <Tag key="st" tone={cliStatusTone(task.status)}>{cliStatusLabel(task.status)}</Tag>],
+        ["当前状态", <Status key="st" value={cliStatusLabel(task.status)} />],
       ]} />
     </div>
     <DialogActions close={close}><button className="button danger" onClick={confirm}><StopCircle size={17} />确认取消</button></DialogActions>

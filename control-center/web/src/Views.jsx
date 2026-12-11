@@ -1,6 +1,6 @@
 import { CalendarBlank, CaretDown, CaretRight, Pause, Play, Plus, Ruler, Trash, X } from "@phosphor-icons/react";
 import { memo, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { clusterNoteKey, displayNodeHost, flagFor, plannedTime, poolId, runs, statusTone, targetFor, timelineClock, timelineLabel, timelineRuns, workers, workflowKey } from "./formal-data.js";
+import { clusterNoteKey, dateFormatter, displayNodeHost, flagFor, plannedTime, poolId, runs, statusTone, targetFor, timelineClock, timelineLabel, timelineRuns, workers, workflowKey } from "./formal-data.js";
 import { commandStatusLabel, commandStatusTone } from "./command-status.js";
 import { cliTaskShape } from "./cli-tasks.js";
 import { lastSeenDateTime, resourceHealth } from "./resource-health.js";
@@ -13,6 +13,12 @@ export function Tag({ children, tone = "gray" }) {
 
 export function Status({ value }) {
   return <Tag tone={statusTone[value]}>{value}</Tag>;
+}
+
+export function WorkflowTime({ value }) {
+  if (value == null) return <span className="subtle">—</span>;
+  const [date, time] = dateFormatter.format(value).split(" ");
+  return <time className="workflow-time mono" dateTime={new Date(value).toISOString()}>{date}<small>{time}</small></time>;
 }
 
 export function Details({ entries }) {
@@ -495,9 +501,7 @@ export function PoolsView({ nodes, cases, cliTasks = [], timelineCases, config, 
   const queue = cases.filter((item) => item.status === "排队中" && queueScope === poolId(item.worker, item.pool))
     .sort((a, b) => a.position - b.position);
   const selectedPoolName = queueScope.includes("/") ? queueScope.split("/").slice(1).join("/") : queueScope;
-  const queuedCliTasks = cliTasks
-    .filter((task) => task.status === "queued" && selectedPoolName && task.pool === selectedPoolName)
-    .sort((a, b) => (a.queue_priority ?? Number.MAX_SAFE_INTEGER) - (b.queue_priority ?? Number.MAX_SAFE_INTEGER));
+  const queuedCliTasks = cliTasks.filter((task) => task.status === "queued" && selectedPoolName && task.pool === selectedPoolName);
   const queuePanel = <section className="queue-section" id="pools-queue" aria-labelledby="queue-title">
       <div className="queue-heading">
         <div className="queue-heading-main"><h2 id="queue-title">排队用例</h2>

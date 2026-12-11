@@ -1,28 +1,18 @@
 import { useState } from "react";
-import { dateFormatter } from "./formal-data.js";
 import {
   ACTIVE_CLI_STATUSES,
   canCancelCliTask,
   canMoveUpCliTask,
   cliStatusLabel,
-  cliStatusTone,
   cliTaskShape,
   filterCliTasks,
   formatAllocatedNodes,
-  sortCliTasks,
 } from "./cli-tasks.js";
-import { Tag } from "./Views.jsx";
-
-function TaskTime({ value }) {
-  if (value == null) return <span className="subtle">—</span>;
-  const [date, time] = dateFormatter.format(value * 1000).split(" ");
-  return <time className="workflow-time mono" dateTime={new Date(value * 1000).toISOString()}>{date}<small>{time}</small></time>;
-}
+import { Status, WorkflowTime } from "./Views.jsx";
 
 export function TasksView({ cliTasks = [], clusterPools = [], canManage, open, onMoveUp, busyTaskId }) {
   const [filters, setFilters] = useState({ pool: "", user: "", status: "" });
-  const sorted = sortCliTasks(cliTasks);
-  const visible = filterCliTasks(sorted, filters);
+  const visible = filterCliTasks(cliTasks, filters);
   const activeCount = visible.filter((task) => ACTIVE_CLI_STATUSES.has(task.status)).length;
   const queuedCount = visible.filter((task) => task.status === "queued").length;
 
@@ -111,7 +101,7 @@ export function TasksView({ cliTasks = [], clusterPools = [], canManage, open, o
                 <span className="mono">{task.pool}</span>
                 <small className="mono">{cliTaskShape(task)} · {task.timeout_minute}m</small>
               </td>
-              <td><Tag tone={cliStatusTone(task.status)}>{cliStatusLabel(task.status)}</Tag></td>
+              <td><Status value={cliStatusLabel(task.status)} /></td>
               <td className="mono">{formatAllocatedNodes(task.allocated_nodes)}</td>
               <td><code className="cli-version-id">{task.version_id}</code></td>
               <td>
@@ -120,9 +110,9 @@ export function TasksView({ cliTasks = [], clusterPools = [], canManage, open, o
                   : <span className="subtle">—</span>}
               </td>
               <td className="case-times">
-                <TaskTime value={task.created_at} />
+                <WorkflowTime value={task.created_at == null ? null : task.created_at * 1000} />
                 <span className="subtle"> / </span>
-                <TaskTime value={task.finished_at} />
+                <WorkflowTime value={task.finished_at == null ? null : task.finished_at * 1000} />
               </td>
               <td>
                 <div className="workflow-actions">

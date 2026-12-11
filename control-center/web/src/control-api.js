@@ -338,7 +338,7 @@ export async function loadControlCenter(access = "public") {
       request(`/${access}/models`),
       request(`/${access}/cluster`),
       request(`/${access}/workflows?history_limit=0`),
-      request(`/${access}/tasks`).catch(() => ({tasks: []})),
+      request(access === "admin" ? "/tasks" : "/public/tasks").catch(() => ({tasks: []})),
     ]);
     if (!timeline?.workers?.length && !models?.models?.length) return null;
     const modelTabs = models.models || [];
@@ -422,7 +422,7 @@ export async function moveWorkflowUp(run, queueVersion) {
 }
 export async function priorityOpDetail(opId) { return request(`/admin/workflow-priority-ops/${encodeURIComponent(opId)}`); }
 export async function cancelCliTask(taskId) {
-  return request(`/admin/tasks/${encodeURIComponent(taskId)}/cancel`, {method: "POST", body: {}});
+  return request(`/tasks/${encodeURIComponent(taskId)}/cancel`, {method: "POST", body: {}});
 }
 export async function moveCliTaskUp(taskId) {
   return request(`/admin/tasks/${encodeURIComponent(taskId)}/move-up`, {method: "POST", body: {}});
