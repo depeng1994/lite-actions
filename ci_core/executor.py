@@ -25,9 +25,9 @@ from ci_core.contract import (
     CLI_PROVIDER,
     PRELAUNCH_BUSY_EXIT,
     RANK_DISPATCH_MARKER,
-    REPOSITORY,
     TORCHTITAN_REPO,
     VLLM_REPO,
+    is_valid_cli_repo,
     trusted_gitcode_repositories,
     trusted_repositories,
 )
@@ -80,11 +80,7 @@ def _case_instance_token(run: dict) -> str | None:
     provider = run.get("_ci_provider", "github")
     repo = run.get("_ci_repo", TORCHTITAN_REPO)
     if provider == CLI_PROVIDER:
-        if (
-            not isinstance(repo, str)
-            or not REPOSITORY.fullmatch(repo)
-            or ".." in repo.split("/")
-        ):
+        if not is_valid_cli_repo(repo):
             raise ValueError("untrusted CI case source")
     elif provider not in {"github", "gitcode"} or repo not in (
         trusted_gitcode_repositories()
@@ -126,11 +122,7 @@ def task_dir(run: dict, root: Path) -> Path:
     source_repo = run.get("_ci_repo", TORCHTITAN_REPO)
     provider = run.get("_ci_provider", "github")
     if provider == CLI_PROVIDER:
-        if (
-            not isinstance(source_repo, str)
-            or not REPOSITORY.fullmatch(source_repo)
-            or ".." in source_repo.split("/")
-        ):
+        if not is_valid_cli_repo(source_repo):
             raise ValueError("untrusted CLI repo")
     elif source_repo not in (
         trusted_gitcode_repositories()
@@ -1191,21 +1183,39 @@ def execute_cli(case: dict, run: dict, *, root: Path = BASE) -> Execution:
         else None
     )
 
+    def _make_execution(
+        rc_val: int,
+        tail_lines: list[str],
+        *,
+        release_verified: bool,
+        codes: dict[str, int],
+        result_dir: str = default_result_dir,
+        allocated: list[str] | None = None,
+        infra_error: bool = False,
+    ) -> Execution:
+        cli_result = {
+            "version_id": version_id,
+            "exit_codes": codes,
+            "result_dir": result_dir,
+            "timings": timings,
+        }
+        if allocated is not None:
+            cli_result["allocated_nodes"] = allocated
+        return Execution(
+            rc_val,
+            tail_lines[:20],
+            logfile,
+            release_verified,
+            locator=locator,
+            cli_result=cli_result,
+            infra_error=infra_error,
+        )
+
     if cancel is not None and cancel.is_set():
         logfile.write_text("Cancelled before launch\n", encoding="utf-8")
         os.chmod(logfile, DIAGNOSTIC_FILE_MODE)
-        return Execution(
-            130,
-            ["Cancelled before launch"],
-            logfile,
-            True,
-            locator=locator,
-            cli_result={
-                "version_id": version_id,
-                "exit_codes": {},
-                "result_dir": default_result_dir,
-                "timings": timings,
-            },
+        return _make_execution(
+            130, ["Cancelled before launch"], release_verified=True, codes={}
         )
 
     lease_obj = run.get("_ci_lease")
@@ -1244,6 +1254,20 @@ def execute_cli(case: dict, run: dict, *, root: Path = BASE) -> Execution:
     fin_results: dict[str, dict] = {}
     exit_codes: dict[str, int] = {}
     stage = "prepare"
+
+    def _cancel_nodes(
+        targets: list[dict], reason: str, tag: str, *, stream=None
+    ) -> dict[str, str]:
+        revoked, errors, _ = agent_cancel_all(
+            targets, task_id, lease_id, reason=reason, pool=pool
+        )
+        all_revoked.update(revoked)
+        if stream is not None:
+            for host_id, err in sorted(errors.items()):
+                stream.write(f"{tag} host={host_id} detail={err}\n")
+            stream.flush()
+        return errors
+
     try:
         stream = logfile.open("w", encoding="utf-8")
         os.chmod(logfile, DIAGNOSTIC_FILE_MODE)
@@ -1272,16 +1296,10 @@ def execute_cli(case: dict, run: dict, *, root: Path = BASE) -> Execution:
             # Strict all-or-nothing rollback if any node failed prepare or was cancelled.
             if prep_errors or (cancel is not None and cancel.is_set()):
                 reason = "prepare_rollback" if prep_errors else "cancelled"
-                revoked, cancel_errors, _ = agent_cancel_all(
-                    nodes, task_id, lease_id, reason=reason, pool=pool
-                )
-                all_revoked.update(revoked)
+                _cancel_nodes(nodes, reason, "ROLLBACK_CANCEL_ERROR", stream=stream)
                 if lease_obj is not None:
                     lease_obj.set_remote_revoked_hosts(all_revoked)
                 release_verified = expected_ssh.issubset(all_revoked)
-                for host_id, err in sorted(cancel_errors.items()):
-                    stream.write(f"ROLLBACK_CANCEL_ERROR host={host_id} detail={err}\n")
-                stream.flush()
                 exit_codes = {
                     str(n["position"]): int(
                         prep_results.get(n["host_id"], {}).get("rc", 125)
@@ -1295,34 +1313,20 @@ def execute_cli(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                     ]
                     if not release_verified:
                         tail.append("ROLLBACK_UNVERIFIED")
-                    return Execution(
+                    return _make_execution(
                         125,
-                        tail[:20],
-                        logfile,
-                        release_verified,
-                        locator=locator,
-                        cli_result={
-                            "version_id": version_id,
-                            "exit_codes": exit_codes,
-                            "allocated_nodes": allocated_host_ids,
-                            "result_dir": default_result_dir,
-                            "timings": timings,
-                        },
+                        tail,
+                        release_verified=release_verified,
+                        codes=exit_codes,
+                        allocated=allocated_host_ids,
                         infra_error=True,
                     )
-                return Execution(
+                return _make_execution(
                     130,
                     ["Cancelled during prepare"],
-                    logfile,
-                    release_verified,
-                    locator=locator,
-                    cli_result={
-                        "version_id": version_id,
-                        "exit_codes": exit_codes,
-                        "allocated_nodes": allocated_host_ids,
-                        "result_dir": default_result_dir,
-                        "timings": timings,
-                    },
+                    release_verified=release_verified,
+                    codes=exit_codes,
+                    allocated=allocated_host_ids,
                 )
 
             stage = "run"
@@ -1396,13 +1400,7 @@ def execute_cli(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                         f"PROPAGATE_CANCEL reason={reason_now} task={task_id}\n"
                     )
                     stream.flush()
-                    revoked, cancel_errors, _ = agent_cancel_all(
-                        nodes, task_id, lease_id, reason=reason_now, pool=pool
-                    )
-                    all_revoked.update(revoked)
-                    for host_id, err in sorted(cancel_errors.items()):
-                        stream.write(f"CANCEL_ERROR host={host_id} detail={err}\n")
-                    stream.flush()
+                    _cancel_nodes(nodes, reason_now, "CANCEL_ERROR", stream=stream)
                 if grace_deadline is not None and time.monotonic() >= grace_deadline:
                     break
                 if cancel is not None and not cancel_dispatched:
@@ -1425,17 +1423,9 @@ def execute_cli(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                     f"hosts={','.join(n['host_id'] for n in cancel_targets)}\n"
                 )
                 stream.flush()
-                revoked, cancel_errors, _ = agent_cancel_all(
-                    cancel_targets,
-                    task_id,
-                    lease_id,
-                    reason=grace_reason,
-                    pool=pool,
+                _cancel_nodes(
+                    cancel_targets, grace_reason, "GRACE_CANCEL_ERROR", stream=stream
                 )
-                all_revoked.update(revoked)
-                for host_id, err in sorted(cancel_errors.items()):
-                    stream.write(f"GRACE_CANCEL_ERROR host={host_id} detail={err}\n")
-                stream.flush()
                 for thread in run_threads:
                     if thread.is_alive():
                         thread.join(timeout=0.05)
@@ -1448,17 +1438,13 @@ def execute_cli(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                     )
 
             if cancelled_by_control or (cancel is not None and cancel.is_set()):
-                rc = 130
-                status = "CANCELLED"
+                rc, status = 130, "CANCELLED"
             elif timed_out or any(code == 124 for code in exit_codes.values()):
-                rc = 124
-                status = "TIMED_OUT"
+                rc, status = 124, "TIMED_OUT"
             elif all(code == 0 for code in exit_codes.values()):
-                rc = 0
-                status = "PASS"
+                rc, status = 0, "PASS"
             else:
-                rc = first_error[1] if first_error is not None else 1
-                status = "FAIL"
+                rc, status = (first_error[1] if first_error is not None else 1), "FAIL"
 
             stage = "finalize"
             callback("CLEANING")
@@ -1476,12 +1462,9 @@ def execute_cli(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                 stream.write(f"FINALIZE_ERROR host={host_id} detail={err}\n")
             missing_nodes = [n for n in nodes if n["ssh"] not in all_revoked]
             if missing_nodes:
-                extra_revoked, extra_errors, _ = agent_cancel_all(
-                    missing_nodes, task_id, lease_id, reason="cleanup", pool=pool
+                _cancel_nodes(
+                    missing_nodes, "cleanup", "CLEANUP_CANCEL_ERROR", stream=stream
                 )
-                all_revoked.update(extra_revoked)
-                for host_id, err in sorted(extra_errors.items()):
-                    stream.write(f"CLEANUP_CANCEL_ERROR host={host_id} detail={err}\n")
             if lease_obj is not None:
                 lease_obj.set_remote_revoked_hosts(all_revoked)
             release_verified = expected_ssh.issubset(all_revoked)
@@ -1495,10 +1478,7 @@ def execute_cli(case: dict, run: dict, *, root: Path = BASE) -> Execution:
             "unexpected CLI execution failure task=%s stage=%s", task_id, stage
         )
         rollback_reason = "prepare_rollback" if stage == "prepare" else "error_rollback"
-        revoked, cancel_errors, _ = agent_cancel_all(
-            nodes, task_id, lease_id, reason=rollback_reason, pool=pool
-        )
-        all_revoked.update(revoked)
+        cancel_errors = _cancel_nodes(nodes, rollback_reason, "ROLLBACK_CANCEL_ERROR")
         if lease_obj is not None:
             lease_obj.set_remote_revoked_hosts(all_revoked)
         release_verified = expected_ssh.issubset(all_revoked)
@@ -1520,19 +1500,12 @@ def execute_cli(case: dict, run: dict, *, root: Path = BASE) -> Execution:
             os.chmod(logfile, DIAGNOSTIC_FILE_MODE)
         except OSError:
             pass
-        return Execution(
+        return _make_execution(
             125,
-            tail[:20],
-            logfile,
-            release_verified,
-            locator=locator,
-            cli_result={
-                "version_id": version_id,
-                "exit_codes": exit_codes,
-                "allocated_nodes": allocated_host_ids,
-                "result_dir": default_result_dir,
-                "timings": timings,
-            },
+            tail,
+            release_verified=release_verified,
+            codes=exit_codes,
+            allocated=allocated_host_ids,
             infra_error=True,
         )
 
@@ -1554,19 +1527,13 @@ def execute_cli(case: dict, run: dict, *, root: Path = BASE) -> Execution:
     tail = _collect_agent_tail(
         run_results, _collect_agent_tail(fin_results, fallback_tail)
     )
-    return Execution(
+    return _make_execution(
         rc,
-        tail[:20],
-        logfile,
-        release_verified,
-        locator=locator,
-        cli_result={
-            "version_id": version_id,
-            "exit_codes": exit_codes,
-            "allocated_nodes": allocated_host_ids,
-            "result_dir": result_dir,
-            "timings": timings,
-        },
+        tail,
+        release_verified=release_verified,
+        codes=exit_codes,
+        result_dir=result_dir,
+        allocated=allocated_host_ids,
         infra_error=not release_verified and status == "PASS",
     )
 

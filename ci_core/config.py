@@ -110,13 +110,14 @@ def _validate_assets_group(value, context):
         raise ValueError(f"invalid {context} assets_group")
 
 
-def _validate_agent_bin(value, context):
+def validate_agent_bin(value, context="agent_bin"):
     if (
         not isinstance(value, str)
         or not AGENT_BIN_RE.fullmatch(value)
         or ".." in Path(value).parts
     ):
         raise ValueError(f"invalid {context} agent_bin")
+    return value
 
 
 def allocation_assets_groups(allocation, pool):
@@ -166,7 +167,7 @@ def validate_pools(pools, workers):
         if "assets_group" in pool:
             _validate_assets_group(pool["assets_group"], "pool")
         if "agent_bin" in pool:
-            _validate_agent_bin(pool["agent_bin"], "pool")
+            validate_agent_bin(pool["agent_bin"], "pool")
         if pool.get("owner") not in workers:
             raise ValueError("unknown pool owner")
         reclaim = pool.get("force_reclaim", False)
@@ -182,7 +183,7 @@ def validate_pools(pools, workers):
             if "assets_group" in node:
                 _validate_assets_group(node["assets_group"], "node")
             if "agent_bin" in node:
-                _validate_agent_bin(node["agent_bin"], "node")
+                validate_agent_bin(node["agent_bin"], "node")
             for group in node.get("allocation_groups", []):
                 if "paused" in group and group["paused"] is not True:
                     raise ValueError("paused must be true when specified")

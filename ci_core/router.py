@@ -191,6 +191,9 @@ def queue_timeout(kind):
     }.get(kind)
 
 
+_UNSET = object()
+
+
 class Router:
     def __init__(
         self,
@@ -248,12 +251,8 @@ class Router:
         )
         self.config_lock = threading.Lock()
         task_client = getattr(self.client, "control_tasks", None) or self.client
-        if (
-            hasattr(task_client, "set_owned_pools")
-            and hasattr(task_client, "has_owned_pools")
-            and not task_client.has_owned_pools()
-        ):
-            task_client.set_owned_pools(self.owned_pool_names)
+        if getattr(task_client, "owned_pools", _UNSET) is None:
+            task_client.owned_pools = self.owned_pool_names
         self.config_verification = None
         self.config_executor = None
         self.draining = set()
@@ -809,10 +808,7 @@ class Router:
             self.transition(admitted, "QUEUED")
 
     def _sync_cli_queue_priority(self, run):
-        task = run.get("_ci_task")
-        if not isinstance(task, dict):
-            return
-        raw_prio = task.get("queue_priority")
+        raw_prio = (run.get("_ci_task") or {}).get("queue_priority")
         if type(raw_prio) is not int:
             return
         task_id = str(run["id"])
@@ -821,21 +817,9 @@ class Router:
                 record.get("phase") == "QUEUED"
                 and record.get("run", {}).get("_ci_provider") == CLI_PROVIDER
                 and str(record.get("run", {}).get("id")) == task_id
+                and record.get("queue_rank") != raw_prio
             ):
-                stored_task = record.get("run", {}).get("_ci_task")
-                old_prio = (
-                    stored_task.get("queue_priority")
-                    if isinstance(stored_task, dict)
-                    else record.get("cli_queue_priority")
-                )
-                if old_prio != raw_prio:
-                    updated_run = dict(record["run"])
-                    updated_task = (
-                        dict(stored_task) if isinstance(stored_task, dict) else {}
-                    )
-                    updated_task["queue_priority"] = raw_prio
-                    updated_run["_ci_task"] = updated_task
-                    self.state.update(key, run=updated_run, cli_queue_priority=raw_prio)
+                self.state.update(key, queue_rank=raw_prio)
 
     def _admit_plan(self, run, plan, *, generic_source=None):
         if run.get("_ci_provider") == CLI_PROVIDER:
@@ -879,24 +863,32 @@ class Router:
                     },
                 )
                 if run.get("_ci_provider") == CLI_PROVIDER:
-                    cli_result_payload(run, item, minimal, local_worker=self.worker)
+                    cli_payload = cli_result_payload(
+                        run, item, minimal, local_worker=self.worker
+                    )
+                    client = self.client_for(run)
+                    if hasattr(client, "_fit_report_budget"):
+                        client._fit_report_budget(
+                            f"/api/v1/worker/tasks/{run['id']}/report",
+                            dict(cli_payload),
+                        )
                 else:
                     body_for(run, item, minimal, local_worker=self.worker)
-            entries.append(
-                (
-                    key,
-                    dict(
-                        phase="QUEUED",
-                        repo=run.get("_ci_repo", REPO),
-                        run=run,
-                        item=item,
-                        digest=plan["plan_digest"],
-                        defaults=plan["defaults"],
-                        queued_at=time.time(),
-                        use_instance_id=counts[item["test_id"]] > 1,
-                    ),
-                )
+            entry_record = dict(
+                phase="QUEUED",
+                repo=run.get("_ci_repo", REPO),
+                run=run,
+                item=item,
+                digest=plan["plan_digest"],
+                defaults=plan["defaults"],
+                queued_at=time.time(),
+                use_instance_id=counts[item["test_id"]] > 1,
             )
+            if item.get("kind") == "cli":
+                raw_prio = (run.get("_ci_task") or {}).get("queue_priority")
+                if type(raw_prio) is int:
+                    entry_record["queue_rank"] = raw_prio
+            entries.append((key, entry_record))
         if (
             run.get("_ci_provider") == "gitcode"
             and run.get("_ci_pr_number")
@@ -1505,33 +1497,24 @@ class Router:
                 launched = False
                 raise ExternalNpuOccupancy("New occupancy before rank dispatch")
             self.transition(key, "CLEANING")
-            if item["kind"] == "cli":
-                status = (
-                    "CANCELLED"
-                    if cancel.is_set() or execution.exit_code == 130
-                    else "TIMED_OUT"
-                    if execution.exit_code == 124
-                    else "INFRA_ERROR"
-                    if execution.infra_error or not execution.release_verified
-                    else "PASS"
-                    if execution.exit_code == 0
-                    else "FAIL"
-                )
+            is_cli = item["kind"] == "cli"
+            if is_cli:
+                valid = True
             else:
                 from ci_core.reporting import case_passed
 
                 valid = case_passed(execution.log, item["test_id"])
-                status = (
-                    "CANCELLED"
-                    if cancel.is_set() or execution.exit_code == 130
-                    else "TIMED_OUT"
-                    if execution.exit_code == 124
-                    else "INFRA_ERROR"
-                    if not execution.release_verified
-                    else "PASS"
-                    if execution.exit_code == 0 and valid
-                    else "FAIL"
-                )
+            status = (
+                "CANCELLED"
+                if cancel.is_set() or execution.exit_code == 130
+                else "TIMED_OUT"
+                if execution.exit_code == 124
+                else "INFRA_ERROR"
+                if (is_cli and execution.infra_error) or not execution.release_verified
+                else "PASS"
+                if execution.exit_code == 0 and valid
+                else "FAIL"
+            )
             self.finish(
                 key,
                 status,
@@ -1600,28 +1583,28 @@ class Router:
                         self.finish(key, "CANCELLED", 130, ["Cancelled before launch"])
                     else:
                         current = self.state.read()[key]
-                        if "defer_until" in retry:
-                            self.state.update(
-                                key,
-                                phase="QUEUED",
-                                allocation=[],
-                                quarantined=False,
-                                defer_until=retry["defer_until"],
-                                last_sent_phase=None,
-                            )
-                        else:
-                            self.state.update(
-                                key,
-                                phase="QUEUED",
-                                allocation=[],
-                                quarantined=False,
-                                unavailable=[
+                        extra = (
+                            {
+                                "defer_until": retry["defer_until"],
+                                "last_sent_phase": None,
+                            }
+                            if "defer_until" in retry
+                            else {
+                                "unavailable": [
                                     row
                                     for row in current.get("unavailable", [])
                                     if row["until"] > time.time()
                                 ]
-                                + [retry],
-                            )
+                                + [retry]
+                            }
+                        )
+                        self.state.update(
+                            key,
+                            phase="QUEUED",
+                            allocation=[],
+                            quarantined=False,
+                            **extra,
+                        )
                 del self.active[key]
                 self.preflight.pop(key, None)
 

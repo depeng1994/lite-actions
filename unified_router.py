@@ -104,14 +104,7 @@ def main():
         os.environ["LITE_ACTIONS_STATE_DIR"] = cfg["state_dir"]
         is_test = parse_worker_identity(a.worker_id)["is_test"]
         policy = Egress(a.worker_id, cfg)
-        loaded_pools = load_active_pools(ROOT, a.worker_id)
-        active_pools = (
-            loaded_pools[1]
-            if isinstance(loaded_pools, tuple)
-            and len(loaded_pools) >= 2
-            and isinstance(loaded_pools[1], dict)
-            else {}
-        )
+        load_active_pools(ROOT, a.worker_id)
         repos = configured_repos()
         lock_path = None
     if a.validate:
@@ -183,18 +176,8 @@ def main():
                     from ci_core.control_tasks import ControlCenterTaskClient
 
                     try:
-                        worker_zone_name = parse_worker_identity(a.worker_id)["zone"]
-                        owned_pools = {
-                            name
-                            for name, pool in active_pools.items()
-                            if pool.get("owner") == worker_zone_name
-                        }
                         control_tasks = ControlCenterTaskClient(
-                            a.worker_id,
-                            cfg,
-                            control_token,
-                            policy=policy,
-                            owned_pools=owned_pools,
+                            a.worker_id, cfg, control_token, policy=policy
                         )
                     except Exception as exc:
                         logging.warning(
@@ -216,8 +199,6 @@ def main():
                 os.environ.get("LITE_ACTIONS_RESULT_AUTHOR"),
                 deployment_config=cfg,
             )
-            if control_tasks is not None:
-                control_tasks.set_owned_pools(router.owned_pool_names)
             control = None
             wake = threading.Event()
             if cfg.get("control_center"):

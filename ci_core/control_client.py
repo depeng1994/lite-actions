@@ -245,8 +245,10 @@ class ControlOutbox:
         self.change(advance)
 
 
-class ControlClient:
-    def __init__(self, worker, cfg, token, policy, wake, view, *, clock=time.monotonic):
+class ControlTransport:
+    """Shared Control Center HTTPS/proxy/egress transport."""
+
+    def __init__(self, worker, cfg, token, policy, *, extra_headers=None):
         if not re.fullmatch(r"[!-~]{16,64}", token or ""):
             raise ValueError("INVALID_CONTROL_MACHINE_TOKEN")
         self.worker = worker
@@ -256,7 +258,7 @@ class ControlClient:
             if "proxy" in cfg["control_center"]
             else None
         )
-        self.outbox = ControlOutbox(cfg["state_dir"])
+        self.policy = policy
         self.headers = {
             "Authorization": "Bearer " + token,
             "Content-Type": "application/json",
@@ -264,33 +266,22 @@ class ControlClient:
             # fingerprint. Keep the client identity explicit for the
             # production worker transport.
             "User-Agent": "lite-actions-control-client/1.0",
+            **(extra_headers or {}),
         }
-        self.policy = policy
-        self.wake = wake
-        self.view = view
-        self.clock = clock
-        self.stop = threading.Event()
-        self.next_heartbeat = 0
-        self.need_snapshot = True
-        self.rebase_before = None
-        self._test_reporters = {}
-        self._test_lock = threading.Lock()
-        self.thread = threading.Thread(
-            target=self.run, name="control-center", daemon=True
-        )
 
-    def _request(self, route, payload=None):
+    def _request(self, route, payload=None, *, method=None):
+        path = route if route.startswith("/") else "/api/v1/worker/" + route
         return urllib.request.Request(
-            self.origin + "/api/v1/worker/" + route,
+            self.origin + path,
             data=None if payload is None else _encode(payload),
             headers=self.headers,
-            method="GET" if payload is None else "POST",
+            method=method or ("GET" if payload is None else "POST"),
         )
 
-    def _send(self, route, payload=None):
-        request = self.policy.before(
-            self._request(route, payload), repo="", provider="control"
-        )
+    def _send(self, route, payload=None, *, method=None, timeout=5, unique_keys=False):
+        request = self._request(route, payload, method=method)
+        if self.policy is not None:
+            request = self.policy.before(request, repo="", provider="control")
         # Keep environment proxies disabled by default. A proxy is used only
         # when explicitly present in the root-owned deployment configuration.
         proxy_handlers = {"https": self.proxy} if self.proxy is not None else {}
@@ -303,11 +294,35 @@ class ControlClient:
                 )
             )
         opener = urllib.request.build_opener(*handlers)
-        with opener.open(request, timeout=5) as response:
+        with opener.open(request, timeout=timeout) as response:
             data = response.read(RESPONSE_LIMIT + 1)
         if len(data) > RESPONSE_LIMIT:
             raise ValueError("CONTROL_RESPONSE_TOO_LARGE")
+        if not data:
+            return None
+        if unique_keys:
+            from ci_core.registry import _unique
+
+            return json.loads(data, object_pairs_hook=_unique)
         return json.loads(data)
+
+
+class ControlClient(ControlTransport):
+    def __init__(self, worker, cfg, token, policy, wake, view, *, clock=time.monotonic):
+        super().__init__(worker, cfg, token, policy)
+        self.outbox = ControlOutbox(cfg["state_dir"])
+        self.wake = wake
+        self.view = view
+        self.clock = clock
+        self.stop = threading.Event()
+        self.next_heartbeat = 0
+        self.need_snapshot = True
+        self.rebase_before = None
+        self._test_reporters = {}
+        self._test_lock = threading.Lock()
+        self.thread = threading.Thread(
+            target=self.run, name="control-center", daemon=True
+        )
 
     def packets(self, route, items, packet, *, max_items=100, budget=TARGET_BYTES):
         # Pack using conservative headers and the actual UTF-8 serialization.

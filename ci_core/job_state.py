@@ -84,7 +84,7 @@ def _prune_workflow_order(current, order, *, keep=()):
 def _skip_workflow_priority(record):
     item = record.get("item", {})
     kind = item.get("kind")
-    if kind in {"worker_probe", "test_worker_deploy", "test_worker_cleanup"}:
+    if kind in {"worker_probe", "test_worker_deploy", "test_worker_cleanup", "cli"}:
         return True
     worker = item.get("worker")
     if isinstance(worker, str):
@@ -125,18 +125,6 @@ def apply_workflow_order(current, meta):
             record["queue_rank"] = rank
 
 
-def _cli_queue_priority(record):
-    task = (record.get("run") or {}).get("_ci_task")
-    if isinstance(task, dict):
-        raw = task.get("queue_priority")
-        if type(raw) is int:
-            return raw
-    raw = record.get("cli_queue_priority")
-    if type(raw) is int:
-        return raw
-    return 10**12
-
-
 def ordered_queued(records):
     queued = sorted(
         ((k, r) for k, r in records.items() if r.get("phase") == "QUEUED"),
@@ -162,21 +150,8 @@ def ordered_queued(records):
     by_queue = {}
     for index, (_, record) in enumerate(schedule):
         by_queue.setdefault(queue_identity(record), []).append(index)
-    for (_, kind), positions in by_queue.items():
+    for positions in by_queue.values():
         members = [schedule[i] for i in positions]
-        if kind == "cli":
-            ranked = sorted(
-                members,
-                key=lambda member: (
-                    _cli_queue_priority(member[1]),
-                    member[1]["run"].get("created_at", ""),
-                    str(member[1]["run"]["id"]),
-                    member[1]["item"]["order"],
-                ),
-            )
-            for pos, member in zip(positions, ranked):
-                schedule[pos] = member
-            continue
         if not any("queue_rank" in record for _, record in members):
             continue
         ranked = sorted(
@@ -337,7 +312,7 @@ class JobState:
                     current[key] = {"admission_seq": seq}
                     _apply_fields(current[key], fields)
                     queue = queue_identity(fields)
-                    if queue in ranks:
+                    if queue in ranks and "queue_rank" not in current[key]:
                         ranks[queue] += 1
                         current[key]["queue_rank"] = ranks[queue]
                     inserted.append(key)

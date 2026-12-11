@@ -78,6 +78,12 @@ SHA40 = re.compile(r"^[0-9a-f]{40}\Z")
 TEST = re.compile(r"[a-z][a-z0-9_]{0,79}\Z")
 LIFECYCLE_KINDS = frozenset({"test_worker_deploy", "test_worker_cleanup"})
 CLI_PROVIDER = "lite-cli"
+
+
+def is_valid_cli_repo(repo) -> bool:
+    return isinstance(repo, str) and bool(REPOSITORY.fullmatch(repo))
+
+
 CLI_IMAGE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,440}@sha256:[0-9a-f]{64}\Z")
 CLI_GIT_REF = re.compile(r"^refs/runs/[A-Za-z0-9][A-Za-z0-9._/-]{0,127}\Z")
 CLI_VERSION_ID = re.compile(r"^[0-9a-f]{12,64}\Z")
@@ -293,11 +299,7 @@ def validate_cli_payload(cli, *, nodes, ngpu, timeout_seconds, run=None):
     ):
         raise ValueError("invalid cli image_ref")
     gitea_repo = cli["gitea_repo"]
-    if (
-        not isinstance(gitea_repo, str)
-        or not REPOSITORY.fullmatch(gitea_repo)
-        or ".." in gitea_repo.split("/")
-    ):
+    if not is_valid_cli_repo(gitea_repo):
         raise ValueError("invalid cli gitea_repo")
     git_ref = cli["git_ref"]
     if (
@@ -370,28 +372,23 @@ def validate_cli_payload(cli, *, nodes, ngpu, timeout_seconds, run=None):
             rank: _validate_cli_env_map(values, context="node_env")
             for rank, values in node_env.items()
         }
-    if "task_id" in cli:
-        task_id = cli["task_id"]
-        if not isinstance(task_id, str) or not CLI_TASK_ID.fullmatch(task_id):
-            raise ValueError("invalid cli task_id")
-        if run is not None and task_id != str(run["id"]):
-            raise ValueError("cli task_id mismatch")
-        result["task_id"] = task_id
-    if "user" in cli:
-        user = cli["user"]
-        if not isinstance(user, str) or not CLI_USER.fullmatch(user):
-            raise ValueError("invalid cli user")
-        result["user"] = user
+    for field, pattern in (
+        ("task_id", CLI_TASK_ID),
+        ("user", CLI_USER),
+        ("base_image_id", CLI_BASE_IMAGE_ID),
+    ):
+        if field in cli:
+            value = cli[field]
+            if not isinstance(value, str) or not pattern.fullmatch(value):
+                raise ValueError(f"invalid cli {field}")
+            if field == "task_id" and run is not None and value != str(run["id"]):
+                raise ValueError("cli task_id mismatch")
+            result[field] = value
     if "uid" in cli:
         uid = cli["uid"]
         if type(uid) is not int or not 0 < uid < 2**31:
             raise ValueError("invalid cli uid")
         result["uid"] = uid
-    if "base_image_id" in cli:
-        base_id = cli["base_image_id"]
-        if not isinstance(base_id, str) or not CLI_BASE_IMAGE_ID.fullmatch(base_id):
-            raise ValueError("invalid cli base_image_id")
-        result["base_image_id"] = base_id
     if "submit_ms" in cli:
         submit_ms = cli["submit_ms"]
         if type(submit_ms) not in (int, float) or not 0 <= submit_ms <= 3600000:
@@ -408,7 +405,7 @@ def digest(plan):
     ).hexdigest()
 
 
-def normalize(test, defaults, order):
+def normalize(test, defaults, order, *, run=None):
     override = getattr(test, "ci_overrides", None) or {}
     if not isinstance(override, dict) or set(override) - {
         "worker",
@@ -520,6 +517,7 @@ def normalize(test, defaults, order):
             nodes=nodes,
             ngpu=ngpu,
             timeout_seconds=timeout,
+            run=run,
         )
     raw_env = getattr(test, "env_vars", None)
     if raw_env is not None:
@@ -574,11 +572,7 @@ def parse_plan(plan, run, workflow, *, repo=REPO):
     gitcode = provider == "gitcode"
     cli_provider = provider == CLI_PROVIDER
     if cli_provider:
-        if (
-            not isinstance(repo, str)
-            or not REPOSITORY.fullmatch(repo)
-            or ".." in repo.split("/")
-        ):
+        if not is_valid_cli_repo(repo):
             raise ValueError("unsupported plan repository")
     elif repo not in (
         trusted_gitcode_repositories() if gitcode else trusted_repositories()
@@ -674,15 +668,7 @@ def parse_plan(plan, run, workflow, *, repo=REPO):
                 c["kind"], c.get("lifecycle"), worker=c["worker"], run=run
             )
         elif c["kind"] == "cli":
-            validated_cli = validate_cli_payload(
-                c.get("cli"),
-                nodes=c["resources"].get("nodes"),
-                ngpu=c["resources"].get("devices_per_node"),
-                timeout_seconds=c["execution_timeout_seconds"],
-                run=run,
-            )
-            if validated_cli["gitea_repo"] != repo:
-                raise ValueError("cli repository mismatch")
+            pass
         elif cli_provider:
             raise ValueError("lite-cli plans may only contain cli cases")
         elif "cli" in c:
@@ -708,7 +694,10 @@ def parse_plan(plan, run, workflow, *, repo=REPO):
             ),
             defaults,
             i,
+            run=run,
         )
+        if c["kind"] == "cli" and expected["cli"]["gitea_repo"] != repo:
+            raise ValueError("cli repository mismatch")
         if expected != c:
             raise ValueError("noncanonical case")
     return items
