@@ -645,7 +645,7 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
                 stdout.write("CASE_START dispatch_smoke_8p\n")
                 stdout.write(f"RESULT_HOST: {container_ssh}\n")
                 stdout.write(
-                    "RESULT_LOG: /mnt/share/ci_tests/st_case_004/node0/run.log\n"
+                    "RESULT_LOG: /var/lib/lite-actions/runs/st_case_004/node0/run.log\n"
                 )
                 stdout.write("RESULT_EXIT_CODE: 0\n")
                 stdout.write("CASE_RESULT dispatch_smoke_8p PASS 0\n")
@@ -764,7 +764,7 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
             )
             pass_receipt["log_locator"] = {
                 "host": "113.46.17.205:153",
-                "path": "/mnt/share/ci_tests/st_pass/node0/run.log",
+                "path": "/var/lib/lite-actions/runs/st_pass/node0/run.log",
             }
             pass_comment = {
                 "user": {"login": "depeng1994"},
@@ -796,7 +796,7 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
             self.assertEqual(pass_text.count("phase=CLEANING"), 1)
             self.assertIn(f"{smoke_case['case_id']}: PASS", pass_text)
             self.assertIn(
-                "log=113.46.17.205:153:/mnt/share/ci_tests/st_pass/node0/run.log",
+                "log=113.46.17.205:153:/var/lib/lite-actions/runs/st_pass/node0/run.log",
                 pass_text,
             )
             self.assertIn(
@@ -819,7 +819,7 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
             )
             fail_receipt["log_locator"] = {
                 "host": "113.46.17.205:153",
-                "path": "/mnt/share/ci_tests/st_fail/node0/run.log",
+                "path": "/var/lib/lite-actions/runs/st_fail/node0/run.log",
             }
             client_fail = Mock()
             client_fail.commit_comments.return_value = [
@@ -844,7 +844,7 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
                 fail_text,
             )
             self.assertIn(
-                "log=113.46.17.205:153:/mnt/share/ci_tests/st_fail/node0/run.log",
+                "log=113.46.17.205:153:/var/lib/lite-actions/runs/st_fail/node0/run.log",
                 fail_text,
             )
             self.assertNotIn("::error::", fail_text)
@@ -1207,7 +1207,9 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
             def fake_popen(cmd, stdout=None, **kwargs):
                 stdout.write("CASE_START dispatch_smoke_8p\n")
                 stdout.write(f"RESULT_HOST: {container_ssh}\n")
-                stdout.write("RESULT_LOG: /mnt/share/ci_tests/st_conc/node0/run.log\n")
+                stdout.write(
+                    "RESULT_LOG: /var/lib/lite-actions/runs/st_conc/node0/run.log\n"
+                )
                 stdout.write("RESULT_EXIT_CODE: 0\n")
                 stdout.write("CASE_RESULT dispatch_smoke_8p PASS 0\n")
                 stdout.flush()
@@ -1702,7 +1704,9 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
             def fake_popen(cmd, stdout=None, **kwargs):
                 stdout.write("CASE_START dispatch_smoke_16p\n")
                 stdout.write(f"RESULT_HOST: {cssh0}\n")
-                stdout.write("RESULT_LOG: /mnt/share/ci_tests/st16/node0/run.log\n")
+                stdout.write(
+                    "RESULT_LOG: /var/lib/lite-actions/runs/st16/node0/run.log\n"
+                )
                 stdout.write("RESULT_EXIT_CODE: 0\n")
                 stdout.write("CASE_RESULT dispatch_smoke_16p PASS 0\n")
                 stdout.flush()
