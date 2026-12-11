@@ -37,6 +37,7 @@ BASE = Path(__file__).resolve().parents[1]
 CHIP_PROCESS = re.compile(r"^\|\s*(\d+)\s*([01])\s*\|\s*(\d+)\s*\|")
 MARKER_START = "RESULT_LAST_20_LINES_BEGIN"
 MARKER_END = "RESULT_LAST_20_LINES_END"
+TOOLKIT_SETUP_MISSING = "ASCEND_SET_ENV_PATH_MISSING"
 
 
 class ExternalNpuOccupancy(RuntimeError):
@@ -757,7 +758,11 @@ def remote_preflight(
 
     command = "npu-smi info"
     if ascend_env:
-        command = "source " + shlex.quote(ascend_env) + " >/dev/null 2>&1 && " + command
+        # The silenced source of a missing setup fails without a word; name it first.
+        command = (
+            f"test -r {shlex.quote(ascend_env)} || {{ echo {TOOLKIT_SETUP_MISSING}; exit 1; }} && "
+            f"source {shlex.quote(ascend_env)} >/dev/null 2>&1 && {command}"
+        )
     targets = []
     on_container_event = _container_event_sink(evidence)
     for request in case["allocation"]:
@@ -826,6 +831,10 @@ def remote_preflight(
             check_cancel()
             proc = transport_run(probe_host, probe_command, timeout=60, check=False)
         if proc.returncode != 0:
+            if ascend_env and TOOLKIT_SETUP_MISSING in str(proc.stdout or ""):
+                raise RuntimeError(
+                    f"ASCEND_SET_ENV_PATH_MISSING host={request['host_id']} path={ascend_env}"
+                )
             raise RuntimeError(f"NPU occupancy query failed on {request['host_id']}")
         found = _process_rows(
             proc.stdout,
