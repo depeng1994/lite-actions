@@ -212,7 +212,9 @@ def read_source_artifact(client, run):
         if a.get("name") == name and not a.get("expired")
     ]
     if not matches:
-        return None
+        from ci_core.github import handoff_document
+
+        return handoff_document(client, run, "lite-ci-source", limit=16384)
     if len(matches) != 1 or matches[0].get("size_in_bytes", 0) > 131072:
         raise ValueError("missing/ambiguous/oversized native source artifact")
     artifact = matches[0]
