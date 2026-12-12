@@ -75,6 +75,9 @@ The workflow's trusted preparation job publishes run- and attempt-bound
 `lite-ci-request-<attempt>` and `lite-ci-source-<attempt>` artifacts. The latter
 binds the selected commit or verified PR merge source to the controller, plan and
 repository identity; the Worker independently verifies these before admission.
+A repository that cannot store its artifacts publishes the same documents as
+commit comments on the commit of the run; the Worker reads them there when the
+artifacts of the run are missing.
 The workflow waits for all requested results. A prefix alone does not supply the
 plan, source proof, model entrypoint, verified topology or execution environment.
 The repository-owned self-smoke has its own pinned-Worker contract.

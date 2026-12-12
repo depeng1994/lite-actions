@@ -104,6 +104,7 @@ class Service(GitHubClient):
         super().__init__("disposable-fixture-token")
         self.definitions = definitions
         self.plans, self.runs, self.comments = {}, {}, []
+        self.artifacts = True
         self.offline = False
         self.archive = root / "model.tar.gz"
         default_env = dict(
@@ -187,10 +188,13 @@ class Service(GitHubClient):
                             workflow_run=dict(id=ident),
                         )
                     ]
+                    if self.artifacts
+                    else []
                 )
             return dict(run)
         if method == "GET" and path.startswith("/commits/"):
-            return self.comments
+            sha = path.split("/")[2]
+            return [c for c in self.comments if c.get("sha", sha) == sha]
         if method == "POST":
             if self.offline:
                 raise OSError("fixture network outage")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import logging
@@ -35,6 +36,33 @@ def authorization() -> str:
     if proc.returncode or not proc.stdout.strip():
         raise RuntimeError("gh auth token unavailable")
     return proc.stdout.strip()
+
+
+HANDOFF = "lite-ci-handoff v1"
+
+
+def handoff_document(client, run: dict, key: str, *, limit: int) -> dict | None:
+    """A JSON document that the workflow run published as a commit comment.
+
+    A repository that cannot store its artifacts carries the same documents in comments on
+    the commit of the run. The first line names the document and the run it belongs to.
+    """
+    head = f"{HANDOFF} {key} {run['id']} {run.get('run_attempt', 1)}\n\n"
+    bodies = []
+    for comment in client.commit_comments(
+        run.get("_ci_platform_run_sha") or run["head_sha"]
+    ):
+        body = comment.get("body") or ""
+        if body.startswith(head):
+            bodies.append(body[len(head) :])
+    if not bodies:
+        return None
+    if len(bodies) != 1:
+        raise ValueError(f"ambiguous {key} commit comments")
+    encoded = bodies[0].strip()
+    if len(encoded) > 4 * (limit // 3 + 1):
+        raise ValueError(f"{key} commit comment oversized")
+    return json.loads(base64.b64decode(encoded, validate=True))
 
 
 class GitHubClient:
@@ -233,10 +261,11 @@ class GitHubClient:
     def ci_request(
         self, run: dict, *, artifact_prefix: str = "lite-ci-request"
     ) -> dict | None:
-        """Retrieve a short structured artifact uploaded by this Actions run.
+        """Retrieve the plan that this Actions run published for the worker.
 
-        Missing artifact means the GitHub preparation job hasn't finished yet;
-        polling will retry. Never put test choices in the run title.
+        The plan is the request artifact of the run, or else a commit comment when the
+        repository cannot store artifacts. Missing means the GitHub preparation job hasn't
+        published it yet; polling will retry. Never put test choices in the run title.
         """
         run_id, attempt = run["id"], run.get("run_attempt", 1)
         if (
@@ -255,22 +284,25 @@ class GitHubClient:
             if a.get("name") == name and not a.get("expired")
         ]
         if not matching:
-            return None
-        if len(matching) != 1:
-            raise ValueError("ambiguous CI request artifacts")
-        artifact = matching[0]
-        if artifact.get("size_in_bytes", 0) > 262144:
-            raise ValueError("CI request artifact oversized")
-        if artifact.get("workflow_run", {}).get("id", run_id) != run_id:
-            raise ValueError("CI artifact does not belong to the selected run")
-        payload = self.download_artifact(artifact["id"], limit=262144)
-        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-            if archive.namelist() != ["ci-request.json"]:
-                raise ValueError("unexpected CI request archive contents")
-            info = archive.getinfo("ci-request.json")
-            if info.file_size > 262144:
-                raise ValueError("CI request JSON too large")
-            request_data = json.loads(archive.read(info))
+            request_data = handoff_document(self, run, artifact_prefix, limit=262144)
+            if request_data is None:
+                return None
+        else:
+            if len(matching) != 1:
+                raise ValueError("ambiguous CI request artifacts")
+            artifact = matching[0]
+            if artifact.get("size_in_bytes", 0) > 262144:
+                raise ValueError("CI request artifact oversized")
+            if artifact.get("workflow_run", {}).get("id", run_id) != run_id:
+                raise ValueError("CI artifact does not belong to the selected run")
+            payload = self.download_artifact(artifact["id"], limit=262144)
+            with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                if archive.namelist() != ["ci-request.json"]:
+                    raise ValueError("unexpected CI request archive contents")
+                info = archive.getinfo("ci-request.json")
+                if info.file_size > 262144:
+                    raise ValueError("CI request JSON too large")
+                request_data = json.loads(archive.read(info))
         from ci_core.contract import parse_plan
 
         parse_plan(
