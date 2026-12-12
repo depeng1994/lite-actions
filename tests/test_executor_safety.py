@@ -303,11 +303,11 @@ class ExecutorSafetyTests(unittest.TestCase):
         from ci_core.config import execution_node
         from tests.test_node_occupancy import EMPTY
 
-        # A pool whose nodes keep their cases on their local disk names that stage root.
+        # A pool that does not keep its cases below the default names its own stage root.
         path = self.root / "config" / "pools.json"
         pools = json.loads(path.read_text())
         for pool in pools.values():
-            pool["stage_root"] = "/var/lib/lite-actions/runs"
+            pool["stage_root"] = "/var/lib/lite-actions/other"
         path.write_text(json.dumps(pools))
         container = "a" * 64
         image = "sha256:" + "b" * 64
@@ -356,7 +356,7 @@ class ExecutorSafetyTests(unittest.TestCase):
         self.assertTrue(probes)
         for command in probes:
             self.assertTrue(
-                command.endswith("/var/lib/lite-actions/runs /run/lite-actions-leases")
+                command.endswith("/var/lib/lite-actions/other /run/lite-actions-leases")
             )
 
     def test_relative_lease_directory_is_refused_before_the_container_is_asked(self):
