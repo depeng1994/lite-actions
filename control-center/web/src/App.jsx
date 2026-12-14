@@ -6,7 +6,7 @@ import { ModelsView } from "./ModelsView.jsx";
 import { TasksView } from "./TasksView.jsx";
 import {
   AddNodeDialog, buildClusterOperation, buildScopedOperation, CancelDialog, CancellationReceipt, CaseDialog, CliTaskCancelDialog, ConfigDialog, DeleteUserDialog, ExpediteDialog,
-  HistoryDialog, LoginForm, NewUserDialog, PriorityReceipt, QrunPolicyDialog, ResourceDetail, ResetUserKeyDialog, UserKeyDialog,
+  HistoryDialog, LoginForm, NewUserDialog, PriorityReceipt, QrunPolicyDialog, ResourceDetail, ResetUserKeyDialog, SchedulingModeDialog, UserKeyDialog,
 } from "./Dialogs.jsx";
 import { dateTimeSecondFormatter, initialCases, initialNodes, initialQueueOrder, poolId, repositories, runs, timelineRuns, workflowKey } from "./formal-data.js";
 import { currentWorkflowQueue, initialWorkflowHistorySize, queuedChildren, workflowHistoryPageSize } from "./workflows.js";
@@ -603,11 +603,12 @@ export function App() {
       : `已向任务 ${task.task_name} 下发取消请求`;
   }, { closeModal: true });
 
-  const switchSchedulingMode = (target, nextMode) => publishConfig(
+  const switchSchedulingMode = (target, nextMode, node = null) => open({
+    type: "scheduling-mode",
     target,
-    `切换至 ${({ "lite-actions": "Lite Actions", manual: "手工调度", qrun: "qrun-next" }[nextMode] || nextMode)}`,
-    { operation: { op: "SET_SCHEDULING_MODE", scope: "node", pool: target.pool, host_id: target.node, mode: nextMode } },
-  );
+    nextMode,
+    node,
+  });
 
   const viewProps = {
     nodes, clusterPools, clusterHistory, cases, timelineCases, config, queueVersion,
@@ -654,6 +655,22 @@ export function App() {
       receipt={priorities[workflowKey(run)]} close={close} />}
     {modal?.type === "config" && canManage && <ConfigDialog {...dialogProps} target={modal.target} action={modal.action}
       confirm={(previewHash) => publishConfig(modal.target, modal.action, { previewHash })} />}
+    {modal?.type === "scheduling-mode" && canManage && <SchedulingModeDialog
+      target={modal.target} node={modal.node} nextMode={modal.nextMode} config={config} live={dataMode === "live"} close={close}
+      confirm={(previewHash) => publishConfig(
+        modal.target,
+        `切换至 ${({ "lite-actions": "Lite Actions", manual: "手工调度", qrun: "qrun-next" }[modal.nextMode] || modal.nextMode)}`,
+        {
+          previewHash,
+          operation: {
+            op: "SET_SCHEDULING_MODE",
+            scope: "node",
+            pool: modal.target.pool,
+            host_id: modal.target.node,
+            mode: modal.nextMode,
+          },
+        },
+      )} />}
     {modal?.type === "add-node" && canManage && <AddNodeDialog worker={modal.worker} nodes={clusterNodes} close={close}
       save={(node) => publishConfig({ id: poolId(node.worker, node.pool), worker: node.worker, label: node.id }, "新增", { addedNode: node })} />}
     {modal?.type === "qrun-policy" && canManage && <QrunPolicyDialog target={modal.target}

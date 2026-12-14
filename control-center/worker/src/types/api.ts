@@ -231,6 +231,8 @@ export interface ClusterPreview {
   drain_cancel_tasks: string[];
   active_leases: string[];
   blocking_reasons?: string[];
+  migrate_from_pool?: string | null;
+  migrate_to_pool?: string | null;
 }
 export interface ClusterSync {
   revision: number;

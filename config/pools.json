@@ -118,13 +118,14 @@
     "visibility": "authenticated",
     "process_indexing": "card",
     "qrun_only": true,
+    "scheduling_mode": "qrun",
     "qrun_policy": {
       "day_timeout_min": 30,
       "night_timeout_min": 120,
       "night_start_hour": 22,
       "night_end_hour": 8
     },
-    "notes": "faster-rsi A5 private nodes (a5-290..294, a5-299). Observe-only occupancy via host npu-collector; not scheduled by Lite Actions.",
+    "notes": "faster-rsi A5 private nodes (a5-290..294, a5-299) and A5 400G qrun nodes (a5-271..279, a5-281, a5-282, a5-284..286). Observe-only via host npu-collector; switching a node to lite-actions automatically drains and migrates it into a5-share-blue.",
     "nodes": [
       {
         "host_id": "123.60.114.238:10290",
@@ -216,36 +217,7 @@
           }
         ],
         "machine_fingerprint": "529e51f8d246afd95d01f4758e0457d4fd50a10d43ff178d42bc73024beb1bcc"
-      }
-    ]
-  },
-  "a5-share-blue": {
-    "type": "ascend-a5",
-    "owner": "blue",
-    "enabled": false,
-    "visibility": "authenticated",
-    "process_indexing": "card",
-    "scheduling_mode": "lite-actions",
-    "qrun_policy": {
-      "day_timeout_min": 30,
-      "night_timeout_min": 120,
-      "night_start_hour": 22,
-      "night_end_hour": 8
-    },
-    "stage_min_free_gb": 50,
-    "runtime_env": {
-      "ASCEND_CACHE_PATH": "/local_cache/ascend",
-      "TUNE_BANK_PATH": "/local_cache/ascend_tune",
-      "TORCH_EXTENSIONS_DIR": "/local_cache/torch_ext",
-      "TORCHINDUCTOR_CACHE_DIR": "/local_cache/inductor",
-      "TRITON_CACHE_DIR": "/local_cache/triton",
-      "VLLM_CACHE_ROOT": "/local_cache/vllm",
-      "HF_HOME": "/local_cache/hf",
-      "XDG_CACHE_HOME": "/local_cache/xdg",
-      "PYTHONPYCACHEPREFIX": "/local_cache/pycache"
-    },
-    "notes": "A5 400G Share pool (a5-share-blue; schedules Lite Actions only — never qrun). All 16 servers (a5-271..a5-286, 10.200.0.(7+4N) over bond0) are observed in Control Center and support per-node switching among qrun / lite-actions / manual. Initial cutover: a5-280 and a5-283 in lite-actions; other 14 servers in qrun.",
-    "nodes": [
+      },
       {
         "host_id": "123.60.114.238:10271",
         "ssh": "a5-271",
@@ -405,23 +377,6 @@
         ]
       },
       {
-        "host_id": "123.60.114.238:10280",
-        "ssh": "a5-280",
-        "host_ssh": "a5-280",
-        "node_ip": "10.200.0.47",
-        "network_interface": "bond0",
-        "occupancy_policy": "wait",
-        "scheduling_mode": "lite-actions",
-        "assets_group": "211",
-        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
-        "allocation_groups": [
-          {
-            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
-            "verified": false
-          }
-        ]
-      },
-      {
         "host_id": "123.60.114.238:10281",
         "ssh": "a5-281",
         "host_ssh": "a5-281",
@@ -456,23 +411,6 @@
           }
         ],
         "machine_fingerprint": "b1980f63e0190e338d75685b943efe5d642b1bf15750914a079b4abec5a7e531"
-      },
-      {
-        "host_id": "123.60.114.238:10283",
-        "ssh": "a5-283",
-        "host_ssh": "a5-283",
-        "node_ip": "10.200.0.59",
-        "network_interface": "bond0",
-        "occupancy_policy": "wait",
-        "scheduling_mode": "lite-actions",
-        "assets_group": "211",
-        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
-        "allocation_groups": [
-          {
-            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
-            "verified": false
-          }
-        ]
       },
       {
         "host_id": "123.60.114.238:10284",
@@ -518,6 +456,69 @@
         "network_interface": "bond0",
         "occupancy_policy": "wait",
         "scheduling_mode": "qrun",
+        "assets_group": "211",
+        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+        "allocation_groups": [
+          {
+            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
+            "verified": false
+          }
+        ]
+      }
+    ]
+  },
+  "a5-share-blue": {
+    "type": "ascend-a5",
+    "owner": "blue",
+    "enabled": false,
+    "visibility": "authenticated",
+    "process_indexing": "card",
+    "scheduling_mode": "lite-actions",
+    "qrun_policy": {
+      "day_timeout_min": 30,
+      "night_timeout_min": 120,
+      "night_start_hour": 22,
+      "night_end_hour": 8
+    },
+    "stage_min_free_gb": 50,
+    "runtime_env": {
+      "ASCEND_CACHE_PATH": "/local_cache/ascend",
+      "TUNE_BANK_PATH": "/local_cache/ascend_tune",
+      "TORCH_EXTENSIONS_DIR": "/local_cache/torch_ext",
+      "TORCHINDUCTOR_CACHE_DIR": "/local_cache/inductor",
+      "TRITON_CACHE_DIR": "/local_cache/triton",
+      "VLLM_CACHE_ROOT": "/local_cache/vllm",
+      "HF_HOME": "/local_cache/hf",
+      "XDG_CACHE_HOME": "/local_cache/xdg",
+      "PYTHONPYCACHEPREFIX": "/local_cache/pycache"
+    },
+    "notes": "A5 400G Share pool (a5-share-blue; schedules Lite Actions only \u2014 never qrun). Initial cutover: a5-280 and a5-283. Switching a node to qrun automatically drains and migrates it to a5-private-blue.",
+    "nodes": [
+      {
+        "host_id": "123.60.114.238:10280",
+        "ssh": "a5-280",
+        "host_ssh": "a5-280",
+        "node_ip": "10.200.0.47",
+        "network_interface": "bond0",
+        "occupancy_policy": "wait",
+        "scheduling_mode": "lite-actions",
+        "assets_group": "211",
+        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+        "allocation_groups": [
+          {
+            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
+            "verified": false
+          }
+        ]
+      },
+      {
+        "host_id": "123.60.114.238:10283",
+        "ssh": "a5-283",
+        "host_ssh": "a5-283",
+        "node_ip": "10.200.0.59",
+        "network_interface": "bond0",
+        "occupancy_policy": "wait",
+        "scheduling_mode": "lite-actions",
         "assets_group": "211",
         "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
         "allocation_groups": [

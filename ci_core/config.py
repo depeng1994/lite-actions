@@ -45,6 +45,9 @@ SCHEDULING_MODES = (
     "manual",
     "draining_to_manual",
 )
+OBSERVE_ONLY_NODE_MODES = frozenset(
+    {"qrun", "draining_to_la", "manual", "draining_to_manual"}
+)
 # Runs as the user of the container. A directory that does not exist yet counts as writable
 # when its nearest existing ancestor can create it.
 WRITABLE_CHECK = """import os, sys
@@ -97,8 +100,13 @@ def _validate_scope_fields(obj, context, *, observe_only=False, is_pool=False):
         mode = obj["scheduling_mode"]
         if not isinstance(mode, str) or mode not in SCHEDULING_MODES:
             raise ValueError(f"invalid {context} scheduling_mode")
-        if observe_only and mode != "qrun":
-            raise ValueError("observe_only pool cannot leave qrun scheduling_mode")
+        if observe_only:
+            if is_pool and mode != "qrun":
+                raise ValueError("observe_only pool cannot leave qrun scheduling_mode")
+            if not is_pool and mode not in OBSERVE_ONLY_NODE_MODES:
+                raise ValueError(
+                    "observe_only node cannot enter lite-actions scheduling_mode"
+                )
     if "stage_root" in obj:
         validate_stage_root(obj["stage_root"], context)
     if "assets_group" in obj:

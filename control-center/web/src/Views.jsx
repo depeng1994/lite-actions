@@ -665,14 +665,23 @@ const QRUN_ONLY_TOOLTIP = "此场景下面会每10秒自动kill非Qrun拉起的�
 export function formatClusterOperationDetail(op) {
   if (!op?.op) return "";
   if (op.op === "COMPLETE_SCHEDULING_MODE" && Array.isArray(op.transitions)) {
-    const items = op.transitions.map((entry) => `${entry.pool}/${entry.host_id}→${entry.to}`).join("、");
+    const items = op.transitions.map((entry) => (
+      entry.migrate_from_pool && entry.migrate_to_pool
+        ? `${entry.host_id}: ${entry.migrate_from_pool}→${entry.migrate_to_pool} (${entry.to})`
+        : `${entry.pool}/${entry.host_id}→${entry.to}`
+    )).join("、");
     return `调度模式自动切换完成（${items}）`;
   }
   if (!op.pool) return "";
   const target = `${op.pool}${op.host_id ? ` / ${op.host_id}` : " · 整池"}`;
   if (op.op === "SET_QRUN_ONLY") return `qrun only ${op.qrun_only ? "开始" : "暂停"}（${target}）`;
   if (op.op === "SET_QRUN_POLICY") return `qrun 超时策略（${target}）`;
-  if (op.op === "SET_SCHEDULING_MODE") return `调度模式→${op.next_mode || op.mode}（${target}）`;
+  if (op.op === "SET_SCHEDULING_MODE") {
+    const migration = op.migrate_from_pool && op.migrate_to_pool
+      ? `，迁移 ${op.migrate_from_pool}→${op.migrate_to_pool}`
+      : "";
+    return `调度模式→${op.next_mode || op.mode}（${target}${migration}）`;
+  }
   return `${op.op}（${op.pool}${op.host_id ? ` / ${op.host_id}` : ""}）`;
 }
 
@@ -820,6 +829,28 @@ function NoteCell({ target, note = "", saveNote }) {
   </td>;
 }
 
+function SchedulingModeSelect({ info, disabled, onSelect }) {
+  if (!info) return null;
+  return <label className="scope-select" title="切换节点调度模式（qrun-next / Lite Actions / 手工调度）；跨池切换将弹窗二次确认">
+    <span className="sr-only">调度模式</span>
+    <select
+      aria-label="调度模式"
+      value={info.mode}
+      disabled={disabled}
+      onChange={(event) => {
+        const nextMode = event.target.value;
+        if (nextMode && nextMode !== info.mode) onSelect(nextMode);
+      }}
+    >
+      {info.draining && <option value={info.mode} disabled>{info.label}</option>}
+      {info.options.map((opt) => (
+        <option key={opt.value} value={opt.value}>{info.draining ? `改切 ${opt.label}` : opt.label}</option>
+      ))}
+    </select>
+    <CaretDown size={12} weight="bold" />
+  </label>;
+}
+
 function ClusterRow({ target, status, nodes, config, canManage, open, showResource, node, group, observeOnly = false, toggleQrunOnly, switchSchedulingMode, saveClusterNote }) {
   const health = resourceHealth(node ? [node] : nodes, group);
   const quarantined = Boolean(group ? node.quarantinedGroups?.includes(group) : node?.quarantinedGroups?.length);
@@ -828,7 +859,7 @@ function ClusterRow({ target, status, nodes, config, canManage, open, showResour
   const poolPolicy = poolMeta.qrunPolicy || null;
   const currentPolicy = node ? (node.qrunPolicy || poolPolicy) : poolPolicy;
   const showNodeQrun = !node || !group || node.groups[0] === group;
-  const modeSwitchSupported = Boolean(!observeOnly && node?.modeSwitchSupported);
+  const modeSwitchSupported = Boolean(node?.modeSwitchSupported);
   const schedulingModeInfo = modeSwitchSupported && showNodeQrun
     ? formatSchedulingMode(node.schedulingMode, node.qrunRuntime, node.activeLaLeases)
     : null;
@@ -857,6 +888,11 @@ function ClusterRow({ target, status, nodes, config, canManage, open, showResour
     <td className="subtle mono" title={group ? "该设备组上一次查到全部配置卡的时间" : "成员中最近一次查到配置卡的时间"}>{lastSeenDateTime(health.lastSeen)}</td>
     {canManage && <td>{observeOnly
       ? <div className="cluster-actions">
+          <SchedulingModeSelect
+            info={schedulingModeInfo}
+            disabled={Boolean(config.pending)}
+            onSelect={(nextMode) => switchSchedulingMode?.(policyTarget, nextMode, node)}
+          />
           <QrunOnlySwitch
             checked={qrunOnlyState.checked}
             mixed={qrunOnlyState.mixed}
@@ -868,26 +904,11 @@ function ClusterRow({ target, status, nodes, config, canManage, open, showResour
           <ClusterControls target={target} state={status} config={config} open={open} withPause={false} />
         </div>
       : <div className="cluster-actions">
-          {schedulingModeInfo && <label className="scope-select" title="切换节点调度模式（qrun-next / Lite Actions / 手工调度），有在跑任务时自动排空">
-            <span className="sr-only">调度模式</span>
-            <select
-              aria-label="调度模式"
-              value={schedulingModeInfo.mode}
-              disabled={Boolean(config.pending)}
-              onChange={(event) => {
-                const nextMode = event.target.value;
-                if (nextMode && nextMode !== schedulingModeInfo.mode) {
-                  switchSchedulingMode?.(policyTarget, nextMode);
-                }
-              }}
-            >
-              {schedulingModeInfo.draining && <option value={schedulingModeInfo.mode} disabled>{schedulingModeInfo.label}</option>}
-              {schedulingModeInfo.options.map((opt) => (
-                <option key={opt.value} value={opt.value}>{schedulingModeInfo.draining ? `改切 ${opt.label}` : opt.label}</option>
-              ))}
-            </select>
-            <CaretDown size={12} weight="bold" />
-          </label>}
+          <SchedulingModeSelect
+            info={schedulingModeInfo}
+            disabled={Boolean(config.pending)}
+            onSelect={(nextMode) => switchSchedulingMode?.(policyTarget, nextMode, node)}
+          />
           <ClusterControls target={target} state={status} config={config} open={open} />
         </div>}</td>}
   </tr>;

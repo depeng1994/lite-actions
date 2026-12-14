@@ -346,7 +346,93 @@ const blockingReasonLabel = (code) => ({
   ACTIVE_LEASES_REMAINING: "仍有活动租约正在执行",
   QUEUED_TASKS_REMAINING: "仍有排队用例引用该资源",
   NODE_QUARANTINED: "存在未解除隔离的设备组，请先上主机运行 reconcile.py 处理",
+  NODE_EXISTS: "目标资源池已存在该节点，请先排查重复配置",
 }[code] || code);
+
+const MODE_DISPLAY_LABELS = {
+  qrun: "qrun-next",
+  "lite-actions": "Lite Actions",
+  manual: "手工调度",
+  draining_to_la: "排空→LA",
+  draining_to_qrun: "排空→qrun",
+  draining_to_manual: "排空→手工",
+};
+
+export function SchedulingModeDialog({ target, node, nextMode, config, live = false, close, confirm }) {
+  const [serverPreview, setServerPreview] = useState(null);
+  const [previewError, setPreviewError] = useState("");
+  const [loadingPreview, setLoadingPreview] = useState(Boolean(live));
+
+  useEffect(() => {
+    if (!live || !config.desired) {
+      setLoadingPreview(false);
+      return undefined;
+    }
+    let cancelled = false;
+    setLoadingPreview(true);
+    setPreviewError("");
+    const operation = {
+      op: "SET_SCHEDULING_MODE",
+      scope: "node",
+      pool: target.pool,
+      host_id: target.node,
+      mode: nextMode,
+    };
+    clusterPreview(config.desired, operation)
+      .then((data) => { if (!cancelled) { setServerPreview(data); setLoadingPreview(false); } })
+      .catch((error) => { if (!cancelled) { setPreviewError(error.message); setLoadingPreview(false); } });
+    return () => { cancelled = true; };
+  }, [live, config.desired, target.pool, target.node, nextMode]);
+
+  const currentMode = node?.schedulingMode || "qrun";
+  const currentLabel = MODE_DISPLAY_LABELS[currentMode] || currentMode;
+  const targetLabel = MODE_DISPLAY_LABELS[nextMode] || nextMode;
+  const fallbackPairedPool = nextMode === "manual" ? null : (node?.pairedPools?.[nextMode] || null);
+  const migrateFrom = serverPreview?.migrate_from_pool ?? (fallbackPairedPool ? target.pool : null);
+  const migrateTo = serverPreview?.migrate_to_pool ?? fallbackPairedPool;
+  const blockingReasons = serverPreview?.blocking_reasons || [];
+  const blocked = loadingPreview || Boolean(previewError) || blockingReasons.length > 0;
+
+  return <Dialog
+    title={migrateTo ? "确认切换调度模式并迁移资源池" : "确认切换调度模式"}
+    subtitle={`${target.worker} / ${target.pool} · ${target.label}`}
+    close={close}
+  >
+    <div className="dialog-body">
+      {migrateTo
+        ? <div className="callout warning"><Warning size={20} /><div>
+            <strong>将自动变更资源池：{migrateFrom} → {migrateTo}</strong>
+            <p>
+              节点 <code>{target.label}</code> 将从 <strong>{currentLabel}</strong> 切换至 <strong>{targetLabel}</strong>。
+              后台将沿用既有「排空原池在跑任务 → 从 <code>{migrateFrom}</code> 删除节点 → 添加至 <code>{migrateTo}</code>」流程完成迁移，不强杀在跑任务。
+            </p>
+          </div></div>
+        : <div className="callout"><Check size={20} /><div>
+            <strong>本次切换不变更所属资源池（保留在 {target.pool}）</strong>
+            <p>节点 <code>{target.label}</code> 将从 <strong>{currentLabel}</strong> 切换至 <strong>{targetLabel}</strong>；在跑任务将自然排空，不被强杀。</p>
+          </div></div>}
+      {loadingPreview && <p className="subtle">正在向控制面拉取切换与迁移预览…</p>}
+      {previewError && <div className="callout warning"><Warning size={20} /><p>预览失败：{previewError}</p></div>}
+      {blockingReasons.length > 0 && <div className="callout warning"><Warning size={20} /><div>
+        <strong>当前无法执行切换</strong>
+        <p>{blockingReasons.map(blockingReasonLabel).join("；")}</p>
+      </div></div>}
+      <h3>影响预览</h3>
+      <ul className="impact-list">
+        <li><span>模式变更</span><strong>{currentLabel} → {targetLabel}</strong></li>
+        <li><span>所属资源池</span><strong>{migrateTo ? `${migrateFrom} → ${migrateTo}` : `${target.pool}（不变）`}</strong></li>
+        {serverPreview && <li><span>受影响设备组</span><strong>{serverPreview.affected_groups?.length ?? 0} 组</strong></li>}
+        {serverPreview && <li><span>活动租约</span><strong>{serverPreview.active_leases?.length ?? 0} 个</strong></li>}
+      </ul>
+      <p className="subtle">发布版本 r{config.desired + 1} · 等待控制面与节点生效</p>
+    </div>
+    <DialogActions close={close}>
+      <button disabled={blocked} className="button primary" onClick={() => confirm(serverPreview?.preview_hash)}>
+        {migrateTo ? "确认迁移并切换" : "确认切换"}
+      </button>
+    </DialogActions>
+  </Dialog>;
+}
 
 export function buildScopedOperation(op, target, extra = {}) {
   return {
@@ -427,7 +513,7 @@ export function ResourceDetail({ id, target, blockStart, cases, nodes, config, c
   const node = impact.affectedNodes.find((item) => item.id === target.nodeId || item.id === target.node);
   const state = node ? flagFor(config, node, target.group) : config.flags[target.id];
   const observeOnly = Boolean(node?.observeOnly || config.observeOnlyPools?.[`${target.worker}/${target.pool}`]);
-  const modeInfo = !observeOnly && node?.modeSwitchSupported
+  const modeInfo = node?.modeSwitchSupported
     ? formatSchedulingMode(node.schedulingMode, node.qrunRuntime, node.activeLaLeases)
     : null;
   const health = resourceHealth(impact.affectedNodes, target.group);
