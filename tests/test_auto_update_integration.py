@@ -185,7 +185,7 @@ class IntegrationTests(unittest.TestCase):
                     unified_router,
                     time=SimpleNamespace(monotonic=lambda: now),
                     threading=SimpleNamespace(Event=lambda: Mock(wait=advance_poll)),
-                    configured_repos=lambda: (SELF_REPO,),
+                    polled_repositories=lambda worker: (SELF_REPO,),
                     deployment=lambda _worker: (
                         "blue",
                         {

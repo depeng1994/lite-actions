@@ -49,11 +49,28 @@ node. All nodes in a multi-node allocation must support the case kind before any
 lease is taken. The current `:154` deployment is smoke-only until its training
 assets are configured; DSV4 cases queue on the asset-ready `:153` node.
 
+The workspace of a case is created below the stage root of its node, or else of its pool
+(`stage_root` in `config/pools.json`). Without one it is the local disk of the host,
+`/var/lib/lite-actions/runs`.
+
+The bound container can run as any user. A user other than root needs write access to the
+stage root of its pool and to the lease directory (`/run/lite-actions-leases` unless
+`LITE_ACTIONS_REMOTE_LEASE_DIR` names another), and the proof that no job process
+remains covers the processes of that user only; no lease cgroup is created without root.
+This is independent of the login of the SSH alias: the occupancy policy `preempt` ends
+the processes of other users on the host and therefore needs an alias that logs in as
+root. A node reached through another login has to use `wait`, because a reclaim that
+cannot end a process fails the case instead of letting it wait.
+
 ## GitHub workflow and model cases
 
 For each repository explicitly listed in `LITE_ACTIONS_MODEL_REPOS`, the Worker
 discovers GitHub workflows whose name starts with `lite-ci-`, regardless of the
-event that started them. The hosting platform controls who can trigger workflows.
+event that started them. The blue Worker also polls `cann-framework/vllm-cann-private`
+without being listed. That repository is private: the Worker fetches its tested
+commit with its GitHub token, never publishes the log of its cases to the public
+release of Blue, and the control center shows its runs to signed-in readers only.
+The hosting platform controls who can trigger workflows.
 The workflow's trusted preparation job publishes run- and attempt-bound
 `lite-ci-request-<attempt>` and `lite-ci-source-<attempt>` artifacts. The latter
 binds the selected commit or verified PR merge source to the controller, plan and
@@ -105,8 +122,8 @@ another task's progress or pending result. The production launcher derives its s
 `docker` names an existing container or a shared logical environment. Trusted
 per-node `environments` entries pin its full container ID, image ID and image reference. The executor does not create containers,
 pull images, or choose among ambiguous candidates. It checks the running container
-and current image tag before NPU admission. NPU execution requires root-level PID
-visibility in the execution namespace so cleanup can verify every marked descendant. Different jobs use isolated directories.
+and current image tag before NPU admission. NPU execution runs as the user of the bound
+container; the needs of a user other than root are described under Deployment. Different jobs use isolated directories.
 
 ```bash
 python3 scripts/preflight.py --worker-id blue
@@ -179,6 +196,9 @@ case's `worker`, `target_pool`, and topology explicit.
   same path and allowlist checks. Model-owned fields such as `DATASET_PATH`
   remain in the case definition. Checkpoint input paths require an explicit
   case value.
+- A container that `case_environments` does not list accepts
+  `/usr/local/Ascend/ascend-toolkit/set_env.sh` as `ASCEND_SET_ENV_PATH`, also
+  when the case omits the path.
 - The plan digest and result schema describe the submitted request, so the
   result's `docker` can be null. Worker execution uses the resolved, pinned
   container binding.

@@ -209,10 +209,7 @@ class PhysicalResourceCoordinatorTests(unittest.TestCase):
             coord.check_delete_allowed(res_keys)
 
 
-@unittest.skipUnless(
-    sys.platform == "linux" and os.geteuid() == 0,
-    "Requires root Linux PID visibility for remote lease fence verification",
-)
+@unittest.skipUnless(sys.platform == "linux", "Exercised on the blue worker")
 class RemoteLeaseFenceTests(unittest.TestCase):
     @staticmethod
     def _setup_fake_repo(

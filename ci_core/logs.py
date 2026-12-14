@@ -7,29 +7,17 @@ import shlex
 import subprocess
 from pathlib import Path
 
-from ci_core.config import DEFAULT_STAGE_ROOT, validate_stage_root
+from ci_core.config import DEFAULT_STAGE_ROOT
 
 ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-LEGACY_STAGE_ROOT = "/mnt/share/ci_tests"
-_DEFAULT_SAFE_ROOTS = (DEFAULT_STAGE_ROOT, LEGACY_STAGE_ROOT)
+RUN_LOG = r"/[A-Za-z0-9_-]+/(?:node[0-9]+/)?run\.log"
 
 
-def safe_log_path(stage_root: str | None = None) -> re.Pattern[str]:
-    roots = (
-        _DEFAULT_SAFE_ROOTS
-        if stage_root is None
-        else (validate_stage_root(stage_root, "stage_root"),)
+def is_run_log(path: str, stage_root: str | None = None) -> bool:
+    """The log of a case lies below its stage root; a reader that names none trusts the default."""
+    return bool(
+        re.fullmatch(re.escape(stage_root or DEFAULT_STAGE_ROOT) + RUN_LOG, path)
     )
-    joined = "|".join(re.escape(root) for root in roots)
-    return re.compile(rf"\A(?:{joined})/[A-Za-z0-9_-]+/(?:node[0-9]+/)?run\.log\Z")
-
-
-SAFE_PATH = safe_log_path()
-
-
-def _is_safe_log_path(path: str, stage_root: str | None) -> bool:
-    pattern = SAFE_PATH if stage_root is None else safe_log_path(stage_root)
-    return bool(pattern.fullmatch(path))
 
 
 METRIC = re.compile(r"tps\b|elapsed_time_per_step|\bstep:\s*[1-9]|\bloss:", re.I)
@@ -51,7 +39,7 @@ def remote_excerpt(
     stage_root: str | None = None,
 ) -> str:
     """Retrieve only the last 128 KiB from approved execution hosts."""
-    if host not in approved_hosts or not _is_safe_log_path(path, stage_root):
+    if host not in approved_hosts or not is_run_log(path, stage_root):
         raise ValueError("untrusted execution log locator")
     command = "tail -c 131072 -- " + shlex.quote(path)
     result = runner(
@@ -238,7 +226,7 @@ def blue_diagnostic(raw: bytes, *, limit=BLUE_BYTES):
 def blue_remote(
     host, path, approved, *, runner=subprocess.run, stage_root: str | None = None
 ):
-    if host not in approved or not _is_safe_log_path(path, stage_root):
+    if host not in approved or not is_run_log(path, stage_root):
         raise ValueError("untrusted log location")
     from ci_core.transport import command
 

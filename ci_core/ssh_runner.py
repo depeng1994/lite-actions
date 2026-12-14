@@ -7,6 +7,7 @@ model repository at the exact GitHub SHA. No GitHub credential reaches nodes.
 from __future__ import annotations
 
 import argparse
+import base64
 import fcntl
 import gzip
 import json
@@ -26,6 +27,7 @@ from ci_core.config import (
     DEFAULT_STAGE_RETENTION_DAYS,
     DEFAULT_STAGE_ROOT,
     execution_pools,
+    remote_lease_dir,
     resolve_stage_policy,
     resolve_stage_root,
     validate_agent_bin,
@@ -42,10 +44,6 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = f"https://github.com/{MODEL_REPO}.git"
 VLLM = MODEL_REPO == "cann-framework/vllm-ascend"
 DEST_ROOT = DEFAULT_STAGE_ROOT
-
-
-def stage_root_for(pool: dict | None, node: dict | None = None) -> str:
-    return resolve_stage_root(pool, node, fallback=DEST_ROOT)
 
 
 class StageDiskLow(Exception):
@@ -179,24 +177,6 @@ def _prune_stage_command(
     )
 
 
-def prune_expired_runs(
-    host: str,
-    stage_root: str,
-    retention_days: int = DEFAULT_STAGE_RETENTION_DAYS,
-) -> None:
-    if retention_days < 1:
-        return
-    try:
-        ssh(
-            host,
-            _prune_stage_command(stage_root, retention_days),
-            timeout=60,
-            check=False,
-        )
-    except (RuntimeError, OSError, subprocess.TimeoutExpired):
-        pass
-
-
 def check_stage_disk(
     host: str,
     stage_root: str,
@@ -233,23 +213,23 @@ STAMP = re.compile(r"[0-9A-Za-z_-]+\Z")
 LEASE_ID = re.compile(r"[0-9A-Za-z_-]{1,64}\Z")
 
 
-def remote_lease_dir(explicit: str | None = None) -> str:
-    raw = (
-        explicit
-        if explicit is not None
-        else os.environ.get("LITE_ACTIONS_REMOTE_LEASE_DIR", "")
-    ).strip() or "/run/lite-actions-leases"
-    if (
-        not raw.startswith("/")
-        or ".." in Path(raw).parts
-        or not re.fullmatch(r"/[A-Za-z0-9_./-]{1,240}", raw)
-    ):
-        raise ValueError("unsafe remote lease directory")
-    return raw
+def stage_root_for(pool: dict | None, node: dict | None = None) -> str:
+    return resolve_stage_root(pool, node, fallback=DEST_ROOT)
 
 
 def q(value: object) -> str:
     return shlex.quote(str(value))
+
+
+TOOLKIT_SETUP_MISSING = "ASCEND_SET_ENV_PATH_MISSING"
+
+
+def toolkit_setup(path: str) -> str:
+    """Shell prefix that loads the CANN setup quietly; a missing one is named before it exits."""
+    return (
+        f"test -r {q(path)} || {{ echo {q(TOOLKIT_SETUP_MISSING + ':')} {q(path)}; exit 1; }} && "
+        f"source {q(path)} >/dev/null 2>&1 && "
+    )
 
 
 def pythonpath_export(node: dict) -> str:
@@ -637,7 +617,28 @@ def model_archive(
     cache_dir.mkdir(parents=True, exist_ok=True)
     cached = cache_dir / f"{sha}.tar.gz"
     lock_path = cache_dir / f"{sha}.lock"
-    git_env = os.environ.copy()
+    # Nothing can answer a credential prompt here. A private repository is fetched with the
+    # token of the Worker, scoped to github.com so that it follows no redirect elsewhere.
+    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    if provider == "github":
+        token = git_env.get("LITE_ACTIONS_GITHUB_TOKEN")
+        if not token:
+            from ci_core.github import authorization
+
+            try:
+                token = authorization()
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                token = ""
+        if token:
+            config_count = int(git_env.get("GIT_CONFIG_COUNT", "0"))
+            git_env["GIT_CONFIG_COUNT"] = str(config_count + 1)
+            git_env[f"GIT_CONFIG_KEY_{config_count}"] = (
+                "http.https://github.com/.extraheader"
+            )
+            git_env[f"GIT_CONFIG_VALUE_{config_count}"] = (
+                "Authorization: Basic "
+                + base64.b64encode(f"x-access-token:{token}".encode()).decode()
+            )
     if provider == "gitcode":
         token = git_env.get("LITE_ACTIONS_GITCODE_TOKEN")
         if token:
@@ -762,7 +763,9 @@ def allocations(case: dict, pools: dict) -> list[dict]:
         if case.get("docker"):
             from ci_core.config import execution_node
 
-            node = execution_node(node, case["docker"])
+            node = execution_node(
+                node, case["docker"], stage_root=stage_root_for(pool, node)
+            )
         if not node.get("ssh") or not node.get("node_ip"):
             raise ValueError(f"missing SSH/HCCL address for {allocated['host_id']}")
         nodes.append(
@@ -960,7 +963,7 @@ def remote_command(
             env[key] = value
             env[hccl_key] = value
     env["CKPT_SAVE_LOAD_PATH"] = dest + "/checkpoints"
-    setup = f"source {q(runner['env_vars']['ASCEND_SET_ENV_PATH'])} >/dev/null 2>&1 && "
+    setup = toolkit_setup(runner["env_vars"]["ASCEND_SET_ENV_PATH"])
     # PID file enables bounded cancellation. Python on the dispatcher always
     # validates job identity before killing its *own* remote process group.
     exports = " ".join(f"{key}={q(value)}" for key, value in env.items())
@@ -1169,22 +1172,22 @@ if (folder / 'job.intent').exists() and (folder / 'job.intent').read_text() == m
 
 def owned_processes_gone(node, dest, stamp):
     code = r"""
-import os
 from pathlib import Path
 import sys
 folder=Path(sys.argv[1]); marker=sys.argv[2]
-if os.geteuid()!=0: raise SystemExit('full PID visibility is required for NPU cleanup proof')
 if not (folder/'job.intent').exists() or (folder/'job.intent').read_text()!=marker:
     raise SystemExit('launch intent is unverified')
 finished=(folder/'exit_code.txt').exists()
 cleaned=(folder/'cleanup_verified.txt').exists() and (folder/'cleanup_verified.txt').read_text()==marker
 if not (finished or cleaned): raise SystemExit('completion/cleanup acknowledgement missing')
 tag=('LITE_CI_JOB_ID='+marker).encode()
+# The job runs as the user of this check, so a process whose environment this user
+# cannot read does not belong to it.
 for entry in Path('/proc').glob('[0-9]*'):
     try:
         if tag in (entry/'environ').read_bytes().split(b'\x00'):
             raise SystemExit('owned process remains')
-    except (FileNotFoundError,ProcessLookupError): pass
+    except (FileNotFoundError,ProcessLookupError,PermissionError): pass
 """
     import time
 
@@ -1452,7 +1455,7 @@ def verify(
     exported = " ".join(f"{key}={q(value)}" for key, value in exports.items())
     command = (
         f"cd {q(dest + '/repo')} && "
-        + f"source {q(runner['env_vars']['ASCEND_SET_ENV_PATH'])} >/dev/null 2>&1 && "
+        + toolkit_setup(runner["env_vars"]["ASCEND_SET_ENV_PATH"])
         + f"export {exported} && "
         + pythonpath_export(node)
         + f"python3 -u -m tests.integration_tests.tools.lite_actions.entrypoint verify --test-id {q(test_case)} --output-dir {q(dest + '/output')} > {q(dest + '/verify.log')} 2>&1; "

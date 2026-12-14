@@ -39,9 +39,9 @@ def main():
     script = """import os,pathlib,sys
 marker=('LITE_CI_JOB_ID='+sys.argv[1]).encode()
 for p in pathlib.Path('/proc').glob('[0-9]*/environ'):
- try:
-  if marker in p.read_bytes().split(b'\\x00'):raise SystemExit('owned process still active')
- except (FileNotFoundError,ProcessLookupError):pass
+  try:
+   if marker in p.read_bytes().split(b'\\x00'):raise SystemExit('owned process still active')
+  except (FileNotFoundError,ProcessLookupError,PermissionError):pass
 """
     lookup = {n["host_id"]: n for n in pools[runtime["pool"]]["nodes"]}
     for allocation in record["allocation"]:

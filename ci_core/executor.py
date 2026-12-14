@@ -33,7 +33,11 @@ from ci_core.contract import (
 )
 from ci_core.logs import metadata, select_remote
 from ci_core.permissions import DIAGNOSTIC_DIR_MODE, DIAGNOSTIC_FILE_MODE
+<<<<<<< HEAD
 from ci_core.ssh_runner import StageDiskLow, stage_root_for
+=======
+from ci_core.ssh_runner import stage_root_for
+>>>>>>> origin/main
 from ci_core.task_cgroup import reclaim_task_cgroup, task_cgroup
 
 BASE = Path(__file__).resolve().parents[1]
@@ -749,6 +753,7 @@ def remote_preflight(
     if not case.get("allocation"):
         return
     from ci_core.config import execution_node, legacy_reclaim, node_preempts
+    from ci_core.ssh_runner import TOOLKIT_SETUP_MISSING, toolkit_setup
     from ci_core.transport import run as transport_run
 
     pool = pools[case["pool"]]
@@ -770,7 +775,8 @@ def remote_preflight(
 
     command = "npu-smi info"
     if ascend_env:
-        command = "source " + shlex.quote(ascend_env) + " >/dev/null 2>&1 && " + command
+        # The same prefix that launches a case: a missing setup is named, not silenced.
+        command = toolkit_setup(ascend_env) + command
     targets = []
     on_container_event = _container_event_sink(evidence)
     for request in case["allocation"]:
@@ -806,7 +812,7 @@ def remote_preflight(
             )
             if not isinstance(kill_host, str) or not kill_host or "/" in kill_host:
                 raise ValueError("NPU reclaim requires a host-only SSH alias")
-        stage_root = None if (cleanup or verify_only) else stage_root_for(pool, node)
+        stage_root = stage_root_for(pool, node)
         if case.get("docker"):
             probe_host = execution_node(
                 node,
@@ -848,6 +854,10 @@ def remote_preflight(
             check_cancel()
             proc = transport_run(probe_host, probe_command, timeout=60, check=False)
         if proc.returncode != 0:
+            if ascend_env and TOOLKIT_SETUP_MISSING in str(proc.stdout or ""):
+                raise RuntimeError(
+                    f"ASCEND_SET_ENV_PATH_MISSING host={request['host_id']} path={ascend_env}"
+                )
             raise RuntimeError(f"NPU occupancy query failed on {request['host_id']}")
         found = _process_rows(
             proc.stdout,
@@ -1049,7 +1059,11 @@ def check_a5_multinode_rootinfo(case: dict, pools: dict, *, evidence=None) -> No
         container_id = binding.get("container_id", "UNBOUND")
         # Container preparation failures must not be misreported as bad rootinfo.
         bound = execution_node(
-            node, case["docker"], start_if_stopped=True, on_event=on_container_event
+            node,
+            case["docker"],
+            start_if_stopped=True,
+            on_event=on_container_event,
+            stage_root=stage_root_for(pools[case["pool"]], node),
         )
         try:
             proc = ssh_run(
@@ -1776,7 +1790,8 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                         if child_started and not prelaunch_busy:
                             for node in allocations(case, pools):
                                 destination = (
-                                    f"{stage_root_for(pool_cfg, node)}/{remote_task_name(run)}"
+                                    f"{stage_root_for(pool_cfg, node)}/"
+                                    f"{remote_task_name(run)}"
                                     f"/node{node['position']}"
                                 )
                                 cancel_owned(node, destination, log_dir.name)
@@ -1821,7 +1836,10 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                             and (ranks_dispatching or not launched_lease)
                         ):
                             for node in allocations(case, pools):
-                                destination = f"{stage_root_for(pool_cfg, node)}/{remote_task_name(run)}/node{node['position']}"
+                                destination = (
+                                    f"{stage_root_for(pool_cfg, node)}/"
+                                    f"{remote_task_name(run)}/node{node['position']}"
+                                )
                                 owned_processes_gone(node, destination, log_dir.name)
                         if launched_lease and not revoke_ok:
                             for host, detail in sorted(revoke_errors.items()):
@@ -1860,23 +1878,21 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
     try:
         from ci_core.config import execution_node
 
-        pool_cfg = pools[case["pool"]]
+        case_pool = pools[case["pool"]]
         location = metadata(logfile)
         selected_hosts = {n["host_id"] for n in case["allocation"]}
-        node_by_host = {
-            n["host_id"]: n for n in pool_cfg["nodes"] if n["host_id"] in selected_hosts
+        # The log of a case is read from the stage root of the node that wrote it.
+        nodes_by_ssh = {
+            execution_node(n, case["docker"], stage_root=stage_root_for(case_pool, n))[
+                "ssh"
+            ]: n
+            for n in case_pool["nodes"]
+            if n["host_id"] in selected_hosts
         }
-        endpoints = {
-            execution_node(n, case["docker"])["ssh"]: n["host_id"]
-            for n in node_by_host.values()
-        }
-        approved = set(endpoints)
-        managed = endpoints.get(location["host"])
-        node_stage_root = (
-            stage_root_for(pool_cfg, node_by_host.get(managed))
-            if managed in node_by_host
-            else stage_root_for(pool_cfg)
-        )
+        approved = set(nodes_by_ssh)
+        writer = nodes_by_ssh.get(location["host"])
+        node_stage_root = stage_root_for(case_pool, writer)
+        managed = writer["host_id"] if writer else None
         locator = None
         if "_ci_worker_address" in run:
             rank = next(

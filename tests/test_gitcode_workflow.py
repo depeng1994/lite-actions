@@ -857,6 +857,48 @@ class GitCodeWorkflowTests(unittest.TestCase):
                         finally:
                             router.close()
 
+    def test_container_without_deployment_entry_gets_the_default_toolkit(self):
+        from ci_core.registry import approve_case_environment
+
+        standard = "/usr/local/Ascend/ascend-toolkit/set_env.sh"
+        other = "/other/set_env.sh"
+        listed = {
+            "training": {
+                "ASCEND_SET_ENV_PATH": [other],
+                "HF_ASSETS_PATH": ["/fixture/model"],
+            }
+        }
+        self.assertEqual(
+            approve_case_environment({}, None, "unlisted", kind="npu_smoke"),
+            {"ASCEND_SET_ENV_PATH": standard},
+        )
+        self.assertEqual(
+            approve_case_environment({}, {}, "unlisted", kind="npu_smoke"),
+            {"ASCEND_SET_ENV_PATH": standard},
+        )
+        self.assertEqual(
+            approve_case_environment({}, listed, "training", kind="train"),
+            {"ASCEND_SET_ENV_PATH": other, "HF_ASSETS_PATH": "/fixture/model"},
+        )
+        self.assertEqual(
+            approve_case_environment({}, listed, "training", kind="npu_smoke"),
+            {"ASCEND_SET_ENV_PATH": other},
+        )
+        for raw, environments, docker, kind in (
+            ({"ASCEND_SET_ENV_PATH": other}, None, "unlisted", "npu_smoke"),
+            (
+                {"ASCEND_SET_ENV_PATH": standard},
+                {"unlisted": {}},
+                "unlisted",
+                "npu_smoke",
+            ),
+            ({"ASCEND_SET_ENV_PATH": standard}, listed, "training", "npu_smoke"),
+            ({"HF_ASSETS_PATH": "/another/model"}, listed, "training", "train"),
+        ):
+            with self.subTest(raw=raw, environments=environments, docker=docker):
+                with self.assertRaisesRegex(ValueError, "MODEL_ENV_NOT_APPROVED"):
+                    approve_case_environment(raw, environments, docker, kind=kind)
+
     def test_train_case_without_init_ckpt_and_suite_dispatch_job_names(self):
         from ci_core.gitcode import source_dispatch
         from ci_core.registry import validate_case_environment

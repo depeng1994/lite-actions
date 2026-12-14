@@ -4,7 +4,6 @@ import hashlib
 import json
 import logging
 import os
-import posixpath
 import re
 import subprocess
 from pathlib import Path
@@ -13,9 +12,12 @@ from ci_core.contract import parse_worker_identity
 from ci_core.permissions import NON_OWNER_WRITE_BITS
 from ci_core.transport import run
 
+# The workspace of a case is created below the stage root of its node, or else of its pool.
+# A node keeps the lease files of its cases in the lease directory.
 DEFAULT_STAGE_ROOT = "/var/lib/lite-actions/runs"
 DEFAULT_STAGE_RETENTION_DAYS = 3
-_STAGE_ROOT_RE = re.compile(r"\A/[A-Za-z0-9_./-]{1,200}\Z")
+LEASE_ROOT = "/run/lite-actions-leases"
+_STAGE_ROOT = re.compile(r"/[A-Za-z0-9_./-]{1,200}")
 _ENV_KEY_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 _RESERVED_RUNTIME_ENV_KEYS = frozenset(
     {
@@ -33,6 +35,19 @@ _RESERVED_RUNTIME_ENV_KEYS = frozenset(
     }
 )
 SCHEDULING_MODES = ("qrun", "draining_to_la", "lite-actions", "draining_to_qrun")
+# Runs as the user of the container. A directory that does not exist yet counts as writable
+# when its nearest existing ancestor can create it.
+WRITABLE_CHECK = """import os, sys
+for path in sys.argv[1:]:
+    while not os.path.exists(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    if not (os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK)):
+        print(path)
+        sys.exit(3)
+"""
 
 
 def node_scheduling_mode(pool, node):
@@ -55,16 +70,15 @@ def node_allows_lite_actions(pool, node):
 
 
 def validate_stage_root(value, context="pool"):
+    """An absolute path without an empty, current or parent component."""
     if not isinstance(value, str) or "//" in value:
         raise ValueError(f"invalid {context} stage_root")
-    normalized = value.rstrip("/")
-    if (
-        not normalized
-        or not _STAGE_ROOT_RE.fullmatch(normalized)
-        or not all(part not in ("", ".", "..") for part in normalized.split("/")[1:])
+    root = value.rstrip("/")
+    if not _STAGE_ROOT.fullmatch(root) or any(
+        part in ("", ".", "..") for part in root.split("/")[1:]
     ):
         raise ValueError(f"invalid {context} stage_root")
-    return normalized
+    return root
 
 
 def _validate_stage_fields(target, context):
@@ -82,8 +96,11 @@ def _validate_stage_fields(target, context):
 
 
 def resolve_stage_root(pool, node=None, *, fallback=DEFAULT_STAGE_ROOT):
-    raw = (node or {}).get("stage_root") or (pool or {}).get("stage_root") or fallback
-    return validate_stage_root(raw, "stage_root")
+    """The stage root that the node of a pool keeps the workspaces of its cases below."""
+    return validate_stage_root(
+        (node or {}).get("stage_root") or (pool or {}).get("stage_root") or fallback,
+        "stage_root",
+    )
 
 
 def resolve_stage_policy(pool, node=None):
@@ -142,22 +159,19 @@ def _validate_scope_fields(obj, context, *, observe_only=False):
         validate_agent_bin(obj["agent_bin"], context)
 
 
-def _has_rw_mount(mounts, target):
-    if not isinstance(mounts, list):
-        return False
-    norm_target = target.rstrip("/")
-    for mount in mounts:
-        if not isinstance(mount, dict) or mount.get("RW") is not True:
-            continue
-        dest = mount.get("Destination")
-        if not isinstance(dest, str) or not dest.startswith("/"):
-            continue
-        norm_dest = posixpath.normpath(dest)
-        if norm_dest != "/" and (
-            norm_target == norm_dest or norm_target.startswith(norm_dest + "/")
-        ):
-            return True
-    return False
+def remote_lease_dir(explicit: str | None = None) -> str:
+    raw = (
+        explicit
+        if explicit is not None
+        else os.environ.get("LITE_ACTIONS_REMOTE_LEASE_DIR", "")
+    ).strip() or LEASE_ROOT
+    if (
+        not raw.startswith("/")
+        or ".." in Path(raw).parts
+        or not re.fullmatch(r"/[A-Za-z0-9_./-]{1,240}", raw)
+    ):
+        raise ValueError("unsafe remote lease directory")
+    return raw
 
 
 def format_pools(pools):
@@ -411,13 +425,13 @@ def execution_pools(root, case):
     return json.loads((root / "config/pools.json").read_text())
 
 
-def _run_node_probe(host, script, *, timeout=45):
+def _run_node_probe(host, script, *, timeout=45, check=True):
     """Run one read-only container check with retries on transient SSH failure."""
     import time
 
     for attempt, delay in enumerate((3, 6, 12, 0)):
         try:
-            return run(host, script, timeout=timeout)
+            result = run(host, script, timeout=timeout, check=check)
         except subprocess.TimeoutExpired:
             if attempt == 3:
                 raise
@@ -425,6 +439,11 @@ def _run_node_probe(host, script, *, timeout=45):
         except RuntimeError as exc:
             if attempt == 3 or "exit=255" not in str(exc):
                 raise
+            time.sleep(delay)
+        else:
+            # A caller that reads the exit code itself still gets a lost connection tried again.
+            if check or result.returncode != 255 or attempt == 3:
+                return result
             time.sleep(delay)
 
 
@@ -434,10 +453,11 @@ def execution_node(
     """Resolve a pinned container; only execution preparation may start it."""
     host = node["ssh"]
     target = f"host={node.get('host_id', host)} environment={environment}"
+    # A caller that knows the pool of the case names its stage root; the node decides otherwise.
     checked_stage_root = (
         validate_stage_root(stage_root, "stage_root")
         if stage_root is not None
-        else None
+        else resolve_stage_root(None, node)
     )
     env = node.get("environments", {}).get(environment)
     if not env or not all(
@@ -448,15 +468,10 @@ def execution_node(
     if not re.fullmatch(r"[a-f0-9]{64}", container):
         raise ValueError(f"container must be pinned by ID: {target}")
     target = f"{target} id={container[:12]}"
-    mounts_field = (
-        '"Mounts":{{json .Mounts}},' if checked_stage_root is not None else ""
+    script = (
+        'docker inspect --format \'{"Name":{{json .Name}},"Id":{{json .Id}},"Image":{{json .Image}},"State":{"Running":{{json .State.Running}},"Status":{{json .State.Status}}}}\' '
+        + container
     )
-    inspect_fmt = (
-        '{"Name":{{json .Name}},"Id":{{json .Id}},"Image":{{json .Image}},'
-        + mounts_field
-        + '"State":{"Running":{{json .State.Running}},"Status":{{json .State.Status}}}}'
-    )
-    script = f"docker inspect --format '{inspect_fmt}' " + container
 
     def inspect():
         try:
@@ -480,7 +495,7 @@ def execution_node(
                 f"CONTAINER_IMAGE_MISMATCH {label} "
                 f"expected={env['image_id'][:19]} actual={str(data.get('Image'))[:19]}"
             )
-        return state, label, data.get("Mounts")
+        return state, label
 
     def emit(event, label):
         message = f"{event} {label}"
@@ -488,7 +503,7 @@ def execution_node(
         if on_event is not None:
             on_event(message)
 
-    state, label, mounts = inspect()
+    state, label = inspect()
     import shlex
 
     try:
@@ -516,35 +531,33 @@ def execution_node(
             raise RuntimeError(
                 f"CONTAINER_START_FAILED {label} error={type(exc).__name__}: {str(exc)[:80]}"
             ) from exc
-        state, label, mounts = inspect()
+        state, label = inspect()
         if state.get("Running") is not True:
             raise ValueError(f"CONTAINER_NOT_RUNNING_AFTER_START {label}")
         emit("CONTAINER_START_OK", label)
     execution_ssh = host + "/" + container
+    # One read-only round trip: the user of the container has to be able to create the workspace
+    # and the lease files. A node that cannot do so fails here, before it is admitted.
+    probe = "python3 -c " + shlex.quote(WRITABLE_CHECK)
+    for path in (checked_stage_root, remote_lease_dir()):
+        probe += " " + shlex.quote(path)
     try:
-        uid = _run_node_probe(execution_ssh, "id -u", timeout=45).stdout.strip()
+        result = _run_node_probe(execution_ssh, probe, timeout=45, check=False)
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(
             f"CONTAINER_EXEC_CHECK_FAILED {label} error={type(exc).__name__}: {str(exc)[:80]}"
         ) from exc
-    if uid != "0":
-        raise ValueError(f"EXECUTION_PID_VISIBILITY_REQUIRED {label}")
-    if checked_stage_root is not None:
-        if not _has_rw_mount(mounts, checked_stage_root):
-            raise ValueError(
-                f"STAGE_ROOT_NOT_MOUNTED {label} stage_root={checked_stage_root}"
-            )
-        try:
-            _run_node_probe(
-                execution_ssh,
-                f"mkdir -p -- {shlex.quote(checked_stage_root)} "
-                f"&& test -w {shlex.quote(checked_stage_root)}",
-                timeout=45,
-            )
-        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
-            raise ValueError(
-                f"STAGE_ROOT_NOT_MOUNTED {label} stage_root={checked_stage_root}"
-            ) from exc
+    # The check itself names the directory it cannot use; any other exit code comes from SSH,
+    # docker or the missing interpreter of the container.
+    if result.returncode == 3:
+        raise ValueError(
+            f"CONTAINER_DIRECTORIES_NOT_WRITABLE {label} "
+            f"path={result.stdout.strip()[:180]}"
+        )
+    if result.returncode:
+        raise RuntimeError(
+            f"CONTAINER_EXEC_CHECK_FAILED {label} exit={result.returncode}"
+        )
     if start_if_stopped:
         emit("CONTAINER_READY", f"{label} image={env['image_id'][:19]}")
     return {**node, "ssh": execution_ssh}

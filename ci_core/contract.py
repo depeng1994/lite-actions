@@ -14,12 +14,17 @@ import re
 # with the existing TorchTitan worker. The default remains backwards compatible.
 TORCHTITAN_REPO = "cann-framework/torchtitan-npu"
 VLLM_REPO = "cann-framework/vllm-ascend"
+VLLM_PRIVATE_REPO = "cann-framework/vllm-cann-private"
 SELF_REPO = "depeng1994/lite-actions"
 PRELAUNCH_BUSY_EXIT = 75
 RANK_DISPATCH_MARKER = "RANK_DISPATCH_READY"
 SELF_WORKFLOW = "lite_actions_self_smoke.yml"
 PR_SMOKE_WORKFLOW = "lite_actions_pr_smoke.yml"
-SUPPORTED_REPOS = frozenset({TORCHTITAN_REPO, VLLM_REPO, SELF_REPO})
+SUPPORTED_REPOS = frozenset({TORCHTITAN_REPO, VLLM_REPO, SELF_REPO, VLLM_PRIVATE_REPO})
+# GitHub repositories that the Workers of a zone poll besides LITE_ACTIONS_MODEL_REPOS.
+ZONE_POLLED_REPOS = {"blue": frozenset({VLLM_PRIVATE_REPO})}
+# Repositories whose case logs are never published to a public release.
+PRIVATE_REPOS = frozenset({VLLM_PRIVATE_REPO})
 GITCODE_REPOS = frozenset({"depeng1994/torchtitan-npu", "cann/torchtitan-npu"})
 
 
@@ -59,6 +64,14 @@ def configured_repos():
 def trusted_repositories():
     """Built-in repositories plus repositories explicitly configured by the operator."""
     return SUPPORTED_REPOS | frozenset(configured_repos())
+
+
+def polled_repositories(worker=None):
+    """The configured GitHub repositories, followed by the built-in ones of the Worker's zone."""
+    zone = parse_worker_identity(worker)["zone"] if worker else None
+    return tuple(
+        dict.fromkeys((*configured_repos(), *sorted(ZONE_POLLED_REPOS.get(zone, ()))))
+    )
 
 
 def trusted_gitcode_repositories():

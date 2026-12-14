@@ -95,3 +95,49 @@ test("public timeline and workflow views share allocations while admin can read 
   expect(admin.headers.get("Cache-Control")).toBe("private, no-store");
   expect((await admin.json<Timeline>()).workers[0].pools[0].nodes.map(node => node.host_id)).toEqual(hosts);
 });
+
+test("the runs of a repository marked authenticated stay with signed-in readers", async () => {
+  const privateRepo = "cann-framework/vllm-cann-private";
+  await db.prepare(`INSERT INTO workflow_runs(provider,repo,run_id,attempt,logical_model,submitted_at,is_active,
+    has_in_flight,has_waiting_resource_case,active_case_count,total_case_count,pools_json,max_cards,result_state,
+    first_started_at,finished_at,card_seconds_finished,has_unmeasured_allocated,updated_at)
+    VALUES('github',?,'pv_1',1,'vllm-cann-private',?,0,0,0,0,0,'["pool"]',8,'PASS',NULL,?,0,0,?)`)
+    .bind(privateRepo, now - 30, now - 20, now).run();
+  await db.prepare(`INSERT INTO tasks_active(task_uid,short_tid,task_key,worker_id,provider,repo,logical_model,run_id,
+    attempt,case_id,test_id,label,kind,target_pool,req_nodes,req_devices,phase,allocation_json,queued_at,timing_reliable,updated_at)
+    VALUES('t_private','t_private','t_private','blue','github',?,'vllm-cann-private','pv_active',1,
+    'case_000_a','a','A','npu_smoke','pool',1,8,'QUEUED','[]',?,1,?)`).bind(privateRepo, now - 10, now).run();
+  await db.prepare(`INSERT INTO task_index(task_uid,finished_at,started_at,worker_id,provider,repo,logical_model,run_id,attempt,
+    case_id,test_id,label,kind,target_pool,req_nodes,req_devices,actual_allocation_json,status,timing_reliable,storage_tier)
+    VALUES('t_private_done',?,?,'blue','github',?,'vllm-cann-private','pv_done',1,
+    'case_000_a','a','A','npu_smoke','pool',1,8,'[{"host_id":"198.51.100.1:22","devices":[0,1]}]','PASS',1,'hot')`)
+    .bind(now - 100, now - 200, privateRepo).run();
+  const repos = (response: Response) => response.json<{models: {repos: {repo: string}[]}[]}>()
+    .then(body => body.models.flatMap(model => model.repos.map(repo => repo.repo)));
+  const runs = async (path: string, cookie?: string) =>
+    (await (await request(path, {cookie})).json<WorkflowList>()).history.map(run => run.repo);
+  expect(await repos(await request("/public/models"))).not.toContain(privateRepo);
+  expect(await runs("/public/workflows?history_limit=50")).not.toContain(privateRepo);
+  expect(await runs("/public/workflows?repo=" + encodeURIComponent(privateRepo) + "&history_limit=50")).toEqual([]);
+  const timeline = async (path: string, cookie?: string) => (await request(path, {cookie})).json<Timeline>();
+  const reposOf = (tasks: {repo: string}[]) => tasks.map(task => task.repo);
+  const uidsOf = (tasks: {task_uid: string}[]) => tasks.map(task => task.task_uid);
+  // Distinct queries keep the public cache from answering with the timeline of another request.
+  const publicTimeline = await timeline("/public/timeline?visibility=1");
+  expect(reposOf(Object.values(publicTimeline.tasks_by_uid))).not.toContain(privateRepo);
+  expect(reposOf(Object.values(publicTimeline.queued_by_pool).flat())).not.toContain(privateRepo);
+  const publicHistory = await timeline("/public/timeline?visibility=1&history_hours=72");
+  expect(reposOf(publicHistory.history_tasks ?? [])).not.toContain(privateRepo);
+  expect((await request("/public/tasks/t_private")).status).toBe(404);
+  expect((await request("/public/tasks/t_private_done")).status).toBe(404);
+  const cookie = sessionCookie(await signIn());
+  expect(await repos(await request("/admin/models", {cookie}))).toContain(privateRepo);
+  expect(await runs("/admin/workflows?history_limit=50", cookie)).toContain(privateRepo);
+  const adminTimeline = await timeline("/admin/timeline", cookie);
+  expect(adminTimeline.tasks_by_uid.t_private.repo).toBe(privateRepo);
+  expect(uidsOf(Object.values(adminTimeline.queued_by_pool).flat())).toContain("t_private");
+  const adminHistory = await timeline("/admin/timeline?history_hours=72", cookie);
+  expect(uidsOf(adminHistory.history_tasks ?? [])).toContain("t_private_done");
+  expect((await request("/admin/tasks/t_private", {cookie})).status).toBe(200);
+  expect((await request("/admin/tasks/t_private_done", {cookie})).status).toBe(200);
+});

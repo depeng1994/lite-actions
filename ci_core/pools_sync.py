@@ -64,7 +64,6 @@ def verify(worker, workers, old, envelope, command):
 
     def mark_unavailable(node, failure_reason):
         unavailable.append({"host_id": node["host_id"], "reason": failure_reason})
-        node.pop("probe_stage_root", None)
         node["paused"] = True
         node["probe_paused"] = True
         node["probe_unavailable"] = True
@@ -113,8 +112,10 @@ def verify(worker, workers, old, envelope, command):
                 "environments",
                 "machine_fingerprint",
             )
-            stage_root_unverified = bool(environments) and (
-                former.get("probe_stage_root") != stage_root
+            stage_root_changed = (
+                bool(former)
+                and bool(environments)
+                and resolve_stage_root(former_pool, former) != stage_root
             )
             entering_lite_actions = (
                 bool(former)
@@ -122,12 +123,10 @@ def verify(worker, workers, old, envelope, command):
             )
             changed = (
                 entering_lite_actions
-                or stage_root_unverified
+                or stage_root_changed
                 or any(node.get(field) != former.get(field) for field in binding_fields)
             )
             if not changed:
-                if "probe_stage_root" in former:
-                    node["probe_stage_root"] = former["probe_stage_root"]
                 if former.get("probe_unavailable"):
                     mark_unavailable(
                         node,
@@ -145,8 +144,6 @@ def verify(worker, workers, old, envelope, command):
                 else:
                     probe_machine(node)
                 clear_probe_marker(node)
-                if environments:
-                    node["probe_stage_root"] = stage_root
             except Exception as error:
                 failed = True
                 mark_unavailable(node, reason(error))

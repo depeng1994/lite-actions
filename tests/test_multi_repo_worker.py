@@ -5,15 +5,17 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from ci_core.contract import (
     TORCHTITAN_REPO,
+    VLLM_PRIVATE_REPO,
     VLLM_REPO,
     configured_repos,
     create_plan,
     normalize,
     parse_plan,
+    polled_repositories,
 )
 from ci_core.executor import check_a5_multinode_rootinfo, task_dir
 from ci_core.github import GitHubClient, MultiRepoGitHubClient
@@ -99,6 +101,78 @@ class MultiRepoWorkerTests(unittest.TestCase):
             ):
                 with self.assertRaises(ValueError):
                     configured_repos()
+
+    def test_private_vllm_repository_is_polled_by_blue_without_configuration(self):
+        with patch.dict(
+            os.environ, {"LITE_ACTIONS_MODEL_REPOS": VLLM_REPO}, clear=True
+        ):
+            self.assertEqual(
+                polled_repositories("blue"), (VLLM_REPO, VLLM_PRIVATE_REPO)
+            )
+            self.assertEqual(
+                polled_repositories("blue-test-id1a1"), (VLLM_REPO, VLLM_PRIVATE_REPO)
+            )
+            self.assertEqual(polled_repositories("yellow"), (VLLM_REPO,))
+            self.assertEqual(polled_repositories(), (VLLM_REPO,))
+        with patch.dict(
+            os.environ,
+            {"LITE_ACTIONS_MODEL_REPOS": VLLM_PRIVATE_REPO + "," + VLLM_REPO},
+            clear=True,
+        ):
+            self.assertEqual(
+                polled_repositories("blue"), (VLLM_PRIVATE_REPO, VLLM_REPO)
+            )
+
+    def test_private_repository_keeps_its_case_log_out_of_the_public_release(
+        self,
+    ):
+        def published(repo):
+            folder = tempfile.TemporaryDirectory()
+            self.addCleanup(folder.cleanup)
+            test = SimpleNamespace(
+                test_name="smoke",
+                test_descr="smoke",
+                nnodes=1,
+                ngpu=8,
+                ci_kind="npu_smoke",
+                ci_overrides={},
+                timeout=90,
+            )
+            item = normalize(
+                test,
+                {"worker": "blue", "target_pool": "pool_blue", "docker": "training"},
+                0,
+            )
+            router = Router.__new__(Router)
+            router.worker = router.zone = "blue"
+            router.deployment = {"address": "192.0.2.10", "state_dir": folder.name}
+            router.release_logs = SimpleNamespace(
+                deliver=Mock(return_value={"url": "https://example.invalid/log"})
+            )
+            updated = {}
+            run = {
+                "id": 7,
+                "run_attempt": 1,
+                "head_sha": "a" * 40,
+                "path": ".github/workflows/smoke.yml",
+                "name": "lite-ci-smoke",
+                "_ci_repo": repo,
+            }
+            router.state = SimpleNamespace(
+                read=lambda: {"key": {"run": run, "item": item, "digest": "d" * 64}},
+                update=lambda key, **fields: updated.update(fields),
+            )
+            router.finish(
+                "key", "FAIL", 1, ["failed"], True, diagnostic=(b"l" * 4096, False)
+            )
+            return updated["report"], router.release_logs.deliver
+
+        report, deliver = published(VLLM_PRIVATE_REPO)
+        self.assertEqual(report["attachment_status"], "unavailable")
+        deliver.assert_not_called()
+        report, deliver = published(VLLM_REPO)
+        self.assertEqual(report["attachment_status"], "available")
+        deliver.assert_called_once()
 
     def test_configured_repository_can_use_generic_workflow(self):
         repo = "example-org/new-model"
