@@ -125,7 +125,7 @@
       "night_start_hour": 22,
       "night_end_hour": 8
     },
-    "notes": "faster-rsi A5 private nodes (a5-290..294, a5-299) and A5 400G qrun nodes (a5-271..279, a5-281, a5-282, a5-284..286). Observe-only via host npu-collector; switching a node to lite-actions automatically drains and migrates it into a5-share-blue.",
+    "notes": "faster-rsi A5 private nodes (a5-290..294, a5-299) and A5 400G qrun nodes (a5-271..274, a5-276..282, a5-284..286). Observe-only via host npu-collector; switching a node to lite-actions automatically drains and migrates it into a5-share-blue.",
     "nodes": [
       {
         "host_id": "123.60.114.238:10290",
@@ -290,23 +290,6 @@
         "machine_fingerprint": "50b8785357f08dab6662b68009dca41947a7436446ea73ca5a51bae5133fe92e"
       },
       {
-        "host_id": "123.60.114.238:10275",
-        "ssh": "a5-275",
-        "host_ssh": "a5-275",
-        "node_ip": "10.200.0.27",
-        "network_interface": "bond0",
-        "occupancy_policy": "wait",
-        "scheduling_mode": "qrun",
-        "assets_group": "209",
-        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
-        "allocation_groups": [
-          {
-            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
-            "verified": false
-          }
-        ]
-      },
-      {
         "host_id": "123.60.114.238:10276",
         "ssh": "a5-276",
         "host_ssh": "a5-276",
@@ -375,6 +358,24 @@
             "verified": false
           }
         ]
+      },
+      {
+        "host_id": "123.60.114.238:10280",
+        "ssh": "a5-280",
+        "host_ssh": "a5-280",
+        "node_ip": "10.200.0.47",
+        "network_interface": "bond0",
+        "occupancy_policy": "wait",
+        "scheduling_mode": "qrun",
+        "assets_group": "211",
+        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+        "allocation_groups": [
+          {
+            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
+            "verified": false
+          }
+        ],
+        "machine_fingerprint": "2a310c4aafef2bbd51abda7843ec9636ef18899aebd5c518f868d12c487468bb"
       },
       {
         "host_id": "123.60.114.238:10281",
@@ -492,24 +493,25 @@
       "XDG_CACHE_HOME": "/local_cache/xdg",
       "PYTHONPYCACHEPREFIX": "/local_cache/pycache"
     },
-    "notes": "A5 400G Share pool (a5-share-blue; schedules Lite Actions only \u2014 never qrun). Initial cutover: a5-280 and a5-283. Switching a node to qrun automatically drains and migrates it to a5-private-blue.",
+    "notes": "A5 400G Share pool (a5-share-blue; schedules Lite Actions only \u2014 never qrun). Initial cutover: a5-275 and a5-283. Switching a node to qrun automatically drains and migrates it to a5-private-blue.",
     "nodes": [
       {
-        "host_id": "123.60.114.238:10280",
-        "ssh": "a5-280",
-        "host_ssh": "a5-280",
-        "node_ip": "10.200.0.47",
+        "host_id": "123.60.114.238:10275",
+        "ssh": "a5-275",
+        "host_ssh": "a5-275",
+        "node_ip": "10.200.0.27",
         "network_interface": "bond0",
         "occupancy_policy": "wait",
         "scheduling_mode": "lite-actions",
-        "assets_group": "211",
+        "assets_group": "209",
         "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
         "allocation_groups": [
           {
             "devices": [0, 1, 2, 3, 4, 5, 6, 7],
-            "verified": false
+            "verified": true
           }
-        ]
+        ],
+        "machine_fingerprint": "2168cb8b7382eeddf7d1724d2cf00ccd59f85f9e173e2ff1ef1c8a9d4af6eabe"
       },
       {
         "host_id": "123.60.114.238:10283",
@@ -524,10 +526,23 @@
         "allocation_groups": [
           {
             "devices": [0, 1, 2, 3, 4, 5, 6, 7],
-            "verified": false
+            "verified": true
           }
-        ]
+        ],
+        "machine_fingerprint": "e8c9992b1d2e7c5376f219719ff76c6f3ab487993c359fc76758a327adaa5280"
       }
+    ],
+    "verified_multinode_allocations": [
+      [
+        {
+          "host_id": "123.60.114.238:10275",
+          "devices": [0, 1, 2, 3, 4, 5, 6, 7]
+        },
+        {
+          "host_id": "123.60.114.238:10283",
+          "devices": [0, 1, 2, 3, 4, 5, 6, 7]
+        }
+      ]
     ]
   }
 }

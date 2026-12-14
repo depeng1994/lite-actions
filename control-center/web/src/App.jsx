@@ -1,12 +1,12 @@
 import { Moon, Sun } from "@phosphor-icons/react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import liteActionsIcon from "./assets/lite-actions-icon.png";
-import { ClusterView, formatClusterOperationDetail, PoolsView, UsersView } from "./Views.jsx";
+import { ClusterView, formatClusterOperationDetail, PoolsView, schedulingModeLabel, UsersView } from "./Views.jsx";
 import { ModelsView } from "./ModelsView.jsx";
 import { TasksView } from "./TasksView.jsx";
 import {
   AddNodeDialog, buildClusterOperation, buildScopedOperation, CancelDialog, CancellationReceipt, CaseDialog, CliTaskCancelDialog, ConfigDialog, DeleteUserDialog, ExpediteDialog,
-  HistoryDialog, LoginForm, NewUserDialog, PriorityReceipt, QrunPolicyDialog, ResourceDetail, ResetUserKeyDialog, SchedulingModeDialog, UserKeyDialog,
+  HistoryDialog, LoginForm, NewUserDialog, PriorityReceipt, QrunPolicyDialog, ResourceDetail, ResetUserKeyDialog, UserKeyDialog,
 } from "./Dialogs.jsx";
 import { dateTimeSecondFormatter, initialCases, initialNodes, initialQueueOrder, poolId, repositories, runs, timelineRuns, workflowKey } from "./formal-data.js";
 import { currentWorkflowQueue, initialWorkflowHistorySize, queuedChildren, workflowHistoryPageSize } from "./workflows.js";
@@ -496,7 +496,7 @@ export function App() {
         extraOp?.op === "SET_QRUN_ONLY"
           ? `qrun only 已${extraOp.qrun_only ? "开始" : "暂停"}（r${sync.revision}）`
           : extraOp?.op === "SET_SCHEDULING_MODE"
-            ? `已发起调度模式切换至 ${({ "lite-actions": "Lite Actions", manual: "手工调度", qrun: "qrun-next" }[extraOp.mode] || extraOp.mode)}（r${sync.revision}）`
+            ? `已发起调度模式切换至 ${schedulingModeLabel(extraOp.mode)}（r${sync.revision}）`
             : extraOp?.op === "SET_QRUN_POLICY"
               ? `超时策略 r${sync.revision} 已发布`
               : `配置 r${sync.revision} 已提交，等待 Worker 应用`,
@@ -603,11 +603,11 @@ export function App() {
       : `已向任务 ${task.task_name} 下发取消请求`;
   }, { closeModal: true });
 
-  const switchSchedulingMode = (target, nextMode, node = null) => open({
-    type: "scheduling-mode",
+  const switchSchedulingMode = (target, nextMode) => open({
+    type: "config",
     target,
-    nextMode,
-    node,
+    action: `切换至 ${schedulingModeLabel(nextMode)}`,
+    operation: buildScopedOperation("SET_SCHEDULING_MODE", target, { mode: nextMode }),
   });
 
   const viewProps = {
@@ -653,24 +653,8 @@ export function App() {
     {modal?.type === "expedite" && canManage && run && <ExpediteDialog run={run} cases={queuedChildren(cases, run)} position={typeof run.sequence === "number" ? run.sequence : (queue.indexOf(workflowKey(run)) + 1)} close={close} confirm={() => expedite(run)} />}
     {modal?.type === "priority-receipt" && run && priorities[workflowKey(run)] && <PriorityReceipt run={run}
       receipt={priorities[workflowKey(run)]} close={close} />}
-    {modal?.type === "config" && canManage && <ConfigDialog {...dialogProps} target={modal.target} action={modal.action}
-      confirm={(previewHash) => publishConfig(modal.target, modal.action, { previewHash })} />}
-    {modal?.type === "scheduling-mode" && canManage && <SchedulingModeDialog
-      target={modal.target} node={modal.node} nextMode={modal.nextMode} config={config} live={dataMode === "live"} close={close}
-      confirm={(previewHash) => publishConfig(
-        modal.target,
-        `切换至 ${({ "lite-actions": "Lite Actions", manual: "手工调度", qrun: "qrun-next" }[modal.nextMode] || modal.nextMode)}`,
-        {
-          previewHash,
-          operation: {
-            op: "SET_SCHEDULING_MODE",
-            scope: "node",
-            pool: modal.target.pool,
-            host_id: modal.target.node,
-            mode: modal.nextMode,
-          },
-        },
-      )} />}
+    {modal?.type === "config" && canManage && <ConfigDialog {...dialogProps} target={modal.target} action={modal.action} operation={modal.operation}
+      confirm={(previewHash) => publishConfig(modal.target, modal.action, { previewHash, operation: modal.operation })} />}
     {modal?.type === "add-node" && canManage && <AddNodeDialog worker={modal.worker} nodes={clusterNodes} close={close}
       save={(node) => publishConfig({ id: poolId(node.worker, node.pool), worker: node.worker, label: node.id }, "新增", { addedNode: node })} />}
     {modal?.type === "qrun-policy" && canManage && <QrunPolicyDialog target={modal.target}

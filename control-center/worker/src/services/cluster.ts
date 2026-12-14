@@ -5,7 +5,7 @@ import {auditStatement} from "./audit";
 import {pepper} from "./auth";
 import {
   aggregateHealth, type GroupRow, groups, hostRuntimeEnabled, isPoolVisible, OBSERVE_ONLY_NODE_MODES,
-  offline, overlaps, type Pool, type PoolGroup, type PoolNode, type Pools, projectDevice, type RawAllocation,
+  offline, overlaps, peerPoolName, type Pool, type PoolGroup, type PoolNode, type Pools, projectDevice, type RawAllocation,
   resolveNodeSchedulingMode, resolvePairedPoolName, SCHEDULING_MODES, type WorkerRow,
 } from "./deviceState";
 import {hmac, safeHashEqual, sha256} from "../utils/crypto";
@@ -274,43 +274,25 @@ function migrateNodeBetweenPools(
     delete migratedNode.qrun_only;
   }
   const afterDelete = operate(pools, {op: "DELETE_NODE", pool: fromPool, host_id: targetHostId}).pools;
-  return operate(afterDelete, {op: "ADD_NODE", pool: toPool, value: migratedNode}, {requireFingerprint: false}).pools;
+  return operate(afterDelete, {op: "ADD_NODE", pool: toPool, value: migratedNode}).pools;
 }
 
 function nodeMigrationStatements(db: SqlStore, migrations: readonly PoolNodeMigration[]): SqlStatement[] {
-  const stmts: SqlStatement[] = [];
-  for (const m of migrations) {
-    stmts.push(
-      db.prepare(`
-        INSERT INTO host_runtime_states(
-          pool_name,host_id,qrun_effective_timeout_sec,qrun_policy_json,qrun_only,scheduling_mode,active_qrun_jobs,reported_at
-        )
-        SELECT ?,host_id,qrun_effective_timeout_sec,qrun_policy_json,qrun_only,scheduling_mode,active_qrun_jobs,reported_at
-        FROM host_runtime_states WHERE pool_name=? AND host_id=?
-        ON CONFLICT(pool_name,host_id) DO UPDATE SET
-          qrun_effective_timeout_sec=excluded.qrun_effective_timeout_sec,
-          qrun_policy_json=excluded.qrun_policy_json,
-          qrun_only=excluded.qrun_only,
-          scheduling_mode=excluded.scheduling_mode,
-          active_qrun_jobs=excluded.active_qrun_jobs,
-          reported_at=excluded.reported_at
-      `).bind(m.toPool, m.fromPool, m.hostId),
-      db.prepare("DELETE FROM host_runtime_states WHERE pool_name=? AND host_id=?").bind(m.fromPool, m.hostId),
-      db.prepare("DELETE FROM device_group_states WHERE pool_name=? AND host_id=?").bind(m.fromPool, m.hostId),
-    );
-  }
-  return stmts;
+  return migrations.flatMap(m => [
+    db.prepare("DELETE FROM host_runtime_states WHERE pool_name=? AND host_id=?").bind(m.fromPool, m.hostId),
+    db.prepare("DELETE FROM device_group_states WHERE pool_name=? AND host_id=?").bind(m.fromPool, m.hostId),
+  ]);
 }
 
 function operate(
   old: Pools,
   input: Record<string, unknown>,
-  options: {requireFingerprint?: boolean} = {},
+  drainingNextMode?: SchedulingMode,
 ): {
   pools: Pools;
   operationSummary: Record<string, unknown>;
-  immediateMigration?: PoolNodeMigration | null;
-  plannedMigration?: PoolNodeMigration | null;
+  migration?: PoolNodeMigration | null;
+  missingFingerprint?: boolean;
 } {
   const pools = structuredClone(old);
   const op = member(input.op, "operation", ["PAUSE","RESUME","DRAIN","ADD_POOL","ADD_NODE","ADD_DEVICE_GROUP",
@@ -322,13 +304,13 @@ function operate(
   if (op === "ADD_POOL") {
     if (pool) throw new HttpError(409, "POOL_EXISTS");
     const value = object(input.value, "pool value");
-    for (const node of array(value.nodes, "nodes", 64)) validateNode(node, true);
+    for (const node of array(value.nodes, "nodes", 64)) validateNode(node, !value.observe_only, Boolean(value.observe_only));
     pools[name] = value as unknown as Pool;
     return {pools, operationSummary: {op, pool: name}};
   }
   if (!pool) throw new HttpError(404, "POOL_NOT_FOUND");
   if (op === "ADD_NODE") {
-    const node = validateNode(input.value, options.requireFingerprint ?? true, Boolean(pool.observe_only));
+    const node = validateNode(input.value, !pool.observe_only, Boolean(pool.observe_only));
     if (pool.nodes.some(item => item.host_id === node.host_id)) throw new HttpError(409, "NODE_EXISTS");
     pool.nodes.push(node);
     return {pools, operationSummary: {op, pool: name, host_id: node.host_id}};
@@ -348,28 +330,25 @@ function operate(
       throw new HttpError(409, "OBSERVE_ONLY_POOL");
     }
     const current = resolveNodeSchedulingMode(pool, node);
-    let nextMode = MODE_TRANSITIONS[current][targetMode];
+    const nextMode = drainingNextMode ?? MODE_TRANSITIONS[current][targetMode];
     if (nextMode === "MODE_ALREADY_ACTIVE" || nextMode === "MODE_TRANSITION_IN_PROGRESS") {
       throw new HttpError(409, nextMode);
-    }
-    // An observe_only pool never holds LA leases, so redirecting draining_to_manual -> qrun is immediate.
-    if (pool.observe_only && current === "draining_to_manual" && targetMode === "qrun") {
-      nextMode = "qrun";
     }
     if (targetPool && pools[targetPool].nodes.some(item => item.host_id === targetHost)) {
       throw new HttpError(409, "NODE_EXISTS");
     }
+    const missingFingerprint = targetMode === "lite-actions" && !node.machine_fingerprint;
     const migration = targetPool ? {fromPool: name, toPool: targetPool, hostId: targetHost} : null;
     const summaryBase = {
       op, pool: name, scope: "node", host_id: targetHost, mode: targetMode, from_mode: current, next_mode: nextMode,
       ...(migration ? {migrate_from_pool: migration.fromPool, migrate_to_pool: migration.toPool} : {}),
     };
-    if (migration && nextMode === targetMode) {
+    if (migration && nextMode === targetMode && !missingFingerprint) {
       const migrated = migrateNodeBetweenPools(pools, migration.fromPool, migration.toPool, targetHost, nextMode);
-      return {pools: migrated, operationSummary: summaryBase, immediateMigration: migration, plannedMigration: migration};
+      return {pools: migrated, operationSummary: summaryBase, migration};
     }
-    node.scheduling_mode = nextMode;
-    return {pools, operationSummary: summaryBase, immediateMigration: null, plannedMigration: migration};
+    node.scheduling_mode = missingFingerprint ? current : nextMode;
+    return {pools, operationSummary: summaryBase, migration, missingFingerprint};
   }
   if (op === "SET_QRUN_POLICY" || op === "SET_QRUN_ONLY") {
     if (op === "SET_QRUN_ONLY" && !pool.observe_only) throw new HttpError(403, "OBSERVE_ONLY_REQUIRED");
@@ -476,8 +455,8 @@ async function plan(context: Context, input: Record<string, unknown>, rollback =
   let rollbackFrom: number | null = null;
   let next: Pools;
   let operationSummary: Record<string, unknown> | null = null;
-  let immediateMigration: PoolNodeMigration | null = null;
-  let plannedMigration: PoolNodeMigration | null = null;
+  let migration: PoolNodeMigration | null = null;
+  let missingFingerprint = false;
   const operation = rollback ? null : object(input.operation, "operation");
   const operationName = operation ? String(operation.op) : null;
   const target = operation && ["DRAIN", "RESUME", "DELETE_POOL", "DELETE_NODE", "DELETE_DEVICE_GROUP"].includes(operationName ?? "")
@@ -488,8 +467,10 @@ async function plan(context: Context, input: Record<string, unknown>, rollback =
     if (!restored) throw new HttpError(404, "CONFIG_NOT_FOUND");
     next = JSON.parse(restored);
   } else {
-    ({pools: next, operationSummary, immediateMigration = null, plannedMigration = null} = operate(old, operation!));
+    const drainingNextMode = await resolveDrainingToManualNextMode(db, old, base.revision, operation!);
+    ({pools: next, operationSummary, migration = null, missingFingerprint = false} = operate(old, operation!, drainingNextMode));
   }
+  const immediateMigration = migration && !missingFingerprint && operationSummary?.next_mode === operationSummary?.mode ? migration : null;
   validatePools(next);
   assertMigration(old, next);
   const effective = await db.prepare(`
@@ -640,6 +621,9 @@ async function plan(context: Context, input: Record<string, unknown>, rollback =
       if ((quarantined ?? 0) > 0) blocking_reasons.push("NODE_QUARANTINED");
     }
   }
+  if (missingFingerprint) {
+    blocking_reasons.push("MACHINE_FINGERPRINT_REQUIRED");
+  }
   if (immediateMigration && active_leases.length) {
     blocking_reasons.push("ACTIVE_LEASES_REMAINING");
   }
@@ -648,7 +632,7 @@ async function plan(context: Context, input: Record<string, unknown>, rollback =
   const sha = await sha256(config_json);
   const edit = {
     base_revision, affected_groups, affected_combinations, active_leases, drain_cancel_tasks,
-    ...(plannedMigration ? {migrate_from_pool: plannedMigration.fromPool, migrate_to_pool: plannedMigration.toPool} : {}),
+    ...(migration ? {migrate_from_pool: migration.fromPool, migrate_to_pool: migration.toPool} : {}),
   };
   const preview_hash = await hmac(pepper(context), JSON.stringify([sha, edit]));
   const zones = ZONES.filter(zone => {
@@ -855,10 +839,9 @@ export async function cluster(context: Context) {
             lease.worker_id === value.owner && lease.target_pool === poolName
             && lease.allocation.some(alloc => alloc.host_id === node.host_id)).length
             + (activeCliByNode.get(`${poolName}\0${node.host_id}`) ?? 0);
-          const pairedLaPool = resolvePairedPoolName(allPools, poolName, "lite-actions");
-          const pairedQrunPool = resolvePairedPoolName(allPools, poolName, "qrun");
-          const modeSwitchSupported = hostRuntimeEnabled(value, node)
-            && (!value.observe_only || Boolean(pairedLaPool) || value.scheduling_mode !== undefined || node.scheduling_mode !== undefined);
+          const modeSwitchSupported = !value.observe_only
+            ? hostRuntimeEnabled(value, node)
+            : value.scheduling_mode !== undefined || node.scheduling_mode !== undefined;
           return {
             ...node,
             draining: isNodeDraining(poolName, node.host_id),
@@ -869,12 +852,6 @@ export async function cluster(context: Context) {
             qrun_only: node.qrun_only ?? null,
             scheduling_mode: schedulingMode,
             mode_switch_supported: modeSwitchSupported,
-            ...(pairedLaPool || pairedQrunPool ? {
-              paired_pools: {
-                ...(pairedLaPool ? {"lite-actions": pairedLaPool} : {}),
-                ...(pairedQrunPool ? {qrun: pairedQrunPool} : {}),
-              },
-            } : {}),
             active_la_leases: activeLaLeases,
             ...(qrunRuntime ? {qrun_runtime: qrunRuntime} : {}),
             allocation_groups,
@@ -1022,6 +999,7 @@ export async function completeNodeModeTransitions(
     if (!pool) continue;
     const node = pool.nodes.find(candidate => candidate.host_id === item.hostId);
     if (!node || resolveNodeSchedulingMode(pool, node) !== item.from) continue;
+    if (item.to === "lite-actions" && !node.machine_fingerprint) continue;
     const targetPool = resolvePairedPoolName(next, item.poolName, item.to);
     if (targetPool) {
       if (next[targetPool].nodes.some(candidate => candidate.host_id === item.hostId)) continue;
@@ -1103,6 +1081,64 @@ async function activeLaLeasedNodes(db: SqlStore, workerId: WorkerId): Promise<Se
   return leasedNodes;
 }
 
+async function workerAppliedLiteActions(
+  db: SqlStore,
+  workerId: WorkerId,
+  latestRev: number,
+  poolName: string,
+  nodeHostId: string,
+): Promise<boolean> {
+  const worker = await db.prepare("SELECT applied_rev FROM workers WHERE worker_id=?")
+    .bind(workerId).first<{applied_rev: number}>();
+  const appliedRev = worker?.applied_rev ?? 0;
+  if (appliedRev >= latestRev || appliedRev <= 0) return false;
+  const appliedCfg = await db.prepare("SELECT config_json FROM pools_configs WHERE revision=?")
+    .bind(appliedRev).first<string>("config_json");
+  if (!appliedCfg) return false;
+  const appliedPools = JSON.parse(appliedCfg) as Pools;
+  const appliedPool = Object.hasOwn(appliedPools, poolName) ? appliedPools[poolName] : undefined;
+  const appliedNode = appliedPool?.nodes.find(candidate => candidate.host_id === nodeHostId);
+  return Boolean(appliedPool && appliedNode && resolveNodeSchedulingMode(appliedPool, appliedNode) === "lite-actions");
+}
+
+/** Dynamically choose safe next mode when redirecting draining_to_manual so running qrun or LA jobs are never killed. */
+async function resolveDrainingToManualNextMode(
+  db: SqlStore,
+  pools: Pools,
+  baseRevision: number,
+  operation: Record<string, unknown>,
+): Promise<SchedulingMode | undefined> {
+  if (operation.op !== "SET_SCHEDULING_MODE") return undefined;
+  const poolName = typeof operation.pool === "string" && Object.hasOwn(pools, operation.pool) ? operation.pool : null;
+  const pool = poolName ? pools[poolName] : undefined;
+  const targetHost = typeof operation.host_id === "string" ? operation.host_id : null;
+  const node = pool && targetHost ? pool.nodes.find(item => item.host_id === targetHost) : undefined;
+  if (!pool || !node || resolveNodeSchedulingMode(pool, node) !== "draining_to_manual") return undefined;
+  const targetMode = operation.mode;
+  if (targetMode !== "qrun" && targetMode !== "lite-actions") return undefined;
+  if (pool.observe_only) return targetMode === "qrun" ? "qrun" : "draining_to_la";
+
+  const [leasedNodes, appliedLa, rt] = await Promise.all([
+    activeLaLeasedNodes(db, pool.owner),
+    workerAppliedLiteActions(db, pool.owner, baseRevision, poolName!, targetHost!),
+    db.prepare("SELECT scheduling_mode,active_qrun_jobs FROM host_runtime_states WHERE pool_name=? AND host_id=?")
+      .bind(poolName, targetHost).first<{scheduling_mode: SchedulingMode | null; active_qrun_jobs: number | null}>(),
+  ]);
+  const laActive = leasedNodes.has(`${poolName}\0${targetHost}`) || appliedLa;
+  const hasHostReport = Boolean(rt && (rt.active_qrun_jobs != null || rt.scheduling_mode != null));
+  const noQrunJobs = hasHostReport
+    ? (rt!.active_qrun_jobs === 0 && (rt!.scheduling_mode === "lite-actions" || rt!.scheduling_mode === "draining_to_qrun" || rt!.scheduling_mode === "draining_to_manual"))
+    : Boolean(peerPoolName(pools, poolName!));
+  if (targetMode === "qrun") {
+    if (!laActive) return "qrun";
+    if ((rt?.active_qrun_jobs ?? 0) === 0) return "draining_to_qrun";
+    throw new HttpError(409, "MODE_TRANSITION_IN_PROGRESS");
+  }
+  if (noQrunJobs) return "lite-actions";
+  if (!laActive) return "draining_to_la";
+  throw new HttpError(409, "MODE_TRANSITION_IN_PROGRESS");
+}
+
 /** Complete draining_to_manual -> manual from host heartbeat once qrun jobs, LA leases, and worker sync are clear. */
 export async function tryCompleteDrainingToManual(
   context: Context,
@@ -1121,25 +1157,8 @@ export async function tryCompleteDrainingToManual(
   }
   const leasedNodes = await activeLaLeasedNodes(db, pool.owner);
   if (leasedNodes.has(`${poolName}\0${nodeHostId}`)) return false;
+  if (await workerAppliedLiteActions(db, pool.owner, latest.revision, poolName, nodeHostId)) return false;
 
-  if (!pool.observe_only) {
-    const worker = await db.prepare("SELECT applied_rev FROM workers WHERE worker_id=?")
-      .bind(pool.owner).first<{applied_rev: number}>();
-    const appliedRev = worker?.applied_rev ?? 0;
-    if (appliedRev < latest.revision) {
-      const appliedCfg = appliedRev > 0
-        ? await db.prepare("SELECT config_json FROM pools_configs WHERE revision=?").bind(appliedRev).first<string>("config_json")
-        : null;
-      if (appliedCfg) {
-        const appliedPools = JSON.parse(appliedCfg) as Pools;
-        const appliedPool = Object.hasOwn(appliedPools, poolName) ? appliedPools[poolName] : undefined;
-        const appliedNode = appliedPool?.nodes.find(candidate => candidate.host_id === nodeHostId);
-        if (appliedPool && appliedNode && resolveNodeSchedulingMode(appliedPool, appliedNode) === "lite-actions") {
-          return false;
-        }
-      }
-    }
-  }
   const {transitioned} = await completeNodeModeTransitions(context, [{
     poolName, hostId: nodeHostId, from: "draining_to_manual", to: "manual",
   }]);

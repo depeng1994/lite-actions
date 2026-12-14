@@ -700,6 +700,10 @@ const SCHEDULING_MODE_TARGETS = [
   { value: "manual", label: "手工调度" },
 ];
 
+export function schedulingModeLabel(mode) {
+  return SCHEDULING_MODE_META[mode]?.label || mode;
+}
+
 export function formatSchedulingMode(mode, runtime = null, activeLaLeases = 0) {
   const effectiveMode = SCHEDULING_MODE_META[mode] ? mode : "qrun";
   const meta = SCHEDULING_MODE_META[effectiveMode];
@@ -891,7 +895,7 @@ function ClusterRow({ target, status, nodes, config, canManage, open, showResour
           <SchedulingModeSelect
             info={schedulingModeInfo}
             disabled={Boolean(config.pending)}
-            onSelect={(nextMode) => switchSchedulingMode?.(policyTarget, nextMode, node)}
+            onSelect={(nextMode) => switchSchedulingMode?.(policyTarget, nextMode)}
           />
           <QrunOnlySwitch
             checked={qrunOnlyState.checked}
@@ -907,7 +911,7 @@ function ClusterRow({ target, status, nodes, config, canManage, open, showResour
           <SchedulingModeSelect
             info={schedulingModeInfo}
             disabled={Boolean(config.pending)}
-            onSelect={(nextMode) => switchSchedulingMode?.(policyTarget, nextMode, node)}
+            onSelect={(nextMode) => switchSchedulingMode?.(policyTarget, nextMode)}
           />
           <ClusterControls target={target} state={status} config={config} open={open} />
         </div>}</td>}

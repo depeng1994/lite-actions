@@ -183,6 +183,16 @@ test("3-state transitions: qrun -> draining_to_manual -> manual -> lite-actions 
   for (const rt of [{mode: "draining_to_manual", active_qrun_jobs: 1}, {mode: "qrun", active_qrun_jobs: 0}]) {
     expect(await (await hostHb(rt, now + 42)).json()).toMatchObject({ok: true, mode: "draining_to_manual", qrun_only: false});
   }
+  // Redirecting qrun-originated draining_to_manual -> qrun directly restores qrun (never enters draining_to_qrun).
+  const backToQrun = await publishOp(cookie, rev, {
+    op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5-share-blue", host_id: host281, mode: "qrun",
+  }, now + 42);
+  expect(await (await hostHb({mode: "draining_to_manual", active_qrun_jobs: 1}, now + 42)).json()).toMatchObject({
+    ok: true, mode: "qrun", qrun_only: true,
+  });
+  rev = (await publishOp(cookie, backToQrun.revision, {
+    op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5-share-blue", host_id: host281, mode: "manual",
+  }, now + 42)).revision;
   // Host confirms draining_to_manual with 0 active qrun jobs -> transitions immediately to manual.
   expect(await (await hostHb({mode: "draining_to_manual", active_qrun_jobs: 0}, now + 43)).json()).toMatchObject({
     ok: true, mode: "manual", qrun_only: false,
@@ -224,12 +234,22 @@ test("3-state transitions: qrun -> draining_to_manual -> manual -> lite-actions 
   expect(await (await hostHb({mode: "draining_to_manual", active_qrun_jobs: 0}, now + 51)).json()).toMatchObject({
     ok: true, mode: "draining_to_manual", qrun_only: false,
   });
+  // Redirecting LA-originated draining_to_manual -> lite-actions directly restores lite-actions (never enters draining_to_la).
+  const backToLa = await publishOp(cookie, toManualFromLa.revision, {
+    op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5-share-blue", host_id: host281, mode: "lite-actions",
+  }, now + 51);
+  expect(await (await hostHb({mode: "draining_to_manual", active_qrun_jobs: 0}, now + 51)).json()).toMatchObject({
+    ok: true, mode: "lite-actions", qrun_only: false,
+  });
+  const toManualFromLa2 = await publishOp(cookie, backToLa.revision, {
+    op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5-share-blue", host_id: host281, mode: "manual",
+  }, now + 52);
   await workerHb(toLa.revision, 1, now + 52);
   expect(await (await hostHb({mode: "draining_to_manual", active_qrun_jobs: 0}, now + 53)).json()).toMatchObject({
     ok: true, mode: "draining_to_manual", qrun_only: false,
   });
 
-  // Finish LA lease, but worker still hasn't applied toManualFromLa.revision -> still draining_to_manual.
+  // Finish LA lease, but worker still hasn't applied toManualFromLa2.revision -> still draining_to_manual.
   expect((await request("/worker/tasks/t-manual-drain-1/report", {
     headers: {Authorization: `Bearer ${blueToken}`},
     data: {status: "passed", exit_codes: {"0": 0}},
@@ -240,8 +260,8 @@ test("3-state transitions: qrun -> draining_to_manual -> manual -> lite-actions 
   });
 
   // Worker applies revision with 0 active leases -> reconcileDrainingModes completes transition to manual!
-  const hbDone = await workerHb(toManualFromLa.revision, 0, now + 56);
-  expect(await hbDone.json()).toMatchObject({ok: true, latest_revision: toManualFromLa.revision + 1});
+  const hbDone = await workerHb(toManualFromLa2.revision, 0, now + 56);
+  expect(await hbDone.json()).toMatchObject({ok: true, latest_revision: toManualFromLa2.revision + 1});
   expect(await (await hostHb({mode: "draining_to_manual", active_qrun_jobs: 0}, now + 57)).json()).toMatchObject({
     ok: true, mode: "manual", qrun_only: false,
   });
@@ -256,9 +276,10 @@ test("3-state transitions: qrun -> draining_to_manual -> manual -> lite-actions 
   });
 });
 
-test("paired pools: qrun <-> lite-actions auto-migrates between a5-private-blue and a5-share-blue; manual never migrates", async () => {
+test("paired pools: qrun <-> lite-actions auto-migrates, manual never migrates, missing fingerprint blocked", async () => {
   const cookie = sessionCookie(await signIn("super", "test-super-secret"));
   const host280 = "123.60.114.238:10280";
+  const host279 = "123.60.114.238:10279";
   const hostHbFor = (pool: string, hostId: string, qrunRuntime: Record<string, unknown>, ts: number) =>
     request("/host/heartbeat", {
       data: {pool, host_id: hostId, samples: [{ts, cards: [{d: 0, st: "idle"}]}], qrun_runtime: qrunRuntime},
@@ -266,7 +287,7 @@ test("paired pools: qrun <-> lite-actions auto-migrates between a5-private-blue 
       now: ts,
     }, config);
 
-  // Add paired observe_only pool a5-private-blue containing host280 (without fingerprint, matching real pools.json).
+  // Add paired observe_only pool a5-private-blue with host280 (has fingerprint) and host279 (missing fingerprint).
   let rev = await currentRev(cookie, now + 70);
   const addPriv = await publishOp(cookie, rev, {
     op: "ADD_POOL",
@@ -294,10 +315,34 @@ test("paired pools: qrun <-> lite-actions auto-migrates between a5-private-blue 
           allocation_groups: [{devices: [0, 1, 2, 3, 4, 5, 6, 7], verified: true}],
           machine_fingerprint: "b".repeat(64),
         },
+        {
+          host_id: host279,
+          ssh: "a5-279",
+          host_ssh: "a5-279",
+          node_ip: "10.200.0.43",
+          network_interface: "bond0",
+          occupancy_policy: "wait",
+          scheduling_mode: "qrun",
+          assets_group: "211",
+          device_ids: [0, 1, 2, 3, 4, 5, 6, 7],
+          allocation_groups: [{devices: [0, 1, 2, 3, 4, 5, 6, 7], verified: false}],
+        },
       ],
     },
   }, now + 71);
   rev = addPriv.revision;
+
+  // Missing machine_fingerprint blocks preview and rejects publish with 409 MACHINE_FINGERPRINT_REQUIRED.
+  const noFpOp = {op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5-private-blue", host_id: host279, mode: "lite-actions"};
+  const noFpPrev = await (await request("/admin/cluster/preview", {
+    cookie, data: {base_revision: rev, operation: noFpOp}, now: now + 71,
+  }, config)).json<ClusterPreview>();
+  expect(noFpPrev.blocking_reasons).toContain("MACHINE_FINGERPRINT_REQUIRED");
+  const noFpPub = await request("/admin/cluster/publish", {
+    cookie, data: {base_revision: rev, operation: noFpOp, preview_hash: noFpPrev.preview_hash}, now: now + 71,
+  }, config);
+  expect(noFpPub.status).toBe(409);
+  expect(await noFpPub.json()).toMatchObject({code: "MACHINE_FINGERPRINT_REQUIRED"});
 
   // 1. qrun -> lite-actions in a5-private-blue previews migration to a5-share-blue, drains, then migrates.
   const privToLaOp = {op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5-private-blue", host_id: host280, mode: "lite-actions"};
@@ -330,64 +375,59 @@ test("paired pools: qrun <-> lite-actions auto-migrates between a5-private-blue 
   expect(movedToShare).toMatchObject({host_id: host280, scheduling_mode: "lite-actions", assets_group: "211"});
   expect(movedToShare?.qrun_only ?? null).toBeNull();
 
-  // 2. Switching to manual in a5-share-blue does NOT migrate pool!
+  // 2. Switching to manual in a5-share-blue does NOT migrate; redirecting draining_to_manual -> lite-actions is immediate.
   rev = snap.revision;
   const toManualOp = {op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5-share-blue", host_id: host280, mode: "manual"};
   const prevManual = await (await request("/admin/cluster/preview", {
     cookie, data: {base_revision: rev, operation: toManualOp}, now: now + 77,
   }, config)).json<ClusterPreview>();
   expect(prevManual.migrate_to_pool).toBeUndefined();
-  const manualSync = await publishOp(cookie, rev, toManualOp, now + 78);
-  await workerHb(manualSync.revision, 0, now + 79);
-  expect(await (await hostHbFor("a5-share-blue", host280, {mode: "draining_to_manual", active_qrun_jobs: 0}, now + 80)).json())
-    .toMatchObject({ok: true, pool: "a5-share-blue", mode: "manual", qrun_only: false});
+  const manualDrain = await publishOp(cookie, rev, toManualOp, now + 77);
+  const backShareLa = await publishOp(cookie, manualDrain.revision, {
+    op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5-share-blue", host_id: host280, mode: "lite-actions",
+  }, now + 78);
+  expect(await (await hostHbFor("a5-share-blue", host280, {mode: "draining_to_manual", active_qrun_jobs: 0}, now + 78)).json())
+    .toMatchObject({ok: true, pool: "a5-share-blue", mode: "lite-actions", qrun_only: false});
 
-  // 3. manual -> qrun in a5-share-blue immediately migrates host280 back to a5-private-blue!
-  rev = await currentRev(cookie, now + 81);
-  const manualToQrunOp = {op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5-share-blue", host_id: host280, mode: "qrun"};
+  // 3. lite-actions -> draining_to_qrun in a5-share-blue drains via worker heartbeat, then migrates to a5-private-blue!
+  const shareToQrun = await publishOp(cookie, backShareLa.revision, {
+    op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5-share-blue", host_id: host280, mode: "qrun",
+  }, now + 79);
+  await workerHb(shareToQrun.revision, 0, now + 80);
+  expect(await (await hostHbFor("a5-share-blue", host280, {mode: "lite-actions", active_qrun_jobs: 0}, now + 81)).json())
+    .toMatchObject({ok: true, pool: "a5-private-blue", mode: "qrun", qrun_only: true});
+  snap = await (await request("/admin/cluster", {cookie, now: now + 82}, config)).json<ClusterBody>();
+  expect(snap.config["a5-share-blue"].nodes.some(n => n.host_id === host280)).toBe(false);
+  expect(snap.config["a5-private-blue"].nodes.find(n => n.host_id === host280)).toMatchObject({
+    host_id: host280, scheduling_mode: "qrun", qrun_only: true,
+  });
+
+  // Redirecting observe_only draining_to_manual -> qrun directly restores qrun without draining_to_qrun.
+  const privDrainManual = await publishOp(cookie, snap.revision, {
+    op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5-private-blue", host_id: host280, mode: "manual",
+  }, now + 82);
+  await publishOp(cookie, privDrainManual.revision, {
+    op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5-private-blue", host_id: host280, mode: "qrun",
+  }, now + 82);
+  expect(await (await hostHbFor("a5-private-blue", host280, {mode: "draining_to_manual", active_qrun_jobs: 1}, now + 82)).json())
+    .toMatchObject({ok: true, pool: "a5-private-blue", mode: "qrun", qrun_only: true});
+
+  // 4. manual -> qrun in a5-share-blue immediately migrates host281 to a5-private-blue (no drain needed).
+  rev = await currentRev(cookie, now + 83);
+  await publishOp(cookie, rev, {op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5-share-blue", host_id: host281, mode: "manual"}, now + 83);
+  expect(await (await hostHbFor("a5-share-blue", host281, {mode: "draining_to_manual", active_qrun_jobs: 0}, now + 84)).json())
+    .toMatchObject({ok: true, pool: "a5-share-blue", mode: "manual", qrun_only: false});
+  rev = await currentRev(cookie, now + 85);
+  const manualToQrunOp = {op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5-share-blue", host_id: host281, mode: "qrun"};
   const prevBack = await (await request("/admin/cluster/preview", {
-    cookie, data: {base_revision: rev, operation: manualToQrunOp}, now: now + 81,
+    cookie, data: {base_revision: rev, operation: manualToQrunOp}, now: now + 85,
   }, config)).json<ClusterPreview>();
   expect(prevBack.migrate_from_pool).toBe("a5-share-blue");
   expect(prevBack.migrate_to_pool).toBe("a5-private-blue");
-  await publishOp(cookie, rev, manualToQrunOp, now + 82);
-
-  snap = await (await request("/admin/cluster", {cookie, now: now + 83}, config)).json<ClusterBody>();
-  expect(snap.config["a5-share-blue"].nodes.some(n => n.host_id === host280)).toBe(false);
-  expect(snap.config["a5-private-blue"].nodes.find(n => n.host_id === host280)).toMatchObject({
-    host_id: host280, scheduling_mode: "qrun", qrun_only: true,
-  });
-
-  // 4. Switching to manual in a5-private-blue stays in a5-private-blue, then manual -> lite-actions immediately migrates to a5-share-blue!
-  rev = snap.revision;
-  const privToManualOp = {op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5-private-blue", host_id: host280, mode: "manual"};
-  const prevPrivManual = await (await request("/admin/cluster/preview", {
-    cookie, data: {base_revision: rev, operation: privToManualOp}, now: now + 84,
-  }, config)).json<ClusterPreview>();
-  expect(prevPrivManual.migrate_to_pool).toBeUndefined();
-  await publishOp(cookie, rev, privToManualOp, now + 84);
-  expect(await (await hostHbFor("a5-private-blue", host280, {mode: "draining_to_manual", active_qrun_jobs: 0}, now + 85)).json())
-    .toMatchObject({ok: true, pool: "a5-private-blue", mode: "manual", qrun_only: false});
-
-  rev = await currentRev(cookie, now + 86);
-  const manualToLaOp = {op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5-private-blue", host_id: host280, mode: "lite-actions"};
-  await publishOp(cookie, rev, manualToLaOp, now + 86);
+  await publishOp(cookie, rev, manualToQrunOp, now + 86);
   snap = await (await request("/admin/cluster", {cookie, now: now + 87}, config)).json<ClusterBody>();
-  expect(snap.config["a5-share-blue"].nodes.find(n => n.host_id === host280)).toMatchObject({
-    host_id: host280, scheduling_mode: "lite-actions",
-  });
-
-  // 5. lite-actions -> draining_to_qrun in a5-share-blue drains via worker heartbeat, then migrates to a5-private-blue!
-  rev = snap.revision;
-  const shareToQrun = await publishOp(cookie, rev, {
-    op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5-share-blue", host_id: host280, mode: "qrun",
-  }, now + 88);
-  await workerHb(shareToQrun.revision, 0, now + 89);
-  expect(await (await hostHbFor("a5-share-blue", host280, {mode: "lite-actions", active_qrun_jobs: 0}, now + 90)).json())
-    .toMatchObject({ok: true, pool: "a5-private-blue", mode: "qrun", qrun_only: true});
-  snap = await (await request("/admin/cluster", {cookie, now: now + 91}, config)).json<ClusterBody>();
-  expect(snap.config["a5-share-blue"].nodes.some(n => n.host_id === host280)).toBe(false);
-  expect(snap.config["a5-private-blue"].nodes.find(n => n.host_id === host280)).toMatchObject({
-    host_id: host280, scheduling_mode: "qrun", qrun_only: true,
+  expect(snap.config["a5-share-blue"].nodes.some(n => n.host_id === host281)).toBe(false);
+  expect(snap.config["a5-private-blue"].nodes.find(n => n.host_id === host281)).toMatchObject({
+    host_id: host281, scheduling_mode: "qrun", qrun_only: true,
   });
 });

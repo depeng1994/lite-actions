@@ -8,8 +8,17 @@ export const OBSERVE_ONLY_NODE_MODES: ReadonlySet<SchedulingMode> = new Set([
   "qrun", "draining_to_la", "manual", "draining_to_manual",
 ]);
 
-const PRIVATE_POOL_RE = /^(.+)-private-(.+)$/;
-const SHARE_POOL_RE = /^(.+)-share-(.+)$/;
+const PAIRED_POOL_RE = /^(.+)-(private|share)-(.+)$/;
+
+/** Find symmetric peer pool (-private- <-> -share-) with matching type & owner. */
+export function peerPoolName(pools: Pools, poolName: string): string | null {
+  const source = Object.hasOwn(pools, poolName) ? pools[poolName] : undefined;
+  const match = source ? PAIRED_POOL_RE.exec(poolName) : null;
+  if (!source || !match) return null;
+  const candidateName = `${match[1]}-${match[2] === "private" ? "share" : "private"}-${match[3]}`;
+  const candidate = Object.hasOwn(pools, candidateName) ? pools[candidateName] : undefined;
+  return candidate && candidate.type === source.type && candidate.owner === source.owner ? candidateName : null;
+}
 
 /** Resolve paired pool when switching scheduling mode: -private- <-> -share- (manual never migrates). */
 export function resolvePairedPoolName(
@@ -17,43 +26,8 @@ export function resolvePairedPoolName(
   poolName: string,
   targetMode: TargetSchedulingMode,
 ): string | null {
-  if (targetMode === "manual") return null;
-  const source = Object.hasOwn(pools, poolName) ? pools[poolName] : undefined;
-  if (!source) return null;
-  if (targetMode === "lite-actions") {
-    const match = PRIVATE_POOL_RE.exec(poolName);
-    if (!match) return null;
-    const candidateName = `${match[1]}-share-${match[2]}`;
-    const candidate = Object.hasOwn(pools, candidateName) ? pools[candidateName] : undefined;
-    if (candidate && candidate.type === source.type && candidate.owner === source.owner && !candidate.observe_only) {
-      return candidateName;
-    }
-    return null;
-  }
-  const match = SHARE_POOL_RE.exec(poolName);
-  if (!match) return null;
-  const candidateName = `${match[1]}-private-${match[2]}`;
-  const candidate = Object.hasOwn(pools, candidateName) ? pools[candidateName] : undefined;
-  if (candidate && candidate.type === source.type && candidate.owner === source.owner && Boolean(candidate.observe_only)) {
-    return candidateName;
-  }
-  return null;
-}
-
-/** Find symmetric peer pool (-private- <-> -share-) with matching type & owner for zero-downtime heartbeat lookup. */
-export function findPeerPoolName(pools: Pools, poolName: string): string | null {
-  const source = Object.hasOwn(pools, poolName) ? pools[poolName] : undefined;
-  if (!source) return null;
-  const privMatch = PRIVATE_POOL_RE.exec(poolName);
-  const candidateName = privMatch
-    ? `${privMatch[1]}-share-${privMatch[2]}`
-    : (() => {
-        const shareMatch = SHARE_POOL_RE.exec(poolName);
-        return shareMatch ? `${shareMatch[1]}-private-${shareMatch[2]}` : null;
-      })();
-  if (!candidateName || !Object.hasOwn(pools, candidateName)) return null;
-  const candidate = pools[candidateName];
-  return candidate.type === source.type && candidate.owner === source.owner ? candidateName : null;
+  const peer = targetMode === "manual" ? null : peerPoolName(pools, poolName);
+  return peer && Boolean(pools[peer].observe_only) === (targetMode === "qrun") ? peer : null;
 }
 
 export interface WorkerRow {

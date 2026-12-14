@@ -68,7 +68,6 @@ function nodeFromIdentity(identity, worker, pool, deviceGroups = [], extra = {})
     qrunOnly: extra.qrunOnly ?? true,
     schedulingMode: extra.schedulingMode || null,
     modeSwitchSupported: Boolean(extra.modeSwitchSupported),
-    pairedPools: extra.pairedPools || null,
     activeLaLeases: extra.activeLaLeases ?? 0,
     ip: match?.[1] || display, port: Number(match?.[2] || 22),
     cards: totalCards,
@@ -164,7 +163,6 @@ export function resourceInventories(timeline, cluster) {
         qrunOnly: node.qrun_only ?? pool.qrun_only ?? true,
         schedulingMode: node.scheduling_mode ?? null,
         modeSwitchSupported: Boolean(node.mode_switch_supported),
-        pairedPools: node.paired_pools ?? null,
         activeLaLeases: node.active_la_leases ?? 0,
       }));
     }

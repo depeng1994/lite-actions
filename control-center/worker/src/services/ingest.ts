@@ -3,7 +3,7 @@ import {type Context, HttpError} from "../router";
 import type {SqlStatement, SqlStore} from "../storage/sqlStore";
 import type {DeviceCardOccupant, DeviceCardState, OccupancyOccupant, SchedulingMode, WorkerId} from "../types/api";
 import {completeNodeModeTransitions, tryCompleteDrainingToManual, validateQrunPolicy} from "./cluster";
-import {findPeerPoolName, hostRuntimeEnabled, loadLatestPools, type Pools, resolveNodeSchedulingMode, SCHEDULING_MODES} from "./deviceState";
+import {hostRuntimeEnabled, loadLatestPools, peerPoolName, type Pools, resolveNodeSchedulingMode, SCHEDULING_MODES} from "./deviceState";
 import {taskIdentity} from "../utils/taskIdentity";
 import {
   array, CASE_ID, CASE_KINDS, devices, hostId, integer, invalid, isTestWorkerId, member, nullableInt, nullableString,
@@ -961,11 +961,11 @@ export async function ingestHostHeartbeat(context: Context, input: Input) {
   let poolObj = Object.hasOwn(pools, resolvedPoolName) ? pools[resolvedPoolName] : undefined;
   let node = poolObj?.nodes.find(item => item.host_id === nodeHostId);
   if (!node) {
-    const peerPoolName = findPeerPoolName(pools, poolName);
-    const peerPool = peerPoolName ? pools[peerPoolName] : undefined;
+    const peer = peerPoolName(pools, poolName);
+    const peerPool = peer ? pools[peer] : undefined;
     const peerNode = peerPool?.nodes.find(item => item.host_id === nodeHostId);
     if (peerPool && peerNode) {
-      resolvedPoolName = peerPoolName!;
+      resolvedPoolName = peer!;
       poolObj = peerPool;
       node = peerNode;
     }
@@ -1085,11 +1085,6 @@ export async function ingestHostHeartbeat(context: Context, input: Input) {
     if (done) {
       mode = "lite-actions";
       resolvedPoolName = done.poolName;
-      const updatedPools = await loadLatestPools(db);
-      if (Object.hasOwn(updatedPools, resolvedPoolName)) {
-        poolObj = updatedPools[resolvedPoolName];
-        node = poolObj.nodes.find(item => item.host_id === nodeHostId) ?? node;
-      }
     }
   } else if (mode === "draining_to_manual" && activeQrunJobs === 0 && reportedMode === "draining_to_manual") {
     if (await tryCompleteDrainingToManual(context, resolvedPoolName, nodeHostId)) {

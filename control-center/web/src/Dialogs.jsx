@@ -347,92 +347,8 @@ const blockingReasonLabel = (code) => ({
   QUEUED_TASKS_REMAINING: "仍有排队用例引用该资源",
   NODE_QUARANTINED: "存在未解除隔离的设备组，请先上主机运行 reconcile.py 处理",
   NODE_EXISTS: "目标资源池已存在该节点，请先排查重复配置",
+  MACHINE_FINGERPRINT_REQUIRED: "该节点缺少 machine_fingerprint，无法切入 Lite Actions，请先补齐节点指纹",
 }[code] || code);
-
-const MODE_DISPLAY_LABELS = {
-  qrun: "qrun-next",
-  "lite-actions": "Lite Actions",
-  manual: "手工调度",
-  draining_to_la: "排空→LA",
-  draining_to_qrun: "排空→qrun",
-  draining_to_manual: "排空→手工",
-};
-
-export function SchedulingModeDialog({ target, node, nextMode, config, live = false, close, confirm }) {
-  const [serverPreview, setServerPreview] = useState(null);
-  const [previewError, setPreviewError] = useState("");
-  const [loadingPreview, setLoadingPreview] = useState(Boolean(live));
-
-  useEffect(() => {
-    if (!live || !config.desired) {
-      setLoadingPreview(false);
-      return undefined;
-    }
-    let cancelled = false;
-    setLoadingPreview(true);
-    setPreviewError("");
-    const operation = {
-      op: "SET_SCHEDULING_MODE",
-      scope: "node",
-      pool: target.pool,
-      host_id: target.node,
-      mode: nextMode,
-    };
-    clusterPreview(config.desired, operation)
-      .then((data) => { if (!cancelled) { setServerPreview(data); setLoadingPreview(false); } })
-      .catch((error) => { if (!cancelled) { setPreviewError(error.message); setLoadingPreview(false); } });
-    return () => { cancelled = true; };
-  }, [live, config.desired, target.pool, target.node, nextMode]);
-
-  const currentMode = node?.schedulingMode || "qrun";
-  const currentLabel = MODE_DISPLAY_LABELS[currentMode] || currentMode;
-  const targetLabel = MODE_DISPLAY_LABELS[nextMode] || nextMode;
-  const fallbackPairedPool = nextMode === "manual" ? null : (node?.pairedPools?.[nextMode] || null);
-  const migrateFrom = serverPreview?.migrate_from_pool ?? (fallbackPairedPool ? target.pool : null);
-  const migrateTo = serverPreview?.migrate_to_pool ?? fallbackPairedPool;
-  const blockingReasons = serverPreview?.blocking_reasons || [];
-  const blocked = loadingPreview || Boolean(previewError) || blockingReasons.length > 0;
-
-  return <Dialog
-    title={migrateTo ? "确认切换调度模式并迁移资源池" : "确认切换调度模式"}
-    subtitle={`${target.worker} / ${target.pool} · ${target.label}`}
-    close={close}
-  >
-    <div className="dialog-body">
-      {migrateTo
-        ? <div className="callout warning"><Warning size={20} /><div>
-            <strong>将自动变更资源池：{migrateFrom} → {migrateTo}</strong>
-            <p>
-              节点 <code>{target.label}</code> 将从 <strong>{currentLabel}</strong> 切换至 <strong>{targetLabel}</strong>。
-              后台将沿用既有「排空原池在跑任务 → 从 <code>{migrateFrom}</code> 删除节点 → 添加至 <code>{migrateTo}</code>」流程完成迁移，不强杀在跑任务。
-            </p>
-          </div></div>
-        : <div className="callout"><Check size={20} /><div>
-            <strong>本次切换不变更所属资源池（保留在 {target.pool}）</strong>
-            <p>节点 <code>{target.label}</code> 将从 <strong>{currentLabel}</strong> 切换至 <strong>{targetLabel}</strong>；在跑任务将自然排空，不被强杀。</p>
-          </div></div>}
-      {loadingPreview && <p className="subtle">正在向控制面拉取切换与迁移预览…</p>}
-      {previewError && <div className="callout warning"><Warning size={20} /><p>预览失败：{previewError}</p></div>}
-      {blockingReasons.length > 0 && <div className="callout warning"><Warning size={20} /><div>
-        <strong>当前无法执行切换</strong>
-        <p>{blockingReasons.map(blockingReasonLabel).join("；")}</p>
-      </div></div>}
-      <h3>影响预览</h3>
-      <ul className="impact-list">
-        <li><span>模式变更</span><strong>{currentLabel} → {targetLabel}</strong></li>
-        <li><span>所属资源池</span><strong>{migrateTo ? `${migrateFrom} → ${migrateTo}` : `${target.pool}（不变）`}</strong></li>
-        {serverPreview && <li><span>受影响设备组</span><strong>{serverPreview.affected_groups?.length ?? 0} 组</strong></li>}
-        {serverPreview && <li><span>活动租约</span><strong>{serverPreview.active_leases?.length ?? 0} 个</strong></li>}
-      </ul>
-      <p className="subtle">发布版本 r{config.desired + 1} · 等待控制面与节点生效</p>
-    </div>
-    <DialogActions close={close}>
-      <button disabled={blocked} className="button primary" onClick={() => confirm(serverPreview?.preview_hash)}>
-        {migrateTo ? "确认迁移并切换" : "确认切换"}
-      </button>
-    </DialogActions>
-  </Dialog>;
-}
 
 export function buildScopedOperation(op, target, extra = {}) {
   return {
@@ -457,11 +373,13 @@ export function buildClusterOperation(target, action) {
   return {op: target.group ? "DELETE_DEVICE_GROUP" : target.node ? "DELETE_NODE" : "DELETE_POOL", pool: target.pool, ...(target.node ? {host_id: target.node} : {}), ...(devices ? {devices} : {})};
 }
 
-export function ConfigDialog({ target, action, cases, nodes, config, live = false, close, confirm }) {
+export function ConfigDialog({ target, action, operation, cases, nodes, config, live = false, close, confirm }) {
   const impact = impactOf(target, cases, nodes);
   const [serverPreview, setServerPreview] = useState(null);
   const [previewError, setPreviewError] = useState("");
   const [loadingPreview, setLoadingPreview] = useState(Boolean(live));
+  const op = operation || buildClusterOperation(target, action);
+  const opKey = JSON.stringify(op);
 
   useEffect(() => {
     if (!live || !config.desired) {
@@ -471,17 +389,17 @@ export function ConfigDialog({ target, action, cases, nodes, config, live = fals
     let cancelled = false;
     setLoadingPreview(true);
     setPreviewError("");
-    clusterPreview(config.desired, buildClusterOperation(target, action))
+    clusterPreview(config.desired, op)
       .then((data) => { if (!cancelled) { setServerPreview(data); setLoadingPreview(false); } })
       .catch((error) => { if (!cancelled) { setPreviewError(error.message); setLoadingPreview(false); } });
     return () => { cancelled = true; };
-  }, [live, config.desired, target.id, action]);
+  }, [live, config.desired, opKey]);
 
   const blockingReasons = serverPreview?.blocking_reasons || [];
   const blocked = loadingPreview || Boolean(previewError) || blockingReasons.length > 0;
   const ref = impact.affectedNodes.find((node) => node.id === target.nodeId || node.id === target.node);
   const sibling = target.group && ref?.groups.find((group) => group !== target.group);
-  return <Dialog title={`${action}${target.type}`} subtitle={`${target.worker} / ${target.pool} · ${target.label}`} close={close}>
+  return <Dialog title={operation ? `确认${action}` : `${action}${target.type}`} subtitle={`${target.worker} / ${target.pool} · ${target.label}`} close={close}>
     <div className="dialog-body">
       {action === "暂停" && <div className="callout warning"><Pause size={20} /><div>
         <strong>Worker 确认应用后暂停新租约</strong>
@@ -489,6 +407,10 @@ export function ConfigDialog({ target, action, cases, nodes, config, live = fals
       </div></div>}
       {action === "恢复" && <div className="callout"><Check size={20} /><p>Worker 应用新版本后恢复资源候选资格。现有隔离状态继续生效。</p></div>}
       {action === "排空" && <div className="callout warning"><Warning size={20} /><p>先停止发放新租约，唯一依赖该目标的排队用例将被取消并回报平台，等待现有租约自然结束后再执行删除。</p></div>}
+      {serverPreview?.migrate_to_pool && <div className="callout warning"><Warning size={20} /><div>
+        <strong>所属资源池变更：{serverPreview.migrate_from_pool} → {serverPreview.migrate_to_pool}</strong>
+        <p>在跑任务自然排空后，将自动从 <code>{serverPreview.migrate_from_pool}</code> 迁移至 <code>{serverPreview.migrate_to_pool}</code>，不强杀在跑任务。</p>
+      </div></div>}
       {loadingPreview && <p className="subtle">正在向控制面拉取影响预览…</p>}
       {previewError && <div className="callout warning"><Warning size={20} /><p>预览失败：{previewError}</p></div>}
       {blockingReasons.length > 0 && <div className="callout warning"><Warning size={20} /><div>
@@ -497,6 +419,7 @@ export function ConfigDialog({ target, action, cases, nodes, config, live = fals
       </div></div>}
       <h3>影响预览</h3>
       {serverPreview ? <ul className="impact-list">
+        {serverPreview.migrate_to_pool && <li><span>所属资源池</span><strong>{serverPreview.migrate_from_pool} → {serverPreview.migrate_to_pool}</strong></li>}
         <li><span>受影响设备组</span><strong>{serverPreview.affected_groups?.length ?? 0} 组</strong></li>
         <li><span>受影响跨机组合</span><strong>{serverPreview.affected_combinations?.length ?? 0} 个</strong></li>
         <li><span>待取消唯一依赖排队用例</span><strong>{serverPreview.drain_cancel_tasks?.length ?? 0} 个</strong></li>
