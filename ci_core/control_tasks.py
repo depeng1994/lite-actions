@@ -133,6 +133,7 @@ class ControlCenterTaskClient(ControlTransport):
             worker, cfg, token, policy, extra_headers={"Accept": "application/json"}
         )
         self.owned_pools = owned_pools
+        self._tasks_api_missing = False
 
     def _owns_task(self, task: dict) -> bool:
         task_worker = task.get("worker")
@@ -225,7 +226,18 @@ class ControlCenterTaskClient(ControlTransport):
         }
 
     def running_workflows(self) -> list[dict]:
-        body = self.request("GET", "/api/v1/worker/tasks")
+        try:
+            body = self.request("GET", "/api/v1/worker/tasks")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                if not self._tasks_api_missing:
+                    logging.info(
+                        "Control Center CLI tasks endpoint not available yet (404); skipping polling"
+                    )
+                    self._tasks_api_missing = True
+                return []
+            raise
+        self._tasks_api_missing = False
         if not isinstance(body, dict) or not isinstance(body.get("tasks", []), list):
             raise ValueError("invalid Control Center task list")
         return [

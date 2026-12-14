@@ -1138,7 +1138,8 @@ class Router:
         final_allocation = allocation if allocation is not None else r.get("allocation")
         pool_name = r["item"].get("target_pool")
         assets_groups = allocation_assets_groups(
-            final_allocation, self.pools.get(pool_name) if pool_name else None
+            final_allocation,
+            getattr(self, "pools", {}).get(pool_name) if pool_name else None,
         )
         if published_by_broker:
             result = report(

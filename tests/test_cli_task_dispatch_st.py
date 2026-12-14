@@ -138,7 +138,7 @@ def _configure_pools(
 
 
 class FakeControlServer:
-    """In-process Control Center stub enforcing PR #95 wire invariants."""
+    """In-process Control Center stub enforcing CLI task wire invariants."""
 
     def __init__(self, tasks: list[dict], *, pool_owners: dict[str, str]):
         self.lock = threading.Lock()
@@ -292,7 +292,7 @@ def _run_until_reported(
 
 
 class CliTaskDispatchEndToEndST(unittest.TestCase):
-    def test_st1_multinode_prepare_failure_rolls_back_and_releases_lease(self):
+    def test_multinode_prepare_failure_rolls_back_and_releases_lease(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             nodes = _configure_pools(root, assets_groups=("209", "209"))
@@ -342,7 +342,7 @@ class CliTaskDispatchEndToEndST(unittest.TestCase):
                 )
             self.assertEqual(router.coordinator.all_active_leases(), [])
 
-    def test_st2_running_task_cancelled_via_control_center_propagates_to_all_nodes(
+    def test_running_task_cancelled_via_control_center_propagates_to_all_nodes(
         self,
     ):
         with tempfile.TemporaryDirectory() as tmp:
@@ -440,7 +440,7 @@ class CliTaskDispatchEndToEndST(unittest.TestCase):
             )
             self.assertEqual(router.coordinator.all_active_leases(), [])
 
-    def test_st4_yellow_cross_zone_isolation_409_cap_and_move_up_priority(self):
+    def test_yellow_cross_zone_isolation_409_cap_and_move_up_priority(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _configure_pools(root, assets_groups=("209", "209"), include_yellow=True)
@@ -558,7 +558,7 @@ class CliTaskDispatchEndToEndST(unittest.TestCase):
             self.assertNotIn(blue_explicit["task_id"], server.results)
             self.assertNotIn(blue_implicit["task_id"], server.results)
 
-    def test_st6_prepare_exception_rollback_hung_grace_cancel_and_unconfirmed_release(
+    def test_prepare_exception_rollback_hung_grace_cancel_and_unconfirmed_release(
         self,
     ):
         with tempfile.TemporaryDirectory() as tmp:

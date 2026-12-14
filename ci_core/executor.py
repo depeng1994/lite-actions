@@ -33,11 +33,7 @@ from ci_core.contract import (
 )
 from ci_core.logs import metadata, select_remote
 from ci_core.permissions import DIAGNOSTIC_DIR_MODE, DIAGNOSTIC_FILE_MODE
-<<<<<<< HEAD
 from ci_core.ssh_runner import StageDiskLow, stage_root_for
-=======
-from ci_core.ssh_runner import stage_root_for
->>>>>>> origin/main
 from ci_core.task_cgroup import reclaim_task_cgroup, task_cgroup
 
 BASE = Path(__file__).resolve().parents[1]

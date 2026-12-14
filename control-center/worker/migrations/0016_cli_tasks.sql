@@ -1,4 +1,4 @@
-CREATE TABLE cli_tasks (
+CREATE TABLE IF NOT EXISTS cli_tasks (
   task_id TEXT PRIMARY KEY,
   version_id TEXT NOT NULL,
   user_id TEXT NOT NULL,
@@ -25,7 +25,7 @@ CREATE TABLE cli_tasks (
   started_at INTEGER,
   finished_at INTEGER
 );
-CREATE INDEX idx_cli_tasks_queue ON cli_tasks(status, queue_priority, created_at, task_id);
-CREATE INDEX idx_cli_tasks_user_status ON cli_tasks(user_id, status);
-CREATE INDEX idx_cli_tasks_pool_status ON cli_tasks(pool, status, queue_priority);
-CREATE INDEX idx_cli_tasks_version ON cli_tasks(version_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_cli_tasks_queue ON cli_tasks(status, queue_priority, created_at, task_id);
+CREATE INDEX IF NOT EXISTS idx_cli_tasks_user_status ON cli_tasks(user_id, status);
+CREATE INDEX IF NOT EXISTS idx_cli_tasks_pool_status ON cli_tasks(pool, status, queue_priority);
+CREATE INDEX IF NOT EXISTS idx_cli_tasks_version ON cli_tasks(version_id, created_at DESC);
