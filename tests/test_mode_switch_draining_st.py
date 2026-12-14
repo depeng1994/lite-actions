@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from ci_core import config as ci_config, idle_probe, pools_sync, scheduler
+from ci_core import config as ci_config
+from ci_core import idle_probe, pools_sync, scheduler
 
 HOST_A = "123.60.114.238:10281"
 DEVICES = [0, 1, 2, 3, 4, 5, 6, 7]
