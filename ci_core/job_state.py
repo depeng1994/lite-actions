@@ -84,7 +84,7 @@ def _prune_workflow_order(current, order, *, keep=()):
 def _skip_workflow_priority(record):
     item = record.get("item", {})
     kind = item.get("kind")
-    if kind in {"worker_probe", "test_worker_deploy", "test_worker_cleanup"}:
+    if kind in {"worker_probe", "test_worker_deploy", "test_worker_cleanup", "cli"}:
         return True
     worker = item.get("worker")
     if isinstance(worker, str):
@@ -312,7 +312,7 @@ class JobState:
                     current[key] = {"admission_seq": seq}
                     _apply_fields(current[key], fields)
                     queue = queue_identity(fields)
-                    if queue in ranks:
+                    if queue in ranks and "queue_rank" not in current[key]:
                         ranks[queue] += 1
                         current[key]["queue_rank"] = ranks[queue]
                     inserted.append(key)

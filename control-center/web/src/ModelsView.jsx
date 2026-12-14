@@ -2,15 +2,9 @@ import { ArrowDown, ArrowSquareOut, ArrowUp, CaretUpDown, FunnelSimple, Minus, P
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { allocationEntries, clock, dateFormatter, plannedTime, poolId, repositories, workflowKey } from "./formal-data.js";
 import { actionsUrl, computeElapsedMinutes, groupActiveRuns, initialWorkflowHistorySize, queuedChildren, summarizeRun, terminalStatuses, workflowHistoryPageSize } from "./workflows.js";
-import { Status, Tag } from "./Views.jsx";
+import { Status, Tag, WorkflowTime } from "./Views.jsx";
 
 const cardHours = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
-
-function WorkflowTime({ value }) {
-  if (value == null) return <span className="subtle">—</span>;
-  const [date, time] = dateFormatter.format(value).split(" ");
-  return <time className="workflow-time mono" dateTime={new Date(value).toISOString()}>{date}<small>{time}</small></time>;
-}
 
 function CasePhase({ item, config, nodes }) {
   const queued = item.status === "排队中";

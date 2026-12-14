@@ -24,10 +24,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from ci_core.config import (
+    DEFAULT_STAGE_RETENTION_DAYS,
     DEFAULT_STAGE_ROOT,
     execution_pools,
     remote_lease_dir,
     resolve_stage_root,
+    validate_stage_root,
 )
 from ci_core.contract import PRELAUNCH_BUSY_EXIT, RANK_DISPATCH_MARKER
 from ci_core.contract import REPO as MODEL_REPO
@@ -40,6 +42,48 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = f"https://github.com/{MODEL_REPO}.git"
 VLLM = MODEL_REPO == "cann-framework/vllm-ascend"
 DEST_ROOT = DEFAULT_STAGE_ROOT
+
+
+class StageDiskLow(Exception):
+    """Execution node stage_root free space remains below watermark after pruning."""
+
+
+def check_stage_disk(
+    host: str,
+    stage_root: str,
+    min_free_gb: int,
+    retention_days: int = DEFAULT_STAGE_RETENTION_DAYS,
+) -> None:
+    checked_root = validate_stage_root(stage_root, "stage_root")
+    if min_free_gb <= 0:
+        return
+    min_bytes = min_free_gb * 1024 * 1024 * 1024
+    days = max(1, int(retention_days))
+    cmd = (
+        f"mkdir -p -- {q(checked_root)} && "
+        f"avail=$(df -B1 --output=avail {q(checked_root)} | tail -n 1 | tr -d ' ') && "
+        f'if [ "$avail" -lt {min_bytes} ]; then '
+        f"cd {q(checked_root)} && for d in */; do "
+        '[ -d "$d" ] || continue; '
+        f'[ -n "$(find "$d" -mtime -{days} -print -quit 2>/dev/null)" ] || rm -rf -- "$d"; '
+        "done; "
+        f"[ -d .archive-cache ] && find .archive-cache -maxdepth 1 \\( -type f -o -type l \\) -mtime +{days} -delete 2>/dev/null || true; "
+        f"avail=$(df -B1 --output=avail {q(checked_root)} | tail -n 1 | tr -d ' '); "
+        "fi && printf '%s\\n' \"$avail\""
+    )
+    res = ssh(host, cmd, timeout=60)
+    lines = res.stdout.strip().splitlines()
+    raw = lines[-1] if lines else ""
+    if not raw.isdigit():
+        raise RuntimeError(f"failed to query free space on {host}:{checked_root}")
+    avail = int(raw)
+    if avail < min_bytes:
+        raise StageDiskLow(
+            f"STAGE_DISK_LOW host={host} stage_root={checked_root} "
+            f"avail_bytes={avail} min_free_gb={min_free_gb}"
+        )
+
+
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 STAMP = re.compile(r"[0-9A-Za-z_-]+\Z")
 LEASE_ID = re.compile(r"[0-9A-Za-z_-]{1,64}\Z")
@@ -75,6 +119,246 @@ def ssh(
     from ci_core.transport import run
 
     return run(host, command, timeout=timeout, check=check)
+
+
+AGENT_BIN = "lite-actions-agent"
+AGENT_ACTIONS = frozenset({"prepare", "run", "finalize", "cancel"})
+
+
+def agent_command(action: str, payload: dict) -> str:
+    if action not in AGENT_ACTIONS:
+        raise ValueError("unsupported lite-actions-agent action")
+    encoded = json.dumps(
+        payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    )
+    return f"{AGENT_BIN} {action} --payload {q(encoded)}"
+
+
+def parse_agent_json(output: str) -> dict:
+    for line in reversed((output or "").splitlines()):
+        text = line.strip()
+        if not text.startswith("{") or not text.endswith("}"):
+            continue
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return {}
+
+
+def _agent_error_detail(rc: int, stdout: str, stderr: str) -> str:
+    data = parse_agent_json(stdout)
+    if isinstance(data.get("error"), str) and data["error"].strip():
+        return data["error"].strip()[:200]
+    lines = [
+        line.strip()
+        for line in sanitized_lines([(stderr or "") + "\n" + (stdout or "")])
+        if line.strip()
+    ]
+    detail = lines[-1][:200] if lines else ""
+    return f"exit={rc} {detail}".rstrip()
+
+
+def agent_invoke(
+    node: dict, action: str, payload: dict, *, timeout: int = 120
+) -> tuple[int, dict, str, str]:
+    cmd = agent_command(action, payload)
+    try:
+        proc = ssh(node["ssh"], cmd, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        return 124, {}, "", f"agent {action} timed out after {timeout}s"
+    except (OSError, RuntimeError) as exc:
+        return 125, {}, "", f"{type(exc).__name__}: {exc}"
+    rc = getattr(proc, "returncode", 1)
+    out = getattr(proc, "stdout", "") or ""
+    err = getattr(proc, "stderr", "") or ""
+    return rc, parse_agent_json(out), out, err
+
+
+def _agent_payload(
+    node: dict, task_id: str, lease_id: str, cli: dict | None = None, **extra
+) -> dict:
+    payload = {
+        "task_id": task_id,
+        "lease_id": lease_id,
+        "rank": int(node["position"]),
+    }
+    if cli is not None:
+        payload["version_id"] = cli["version_id"]
+        if cli.get("user") is not None:
+            payload["user"] = cli["user"]
+    payload.update(extra)
+    return payload
+
+
+def agent_run_payload(
+    node: dict,
+    nodes: list[dict],
+    case: dict,
+    task_id: str,
+    lease_id: str,
+    *,
+    pool: dict | None = None,
+) -> dict:
+    cli = case["cli"]
+    rank = str(node["position"])
+    cli_env = cli.get("env") or {}
+    merged_env = {
+        **((pool or {}).get("runtime_env") or {}),
+        **(cli_env.get("global") or {}),
+        **((cli_env.get("nodes") or {}).get(rank) or {}),
+    }
+    extra = {
+        "nnodes": len(nodes),
+        "node_ips": [n["node_ip"] for n in nodes],
+        "master_addr": nodes[0]["node_ip"],
+        "master_port": int(case["master_port"]),
+        "hccl_if_base_port": int(case["hccl_if_base_port"]),
+        "hccl_host_port_range": str(case["hccl_host_port_range"]),
+        "hccl_npu_port_range": str(case["hccl_npu_port_range"]),
+        "devices": list(node["devices"]),
+        "command": cli["commands"][rank],
+        "env": merged_env,
+        "timeout_seconds": int(case["execution_timeout_seconds"]),
+    }
+    if node.get("network_interface"):
+        extra["network_interface"] = node["network_interface"]
+    return _agent_payload(node, task_id, lease_id, cli, **extra)
+
+
+def _agent_fanout(
+    nodes: list[dict],
+    action: str,
+    payload_fn,
+    *,
+    timeout: int = 120,
+    retries: int = 1,
+    require_lease_release: bool = False,
+) -> tuple[dict[str, dict], set[str], dict[str, str]]:
+    results: dict[str, dict] = {}
+    revoked: set[str] = set()
+    errors: dict[str, str] = {}
+
+    def _one(node: dict):
+        payload = payload_fn(node)
+        rc, data, out, err = 125, {}, "", ""
+        for _ in range(max(1, retries)):
+            rc, data, out, err = agent_invoke(node, action, payload, timeout=timeout)
+            if rc == 0 and (
+                not require_lease_release or data.get("lease_released") is True
+            ):
+                break
+        return node, rc, data, out, err
+
+    with ThreadPoolExecutor(max_workers=max(1, len(nodes))) as executor:
+        for future in as_completed([executor.submit(_one, node) for node in nodes]):
+            node, rc, data, out, err = future.result()
+            host_id = node["host_id"]
+            results[host_id] = {"rc": rc, "data": data, "stdout": out, "stderr": err}
+            if require_lease_release:
+                if rc == 0 and data.get("lease_released") is True:
+                    revoked.add(node["ssh"])
+                else:
+                    errors[host_id] = (
+                        _agent_error_detail(rc, out, err)
+                        if rc != 0
+                        else "missing explicit lease_released confirmation"
+                    )
+            elif rc != 0:
+                errors[host_id] = _agent_error_detail(rc, out, err)
+    return results, revoked, errors
+
+
+def agent_prepare_all(
+    nodes: list[dict],
+    case: dict,
+    task_id: str,
+    lease_id: str,
+    *,
+    pool: dict | None = None,
+    timeout: int = 600,
+) -> tuple[dict[str, dict], dict[str, str]]:
+    """Run host agent prepare concurrently on every allocated node.
+
+    Contract with `lite-actions-agent` (faster-rsi):
+    - Control Center and Router pass `user` only (no `uid`); host `node_prepare`
+      resolves `uid` locally from `user` via `/etc/passwd` / identity map.
+    - `timeout_seconds` here sets the host lease TTL, so it uses the full case
+      budget (`timeout_seconds`, defaulting to `execution_timeout_seconds + 780`)
+      rather than bare container execution timeout, preventing premature lease
+      reaping during cold image pulls or finalize.
+    """
+    cli = case["cli"]
+    lease_timeout_seconds = int(
+        case.get("timeout_seconds", int(case["execution_timeout_seconds"]) + 780)
+    )
+
+    def _payload(node: dict) -> dict:
+        extra = {
+            "nnodes": len(nodes),
+            "devices": list(node["devices"]),
+            "image_ref": cli["image_ref"],
+            "gitea_repo": cli["gitea_repo"],
+            "git_ref": cli["git_ref"],
+            "git_commit": cli["git_commit"],
+            "timeout_seconds": lease_timeout_seconds,
+        }
+        assets_group = node.get("assets_group") or (pool or {}).get("assets_group")
+        if isinstance(assets_group, str) and assets_group:
+            extra["assets_group"] = assets_group
+        return _agent_payload(node, task_id, lease_id, cli, **extra)
+
+    results, _, errors = _agent_fanout(nodes, "prepare", _payload, timeout=timeout)
+    return results, errors
+
+
+def agent_cancel_all(
+    nodes: list[dict],
+    task_id: str,
+    lease_id: str,
+    *,
+    reason: str,
+    timeout: int = 60,
+) -> tuple[set[str], dict[str, str]]:
+    """Stop containers and remove lease files concurrently on every node."""
+    _, revoked, errors = _agent_fanout(
+        nodes,
+        "cancel",
+        lambda n: _agent_payload(n, task_id, lease_id, reason=reason),
+        timeout=timeout,
+        retries=3,
+        require_lease_release=True,
+    )
+    return revoked, errors
+
+
+def agent_finalize_all(
+    nodes: list[dict],
+    case: dict,
+    task_id: str,
+    lease_id: str,
+    *,
+    exit_codes: dict[str, int],
+    status: str,
+    timeout: int = 180,
+) -> tuple[dict[str, dict], set[str], dict[str, str]]:
+    """Run host agent finalize concurrently across all allocated nodes."""
+    return _agent_fanout(
+        nodes,
+        "finalize",
+        lambda n: _agent_payload(
+            n,
+            task_id,
+            lease_id,
+            case["cli"],
+            exit_code=int(exit_codes.get(str(n["position"]), 125)),
+            status=status,
+        ),
+        timeout=timeout,
+        require_lease_release=True,
+    )
 
 
 def model_archive(
@@ -279,7 +563,6 @@ def stage(
     node: dict, base: str, archive: Path, sha: str, test_case: str | None = None
 ) -> str:
     import hashlib
-    import posixpath
 
     host = node["ssh"]
     dest = f"{base}/node{node['position']}"
@@ -388,6 +671,7 @@ def remote_command(
         + q(dest + "/output")
     )
     env = {
+        **(runner.get("runtime_env") or {}),
         "NODE_IPS": ",".join(x["node_ip"] for x in nodes),
         "NGPU": str(len(node["devices"])),
         "NNODES": str(len(nodes)),
@@ -995,6 +1279,7 @@ def run(
             "kind": case.get("kind"),
             "mode": "single" if len(nodes) == 1 else "distributed",
             "env_vars": case["verified_env"],
+            "runtime_env": dict(pool.get("runtime_env") or {}),
             "LITE_CI_MASTER_PORT": case.get("master_port", 16000),
             "LITE_CI_HCCL_IF_BASE_PORT": case.get("hccl_if_base_port", 20000),
             "LITE_CI_HCCL_HOST_PORT_RANGE": case.get(

@@ -3,7 +3,7 @@
 import json
 from itertools import islice
 
-from ci_core.contract import REPO, worker_zone
+from ci_core.contract import CLI_PROVIDER, REPO, worker_zone
 from ci_core.logs import clean, sanitized_lines, yellow_lines
 
 
@@ -18,7 +18,19 @@ def marker(run, item):
     return f"Lite-CI-V3 {run['id']}:{run.get('run_attempt', 1)}{dispatch}:{item['case_id']}"
 
 
-def report(run, item, plan_digest, status, rc, lines, cleanup_verified=True):
+def report(
+    run,
+    item,
+    plan_digest,
+    status,
+    rc,
+    lines,
+    cleanup_verified=True,
+    *,
+    cli_result=None,
+    assets_group=None,
+    allocation=None,
+):
     result = dict(
         schema=3,
         repo=run.get("_ci_repo", REPO),
@@ -42,7 +54,38 @@ def report(run, item, plan_digest, status, rc, lines, cleanup_verified=True):
         result["dispatch_id"] = run["_ci_dispatch_id"]
     if run.get("_ci_source"):
         result["native_source"] = run["_ci_source"]
+    if item.get("kind") == "cli" or cli_result is not None:
+        meta = cli_result if isinstance(cli_result, dict) else {}
+        result["exit_codes"] = dict(meta.get("exit_codes") or {})
+        if meta.get("result_dir") is not None:
+            result["result_dir"] = meta["result_dir"]
+        if meta.get("timings"):
+            result["timings"] = dict(meta["timings"])
+        if allocation:
+            result["allocated_nodes"] = [a["host_id"] for a in allocation]
+    if assets_group:
+        result["assets_group"] = assets_group
     return result
+
+
+def cli_result_payload(result, *, local_worker=None):
+    from ci_core.control_tasks import REPORT_STATUS_MAP
+
+    if local_worker is not None and result["worker"] != local_worker:
+        raise ValueError("STATE_OWNER_MISMATCH")
+    return {
+        k: v
+        for k, v in {
+            "status": REPORT_STATUS_MAP[result["status"]],
+            "allocated_nodes": list(result.get("allocated_nodes") or ()),
+            "exit_codes": dict(result.get("exit_codes") or {}),
+            "result_dir": result.get("result_dir"),
+            "assets_group": result.get("assets_group"),
+            "stage_timings": dict(result.get("timings") or {}),
+            "finished_at": result.get("finished_at"),
+        }.items()
+        if v is not None
+    }
 
 
 def body_for(run, item, result, *, local_worker=None):
@@ -77,6 +120,15 @@ def body_for(run, item, result, *, local_worker=None):
         result["last_20_lines"].pop()
 
 
+def _post_cli(client, run, result, *, local_worker=None, verify_only=False):
+    task_id = str(run["id"])
+    if verify_only:
+        if client.workflow_status(task_id).get("status") == "completed":
+            return
+        raise ValueError("UNCONFIRMED_MANUAL_RECOVERY")
+    client.send_result(task_id, cli_result_payload(result, local_worker=local_worker))
+
+
 def post(
     client,
     run,
@@ -89,6 +141,11 @@ def post(
     verify_only=False,
     retry=False,
 ):
+    if run.get("_ci_provider") == CLI_PROVIDER:
+        _post_cli(
+            client, run, result, local_worker=local_worker, verify_only=verify_only
+        )
+        return
     body = body_for(run, item, result, local_worker=local_worker)
     prefix = marker(run, item) + "\n"
     cache = {} if cache is None else cache
@@ -135,7 +192,13 @@ def progress_body(run, item, digest, phase):
     )
 
 
-def progress(client, run, item, digest, phase, comment_id=None, *, retry=False):
+def progress(
+    client, run, item, digest, phase, comment_id=None, *, retry=False, allocation=None
+):
+    if run.get("_ci_provider") == CLI_PROVIDER:
+        nodes = [a["host_id"] for a in allocation] if allocation is not None else None
+        client.send_progress(str(run["id"]), phase, allocation=nodes)
+        return comment_id or f"cli:{run['id']}"
     body = progress_body(run, item, digest, phase)
     if comment_id:
         client.request("PATCH", f"/comments/{comment_id}", {"body": body})

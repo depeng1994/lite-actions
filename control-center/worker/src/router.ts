@@ -43,6 +43,8 @@ export interface Context {
   workerId?: WorkerId;
   hostAuthorized?: boolean;
   gateAuthorized?: boolean;
+  taskAuthorized?: boolean;
+  taskUserId?: string;
 }
 export type Handler = (context: Context) => Response | Promise<Response>;
 
@@ -57,14 +59,14 @@ export class HttpError extends Error {
   }
 }
 
-export async function body(context: Context): Promise<Record<string, unknown>> {
-  const limit = context.workerId ? 1999 : context.hostAuthorized ? 16 * 1024 : 128 * 1024;
+export async function body(context: Context, maxBytes?: number): Promise<Record<string, unknown>> {
+  const limit = maxBytes ?? (context.workerId ? 1999 : context.hostAuthorized ? 16 * 1024 : 128 * 1024);
   const reader = context.request.body?.getReader();
+  if (!reader) throw new HttpError(400, "INVALID_JSON");
   const decoder = new TextDecoder("utf-8", {fatal: true, ignoreBOM: false});
   let size = 0;
   let text = "";
   try {
-    if (!reader) throw new Error();
     while (true) {
       const {value, done} = await reader.read();
       if (done) break;

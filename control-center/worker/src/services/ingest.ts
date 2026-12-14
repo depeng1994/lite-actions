@@ -1,9 +1,9 @@
 import {logicalModel} from "../modelMap";
 import {type Context, HttpError} from "../router";
 import type {SqlStatement, SqlStore} from "../storage/sqlStore";
-import type {DeviceCardOccupant, DeviceCardState, OccupancyOccupant, WorkerId} from "../types/api";
-import {validateQrunPolicy} from "./cluster";
-import type {Pools} from "./deviceState";
+import type {DeviceCardOccupant, DeviceCardState, OccupancyOccupant, SchedulingMode, WorkerId} from "../types/api";
+import {completeNodeModeTransitions, tryCompleteDrainingToManual, validateQrunPolicy} from "./cluster";
+import {hostRuntimeEnabled, loadLatestPools, peerPoolName, type Pools, resolveNodeSchedulingMode, SCHEDULING_MODES} from "./deviceState";
 import {taskIdentity} from "../utils/taskIdentity";
 import {
   array, CASE_ID, CASE_KINDS, devices, hostId, integer, invalid, isTestWorkerId, member, nullableInt, nullableString,
@@ -418,17 +418,6 @@ function queueUpsert(db: SqlStore, pages: QueueWrite[]): Statement {
         =json_array_length(queue_orders.candidate_group_idxs_json,'$.options'))
     )
   `).bind(JSON.stringify(pages));
-}
-
-async function loadLatestPools(db: SqlStore): Promise<Pools> {
-  const row = await db.prepare("SELECT config_json FROM pools_configs ORDER BY revision DESC LIMIT 1")
-    .first<{config_json: string}>();
-  if (!row?.config_json) return {};
-  try {
-    return JSON.parse(row.config_json) as Pools;
-  } catch {
-    return {};
-  }
 }
 
 function observeOnlyPoolSet(pools: Pools): Set<string> {
@@ -961,23 +950,37 @@ function aggregateGroupOccupants(cardStates: DeviceCardState[]): OccupancyOccupa
       || (left.container_name ?? "").localeCompare(right.container_name ?? ""));
 }
 
-/** Ingest periodic host-pushed NPU occupancy and qrun-next runtime telemetry for observe-only pools. */
+/** Ingest periodic host-pushed NPU occupancy and runtime scheduling-mode telemetry. */
 export async function ingestHostHeartbeat(context: Context, input: Input) {
   const poolName = string(input.pool, "pool", 64, POOL);
   if (!poolName) invalid("pool");
   const nodeHostId = hostId(input.host_id);
   const db = context.env.DB;
   const pools = await loadLatestPools(db);
-  const poolObj = Object.hasOwn(pools, poolName) ? pools[poolName] : undefined;
+  let resolvedPoolName = poolName;
+  let poolObj = Object.hasOwn(pools, resolvedPoolName) ? pools[resolvedPoolName] : undefined;
+  let node = poolObj?.nodes.find(item => item.host_id === nodeHostId);
+  if (!node) {
+    const peer = peerPoolName(pools, poolName);
+    const peerPool = peer ? pools[peer] : undefined;
+    const peerNode = peerPool?.nodes.find(item => item.host_id === nodeHostId);
+    if (peerPool && peerNode) {
+      resolvedPoolName = peer!;
+      poolObj = peerPool;
+      node = peerNode;
+    }
+  }
   if (!poolObj) throw new HttpError(404, "POOL_NOT_FOUND");
-  if (!poolObj.observe_only) throw new HttpError(403, "OBSERVE_ONLY_REQUIRED");
-  const node = poolObj.nodes.find(item => item.host_id === nodeHostId);
+  if (!hostRuntimeEnabled(poolObj, node)) throw new HttpError(403, "OBSERVE_ONLY_REQUIRED");
   if (!node) throw new HttpError(404, "NODE_NOT_FOUND");
 
+  const hasSingleSample = input.ts !== undefined || input.cards !== undefined;
   const rawSamples = input.samples !== undefined
     ? array(input.samples, "samples", 12)
-    : [{ts: input.ts, cards: input.cards}];
-  if (!rawSamples.length) invalid("samples");
+    : hasSingleSample
+      ? [{ts: input.ts, cards: input.cards}]
+      : [];
+  if (!rawSamples.length && (poolObj.observe_only || input.qrun_runtime == null)) invalid("samples");
   const samples = rawSamples.map(item => parseHostSample(context, item)).sort((a, b) => a.ts - b.ts);
   const groups = (node.allocation_groups ?? []).map(group => [...group.devices].sort((a, b) => a - b));
 
@@ -1005,7 +1008,7 @@ export async function ingestHostHeartbeat(context: Context, input: Input) {
         ON CONFLICT(worker_id,pool_name,host_id,devices_json) DO UPDATE SET
           observed_at=excluded.observed_at,state=excluded.state,occupants_json=excluded.occupants_json
         WHERE excluded.observed_at>device_occupancy_readings.observed_at
-      `).bind(poolObj.owner, poolName, nodeHostId, devicesJson, sample.ts, state, occupantsJson));
+      `).bind(poolObj.owner, resolvedPoolName, nodeHostId, devicesJson, sample.ts, state, occupantsJson));
       currentRows.push({devicesJson, state, occupantsJson, cardsJson, ts: sample.ts});
     }
     latestSnapshot = currentRows;
@@ -1031,11 +1034,13 @@ export async function ingestHostHeartbeat(context: Context, input: Input) {
         last_online_at=MAX(COALESCE(device_group_states.last_online_at,0),excluded.last_online_at),
         updated_at=excluded.updated_at
     `).bind(
-      poolObj.owner, poolName, nodeHostId, row.devicesJson, row.state, row.ts,
+      poolObj.owner, resolvedPoolName, nodeHostId, row.devicesJson, row.state, row.ts,
       row.ts, row.occupantsJson, row.cardsJson, context.now,
     ));
   }
 
+  let reportedMode: SchedulingMode | null = null;
+  let activeQrunJobs: number | null = null;
   if (input.qrun_runtime != null) {
     const runtime = object(input.qrun_runtime, "qrun_runtime");
     const effectiveSec = nullableInt(runtime.effective_timeout_sec ?? null, "effective_timeout_sec", 1);
@@ -1045,22 +1050,57 @@ export async function ingestHostHeartbeat(context: Context, input: Input) {
       if (typeof runtime.qrun_only !== "boolean") invalid("qrun_only");
       qrunOnly = runtime.qrun_only ? 1 : 0;
     }
+    if (runtime.mode != null) {
+      reportedMode = member(runtime.mode, "mode", SCHEDULING_MODES);
+    }
+    if (runtime.active_qrun_jobs != null) {
+      activeQrunJobs = integer(runtime.active_qrun_jobs, "active_qrun_jobs", 0, 10000);
+    }
     statements.push(db.prepare(`
-      INSERT INTO host_runtime_states(pool_name,host_id,qrun_effective_timeout_sec,qrun_policy_json,qrun_only,reported_at)
-      VALUES (?,?,?,?,?,?)
+      INSERT INTO host_runtime_states(
+        pool_name,host_id,qrun_effective_timeout_sec,qrun_policy_json,qrun_only,scheduling_mode,active_qrun_jobs,reported_at
+      )
+      VALUES (?,?,?,?,?,?,?,?)
       ON CONFLICT(pool_name,host_id) DO UPDATE SET
         qrun_effective_timeout_sec=excluded.qrun_effective_timeout_sec,
         qrun_policy_json=excluded.qrun_policy_json,
         qrun_only=COALESCE(excluded.qrun_only,host_runtime_states.qrun_only),
+        scheduling_mode=COALESCE(excluded.scheduling_mode,host_runtime_states.scheduling_mode),
+        active_qrun_jobs=COALESCE(excluded.active_qrun_jobs,host_runtime_states.active_qrun_jobs),
         reported_at=excluded.reported_at
-    `).bind(poolName, nodeHostId, effectiveSec, appliedPolicy ? JSON.stringify(appliedPolicy) : null, qrunOnly, context.now));
+    `).bind(
+      resolvedPoolName, nodeHostId, effectiveSec, appliedPolicy ? JSON.stringify(appliedPolicy) : null,
+      qrunOnly, reportedMode, activeQrunJobs, context.now,
+    ));
   }
 
   if (statements.length) await db.batch(statements);
+
+  let mode: SchedulingMode = resolveNodeSchedulingMode(poolObj, node);
+  if (mode === "draining_to_la" && activeQrunJobs === 0 && reportedMode === "draining_to_la") {
+    const {transitioned} = await completeNodeModeTransitions(context, [{
+      poolName: resolvedPoolName, hostId: nodeHostId, from: "draining_to_la", to: "lite-actions",
+    }]);
+    const done = transitioned.find(item => item.hostId === nodeHostId);
+    if (done) {
+      mode = "lite-actions";
+      resolvedPoolName = done.poolName;
+    }
+  } else if (mode === "draining_to_manual" && activeQrunJobs === 0 && reportedMode === "draining_to_manual") {
+    if (await tryCompleteDrainingToManual(context, resolvedPoolName, nodeHostId)) {
+      mode = "manual";
+    }
+  }
+  const effectiveQrunOnly = (mode === "qrun" || mode === "draining_to_la")
+    ? (poolObj.observe_only ? (node.qrun_only ?? poolObj.qrun_only ?? true) : true)
+    : false;
+
   return {
     ok: true,
     server_time: context.now,
+    pool: resolvedPoolName,
     qrun_policy: node.qrun_policy ?? poolObj.qrun_policy ?? null,
-    qrun_only: node.qrun_only ?? poolObj.qrun_only ?? true,
+    qrun_only: effectiveQrunOnly,
+    mode,
   };
 }

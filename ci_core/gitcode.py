@@ -507,11 +507,18 @@ class GitCodeClient:
 
 
 class MultiPlatformClient:
-    def __init__(self, github, gitcode):
-        self.github, self.gitcode = github, gitcode
+    def __init__(self, github, gitcode=None, *, control_tasks=None):
+        self.github = github
+        self.gitcode = dict(gitcode or {})
+        self.control_tasks = control_tasks
 
     def for_run(self, run):
-        if run.get("_ci_provider", "github") == "gitcode":
+        provider = run.get("_ci_provider", "github")
+        if provider == "lite-cli":
+            if self.control_tasks is None:
+                raise ValueError("Control Center task polling disabled")
+            return self.control_tasks
+        if provider == "gitcode":
             return self.gitcode[run["_ci_repo"]]
         repo = run.get("_ci_repo", REPO)
         if self.github is None:
@@ -533,6 +540,8 @@ class MultiPlatformClient:
             for repo, client in self.gitcode.items()
             if client is not None
         )
+        if self.control_tasks is not None:
+            targets.append(("control-tasks", self.control_tasks))
         if not targets:
             return []
 

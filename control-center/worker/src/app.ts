@@ -8,6 +8,7 @@ import {clusterRoutes} from "./routes/cluster";
 import {commandRoutes} from "./routes/commands";
 import {hostRoutes} from "./routes/host";
 import {prGateRoutes} from "./routes/prGate";
+import {taskRoutes} from "./routes/tasks";
 import {userRoutes} from "./routes/users";
 import {workerRoutes} from "./routes/worker";
 import {trackCancellations} from "./services/cancellations";
@@ -27,6 +28,7 @@ userRoutes(router);
 workerRoutes(router);
 hostRoutes(router);
 prGateRoutes(router);
+taskRoutes(router);
 
 const publicCache = new PublicCache();
 const publicHeaders = {"Cache-Control": "public, max-age=10", "Content-Type": "application/json"};
@@ -103,12 +105,14 @@ export async function handleRequest(request: Request, env: Env, options: HandleO
     now,
   };
   try {
-    if (isPublic) {
-      if (request.method !== "GET") throw new HttpError(405, "READ_ONLY", "Public API is read-only", {Allow: "GET"});
+    if (isPublic && request.method !== "GET") {
+      throw new HttpError(405, "READ_ONLY", "Public API is read-only", {Allow: "GET"});
+    }
+    await authorize(context);
+    if (isPublic && !context.hostAuthorized) {
       const cached = publicCache.get(key);
       if (cached !== undefined) return new Response(cached, {headers: publicHeaders});
     }
-    await authorize(context);
     const mutating = !isPublic && ["POST", "DELETE", "PATCH", "PUT"].includes(request.method);
     if (mutating) await requireWriteQuota(context);
     const response = await router.dispatch(context);
@@ -131,6 +135,12 @@ export async function handleRequest(request: Request, env: Env, options: HandleO
     }
     if (isPublic && response.ok) {
       const json = JSON.stringify(sanitizePublic(await response.json()));
+      if (context.hostAuthorized) {
+        return new Response(json, {
+          status: response.status,
+          headers: {"Cache-Control": privateCache, "Content-Type": "application/json"},
+        });
+      }
       publicCache.put(key, json);
       return new Response(json, {status: response.status, headers: publicHeaders});
     }

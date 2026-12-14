@@ -1,10 +1,11 @@
 import { ArrowRight, ArrowSquareOut, ArrowUp, Check, Copy, Pause, ShieldCheck, StopCircle, Warning } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
 import { allocationEntries, clock, clusterNoteKey, dateFormatter, dateTimeSecondFormatter, displayNodeHost, flagFor, impactOf, plannedTime, runs, workflowKey } from "./formal-data.js";
-import { Details, DialogActions, DialogClose, formatOccupantsTooltip, formatQrunOnlySummary, formatQrunPolicySummary, ResourceStatus, Status, Tag } from "./Views.jsx";
+import { Details, DialogActions, DialogClose, formatOccupantsTooltip, formatQrunOnlySummary, formatQrunPolicySummary, formatSchedulingMode, ResourceStatus, Status, Tag } from "./Views.jsx";
 import { lastSeenDateTime, resourceHealth } from "./resource-health.js";
 import { clusterPreview, getTaskDetail } from "./control-api.js";
 import { commandStatusLabel, commandStatusTone } from "./command-status.js";
+import { cliStatusLabel, cliTaskShape } from "./cli-tasks.js";
 import { actionsUrl, computeElapsedMinutes } from "./workflows.js";
 
 async function copyToClipboard(value) {
@@ -249,6 +250,27 @@ export function CancelDialog({ run, cases, close, confirm }) {
   </Dialog>;
 }
 
+export function CliTaskCancelDialog({ task, close, confirm }) {
+  const isRunning = task.status === "running" || task.status === "staging";
+  return <Dialog title="取消 CLI 任务" subtitle={`${task.task_id} · ${task.task_name}`} close={close}>
+    <div className="dialog-body">
+      <div className="callout warning"><Warning size={20} /><div>
+        <strong>{isRunning ? "停止运行中的 CLI 任务" : "移除排队中的 CLI 任务"}</strong>
+        <p>{isRunning ? "取消后 Worker 会通知各节点停止任务容器并释放卡资源。" : "取消后任务将立即退出排队队列。"}</p>
+      </div></div>
+      <Details entries={[
+        ["任务 ID", <code key="id">{task.task_id}</code>],
+        ["用户", task.user_id],
+        ["任务名", task.task_name],
+        ["资源池 / 规格", `${task.pool} · ${cliTaskShape(task)}`],
+        ["版本 ID", <code key="ver">{task.version_id}</code>],
+        ["当前状态", <Status key="st" value={cliStatusLabel(task.status)} />],
+      ]} />
+    </div>
+    <DialogActions close={close}><button className="button danger" onClick={confirm}><StopCircle size={17} />确认取消</button></DialogActions>
+  </Dialog>;
+}
+
 export function CancellationReceipt({ run, receipt, close }) {
   return <Dialog title="Workflow 取消进度" subtitle={`${run.repo} · ${run.action} #${run.id} · 尝试 ${run.attempt}`} close={close}>
     <div className="dialog-body" aria-live="polite">
@@ -324,6 +346,8 @@ const blockingReasonLabel = (code) => ({
   ACTIVE_LEASES_REMAINING: "仍有活动租约正在执行",
   QUEUED_TASKS_REMAINING: "仍有排队用例引用该资源",
   NODE_QUARANTINED: "存在未解除隔离的设备组，请先上主机运行 reconcile.py 处理",
+  NODE_EXISTS: "目标资源池已存在该节点，请先排查重复配置",
+  MACHINE_FINGERPRINT_REQUIRED: "该节点缺少 machine_fingerprint，无法切入 Lite Actions，请先补齐节点指纹",
 }[code] || code);
 
 export function buildScopedOperation(op, target, extra = {}) {
@@ -349,11 +373,13 @@ export function buildClusterOperation(target, action) {
   return {op: target.group ? "DELETE_DEVICE_GROUP" : target.node ? "DELETE_NODE" : "DELETE_POOL", pool: target.pool, ...(target.node ? {host_id: target.node} : {}), ...(devices ? {devices} : {})};
 }
 
-export function ConfigDialog({ target, action, cases, nodes, config, live = false, close, confirm }) {
+export function ConfigDialog({ target, action, operation, cases, nodes, config, live = false, close, confirm }) {
   const impact = impactOf(target, cases, nodes);
   const [serverPreview, setServerPreview] = useState(null);
   const [previewError, setPreviewError] = useState("");
   const [loadingPreview, setLoadingPreview] = useState(Boolean(live));
+  const op = operation || buildClusterOperation(target, action);
+  const opKey = JSON.stringify(op);
 
   useEffect(() => {
     if (!live || !config.desired) {
@@ -363,17 +389,17 @@ export function ConfigDialog({ target, action, cases, nodes, config, live = fals
     let cancelled = false;
     setLoadingPreview(true);
     setPreviewError("");
-    clusterPreview(config.desired, buildClusterOperation(target, action))
+    clusterPreview(config.desired, op)
       .then((data) => { if (!cancelled) { setServerPreview(data); setLoadingPreview(false); } })
       .catch((error) => { if (!cancelled) { setPreviewError(error.message); setLoadingPreview(false); } });
     return () => { cancelled = true; };
-  }, [live, config.desired, target.id, action]);
+  }, [live, config.desired, opKey]);
 
   const blockingReasons = serverPreview?.blocking_reasons || [];
   const blocked = loadingPreview || Boolean(previewError) || blockingReasons.length > 0;
   const ref = impact.affectedNodes.find((node) => node.id === target.nodeId || node.id === target.node);
   const sibling = target.group && ref?.groups.find((group) => group !== target.group);
-  return <Dialog title={`${action}${target.type}`} subtitle={`${target.worker} / ${target.pool} · ${target.label}`} close={close}>
+  return <Dialog title={operation ? `确认${action}` : `${action}${target.type}`} subtitle={`${target.worker} / ${target.pool} · ${target.label}`} close={close}>
     <div className="dialog-body">
       {action === "暂停" && <div className="callout warning"><Pause size={20} /><div>
         <strong>Worker 确认应用后暂停新租约</strong>
@@ -381,6 +407,10 @@ export function ConfigDialog({ target, action, cases, nodes, config, live = fals
       </div></div>}
       {action === "恢复" && <div className="callout"><Check size={20} /><p>Worker 应用新版本后恢复资源候选资格。现有隔离状态继续生效。</p></div>}
       {action === "排空" && <div className="callout warning"><Warning size={20} /><p>先停止发放新租约，唯一依赖该目标的排队用例将被取消并回报平台，等待现有租约自然结束后再执行删除。</p></div>}
+      {serverPreview?.migrate_to_pool && <div className="callout warning"><Warning size={20} /><div>
+        <strong>所属资源池变更：{serverPreview.migrate_from_pool} → {serverPreview.migrate_to_pool}</strong>
+        <p>在跑任务自然排空后，将自动从 <code>{serverPreview.migrate_from_pool}</code> 迁移至 <code>{serverPreview.migrate_to_pool}</code>，不强杀在跑任务。</p>
+      </div></div>}
       {loadingPreview && <p className="subtle">正在向控制面拉取影响预览…</p>}
       {previewError && <div className="callout warning"><Warning size={20} /><p>预览失败：{previewError}</p></div>}
       {blockingReasons.length > 0 && <div className="callout warning"><Warning size={20} /><div>
@@ -389,6 +419,7 @@ export function ConfigDialog({ target, action, cases, nodes, config, live = fals
       </div></div>}
       <h3>影响预览</h3>
       {serverPreview ? <ul className="impact-list">
+        {serverPreview.migrate_to_pool && <li><span>所属资源池</span><strong>{serverPreview.migrate_from_pool} → {serverPreview.migrate_to_pool}</strong></li>}
         <li><span>受影响设备组</span><strong>{serverPreview.affected_groups?.length ?? 0} 组</strong></li>
         <li><span>受影响跨机组合</span><strong>{serverPreview.affected_combinations?.length ?? 0} 个</strong></li>
         <li><span>待取消唯一依赖排队用例</span><strong>{serverPreview.drain_cancel_tasks?.length ?? 0} 个</strong></li>
@@ -405,6 +436,9 @@ export function ResourceDetail({ id, target, blockStart, cases, nodes, config, c
   const node = impact.affectedNodes.find((item) => item.id === target.nodeId || item.id === target.node);
   const state = node ? flagFor(config, node, target.group) : config.flags[target.id];
   const observeOnly = Boolean(node?.observeOnly || config.observeOnlyPools?.[`${target.worker}/${target.pool}`]);
+  const modeInfo = node?.modeSwitchSupported
+    ? formatSchedulingMode(node.schedulingMode, node.qrunRuntime, node.activeLaLeases)
+    : null;
   const health = resourceHealth(impact.affectedNodes, target.group);
   const quarantined = Boolean(target.group ? node?.quarantinedGroups?.includes(target.group) : node?.quarantinedGroups?.length);
   const intervals = impact.affectedNodes.flatMap((member) =>
@@ -428,6 +462,7 @@ export function ResourceDetail({ id, target, blockStart, cases, nodes, config, c
       <Details entries={[
         ...(config.notes?.[clusterNoteKey(target)] ? [["备注", config.notes[clusterNoteKey(target)]]] : []),
         ...(observeOnly ? [["调度模式", "仅观测（不接受 Lite Actions 调度）"]] : []),
+        ...(modeInfo ? [["调度模式", `${modeInfo.label}${modeInfo.summary ? `（${modeInfo.summary}）` : ""}`]] : []),
         ...(node?.observeOnly && (node.qrunRuntime || node.qrunPolicy)
           ? [["qrun-next 超时", formatQrunPolicySummary(node.qrunPolicy, node.qrunRuntime)]]
           : []),

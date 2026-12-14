@@ -69,6 +69,8 @@ export interface DeviceCardState {
   state: "idle" | "busy";
   occupants: DeviceCardOccupant[];
 }
+export type TargetSchedulingMode = "qrun" | "lite-actions" | "manual";
+export type SchedulingMode = TargetSchedulingMode | "draining_to_la" | "draining_to_qrun" | "draining_to_manual";
 export interface QrunPolicy {
   day_timeout_min: number;
   night_timeout_min: number;
@@ -79,6 +81,8 @@ export interface HostQrunRuntime {
   effective_timeout_sec: number | null;
   applied_policy: QrunPolicy | null;
   qrun_only?: boolean | null;
+  mode?: SchedulingMode | null;
+  active_qrun_jobs?: number | null;
   reported_at: number | null;
 }
 export interface OccupancyBlock {
@@ -218,7 +222,8 @@ export type ClusterOperation =
   | { op: "DELETE_POOL" | "DELETE_NODE" | "DELETE_DEVICE_GROUP"; pool: string; host_id?: string; devices?: number[] }
   | { op: "SET_OCCUPANCY_POLICY"; pool: string; host_id: string; occupancy_policy?: "wait" | "preempt"; value?: unknown }
   | { op: "SET_QRUN_POLICY"; scope: "pool" | "node"; pool: string; host_id?: string; qrun_policy?: QrunPolicy; value?: unknown }
-  | { op: "SET_QRUN_ONLY"; scope: "pool" | "node"; pool: string; host_id?: string; qrun_only?: boolean; clear_node_overrides?: boolean; value?: unknown };
+  | { op: "SET_QRUN_ONLY"; scope: "pool" | "node"; pool: string; host_id?: string; qrun_only?: boolean; clear_node_overrides?: boolean; value?: unknown }
+  | { op: "SET_SCHEDULING_MODE"; scope?: "node"; pool: string; host_id: string; mode: TargetSchedulingMode };
 export interface ClusterPreview {
   base_revision: number;
   preview_hash: string;
@@ -226,6 +231,8 @@ export interface ClusterPreview {
   drain_cancel_tasks: string[];
   active_leases: string[];
   blocking_reasons?: string[];
+  migrate_from_pool?: string | null;
+  migrate_to_pool?: string | null;
 }
 export interface ClusterSync {
   revision: number;
@@ -302,4 +309,66 @@ export interface WorkflowPriorityOp {
   op_id: string;
   queue_version: number;
   status: "PENDING" | "NOOP" | "APPLIED" | "CONFLICT" | "FAILED";
+}
+
+export type CliTaskStatus =
+  | "queued"
+  | "staging"
+  | "running"
+  | "cancelling"
+  | "passed"
+  | "failed"
+  | "timed_out"
+  | "cancelled";
+
+export interface CliTaskView {
+  task_id: string;
+  version_id: string;
+  user_id: string;
+  task_name: string;
+  pool: string;
+  worker: WorkerId | null;
+  status: CliTaskStatus;
+  nnodes: number;
+  ngpus_per_node: number;
+  timeout_minute: number;
+  image_ref: string;
+  image_digest: string;
+  gitea_repo: string;
+  git_ref: string;
+  git_commit: string;
+  commands?: Record<string, string>;
+  env?: Record<string, unknown>;
+  allocated_nodes: string[];
+  exit_codes: Record<string, number>;
+  result_dir: string | null;
+  assets_group: string | null;
+  stage_timings: Record<string, number>;
+  queue_priority: number;
+  queue_pos: number | null;
+  can_move_up: boolean;
+  cancel_requested: boolean;
+  can_start?: boolean;
+  created_at: number;
+  updated_at: number;
+  started_at: number | null;
+  finished_at: number | null;
+}
+
+export type StageTimingKey = "submit_ms" | "stage_a_ms" | "stage_b_ms" | "stage_c_ms";
+
+export interface StageTimingStats {
+  key: StageTimingKey;
+  label: string;
+  sla_ms: number;
+  count: number;
+  p50: number | null;
+  p95: number | null;
+  sla_pass: boolean | null;
+}
+
+export interface TaskTimingsSummary {
+  sample_tasks: number;
+  stages: Record<StageTimingKey, StageTimingStats>;
+  now: number;
 }

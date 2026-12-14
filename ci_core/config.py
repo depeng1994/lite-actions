@@ -8,15 +8,46 @@ import re
 import subprocess
 from pathlib import Path
 
-from ci_core.contract import parse_worker_identity
+from ci_core.contract import (
+    CLI_FORBIDDEN_ENV_KEYS,
+    parse_worker_identity,
+    validate_env_map,
+)
 from ci_core.permissions import NON_OWNER_WRITE_BITS
 from ci_core.transport import run
 
 # The workspace of a case is created below the stage root of its node, or else of its pool.
 # A node keeps the lease files of its cases in the lease directory.
 DEFAULT_STAGE_ROOT = "/var/lib/lite-actions/runs"
+DEFAULT_STAGE_RETENTION_DAYS = 3
 LEASE_ROOT = "/run/lite-actions-leases"
 _STAGE_ROOT = re.compile(r"/[A-Za-z0-9_./-]{1,200}")
+_RESERVED_RUNTIME_ENV_KEYS = CLI_FORBIDDEN_ENV_KEYS | frozenset(
+    {
+        "ASCEND_RT_VISIBLE_DEVICES",
+        "ASCEND_SET_ENV_PATH",
+        "CKPT_SAVE_LOAD_PATH",
+        "GLOO_SOCKET_IFNAME",
+        "HCCL_IF_IP",
+        "HCCL_SOCKET_IFNAME",
+        "LITE_CI_JOB_ID",
+        "NGPU",
+        "NNODES",
+        "NODE_IPS",
+        "NODE_RANK",
+    }
+)
+SCHEDULING_MODES = (
+    "qrun",
+    "draining_to_la",
+    "lite-actions",
+    "draining_to_qrun",
+    "manual",
+    "draining_to_manual",
+)
+OBSERVE_ONLY_NODE_MODES = frozenset(
+    {"qrun", "draining_to_la", "manual", "draining_to_manual"}
+)
 # Runs as the user of the container. A directory that does not exist yet counts as writable
 # when its nearest existing ancestor can create it.
 WRITABLE_CHECK = """import os, sys
@@ -30,6 +61,14 @@ for path in sys.argv[1:]:
         print(path)
         sys.exit(3)
 """
+
+
+def node_scheduling_mode(pool, node):
+    """Resolve effective node scheduling mode from pool/node scheduling_mode."""
+    mode = node.get("scheduling_mode") or pool.get("scheduling_mode")
+    if mode is not None:
+        return mode
+    return "qrun" if pool.get("observe_only") else "lite-actions"
 
 
 def validate_stage_root(value, context="pool"):
@@ -50,6 +89,47 @@ def resolve_stage_root(pool, node=None, *, fallback=DEFAULT_STAGE_ROOT):
         (node or {}).get("stage_root") or (pool or {}).get("stage_root") or fallback,
         "stage_root",
     )
+
+
+def _validate_scope_fields(obj, context, *, observe_only=False, is_pool=False):
+    if "qrun_policy" in obj:
+        _validate_qrun_policy(obj["qrun_policy"], context)
+    if "qrun_only" in obj and type(obj["qrun_only"]) is not bool:
+        raise ValueError(f"{context} qrun_only must be a boolean")
+    if "scheduling_mode" in obj:
+        mode = obj["scheduling_mode"]
+        if not isinstance(mode, str) or mode not in SCHEDULING_MODES:
+            raise ValueError(f"invalid {context} scheduling_mode")
+        if observe_only:
+            if is_pool and mode != "qrun":
+                raise ValueError("observe_only pool cannot leave qrun scheduling_mode")
+            if not is_pool and mode not in OBSERVE_ONLY_NODE_MODES:
+                raise ValueError(
+                    "observe_only node cannot enter lite-actions scheduling_mode"
+                )
+    if "stage_root" in obj:
+        validate_stage_root(obj["stage_root"], context)
+    if "assets_group" in obj:
+        if not isinstance(obj["assets_group"], str) or not ASSETS_GROUP_RE.fullmatch(
+            obj["assets_group"]
+        ):
+            raise ValueError(f"invalid {context} assets_group")
+    if is_pool:
+        if "stage_min_free_gb" in obj and (
+            type(obj["stage_min_free_gb"]) is not int or obj["stage_min_free_gb"] < 0
+        ):
+            raise ValueError(f"invalid {context} stage_min_free_gb")
+        if "stage_retention_days" in obj and (
+            type(obj["stage_retention_days"]) is not int
+            or obj["stage_retention_days"] < 1
+        ):
+            raise ValueError(f"invalid {context} stage_retention_days")
+        if "runtime_env" in obj:
+            validate_env_map(
+                obj["runtime_env"],
+                context=f"{context} runtime_env",
+                reserved=_RESERVED_RUNTIME_ENV_KEYS,
+            )
 
 
 def remote_lease_dir(explicit: str | None = None) -> str:
@@ -153,6 +233,31 @@ def _validate_qrun_policy(policy, context):
             raise ValueError(f"invalid {context} qrun_policy {key}")
 
 
+ASSETS_GROUP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+DEFAULT_NODE_CAPABILITIES = ("train", "npu_smoke", "cli")
+ALLOWED_NODE_CAPABILITIES = frozenset(DEFAULT_NODE_CAPABILITIES)
+
+
+def summarize_allocation_assets_group(allocation, pool) -> str | None:
+    """Summarize configured assets_group across allocated hosts (single tag or 'mixed')."""
+    if not allocation or not isinstance(pool, dict):
+        return None
+    pool_group = pool.get("assets_group")
+    by_host = {node["host_id"]: node for node in pool.get("nodes", [])}
+    unique = {
+        group
+        for entry in allocation
+        if (host_id := entry.get("host_id"))
+        and isinstance(
+            group := by_host.get(host_id, {}).get("assets_group") or pool_group, str
+        )
+        and group
+    }
+    if not unique:
+        return None
+    return next(iter(unique)) if len(unique) == 1 else "mixed"
+
+
 def validate_pools(pools, workers):
     if not isinstance(pools, dict) or len(pools) > 32:
         raise ValueError("invalid Pools document")
@@ -175,12 +280,9 @@ def validate_pools(pools, workers):
             "authenticated",
         }:
             raise ValueError("invalid pool visibility")
-        if "qrun_policy" in pool:
-            _validate_qrun_policy(pool["qrun_policy"], "pool")
-        if "qrun_only" in pool and type(pool["qrun_only"]) is not bool:
-            raise ValueError("qrun_only must be a boolean")
-        if "stage_root" in pool:
-            validate_stage_root(pool["stage_root"], "pool")
+        _validate_scope_fields(
+            pool, "pool", observe_only=bool(pool.get("observe_only")), is_pool=True
+        )
         if pool.get("owner") not in workers:
             raise ValueError("unknown pool owner")
         reclaim = pool.get("force_reclaim", False)
@@ -189,12 +291,9 @@ def validate_pools(pools, workers):
         for node in pool["nodes"]:
             if "paused" in node and node["paused"] is not True:
                 raise ValueError("paused must be true when specified")
-            if "qrun_policy" in node:
-                _validate_qrun_policy(node["qrun_policy"], "node")
-            if "qrun_only" in node and type(node["qrun_only"]) is not bool:
-                raise ValueError("node qrun_only must be a boolean")
-            if "stage_root" in node:
-                validate_stage_root(node["stage_root"], "node")
+            _validate_scope_fields(
+                node, "node", observe_only=bool(pool.get("observe_only"))
+            )
             for group in node.get("allocation_groups", []):
                 if "paused" in group and group["paused"] is not True:
                     raise ValueError("paused must be true when specified")
@@ -208,11 +307,11 @@ def validate_pools(pools, workers):
                 raise ValueError(
                     "node pythonpath must be one absolute dependency directory"
                 )
-            capabilities = node.get("capabilities", ["train", "npu_smoke"])
+            capabilities = node.get("capabilities", list(DEFAULT_NODE_CAPABILITIES))
             if (
                 not isinstance(capabilities, list)
                 or any(
-                    not isinstance(k, str) or k not in {"train", "npu_smoke"}
+                    not isinstance(k, str) or k not in ALLOWED_NODE_CAPABILITIES
                     for k in capabilities
                 )
                 or len(capabilities) != len(set(capabilities))
@@ -435,7 +534,7 @@ def resolve_pool_default_docker(pool, *, kind):
         for node in pool["nodes"]
         if not node.get("paused")
         and not node.get("probe_unavailable")
-        and kind in node.get("capabilities", ["train", "npu_smoke"])
+        and kind in node.get("capabilities", list(DEFAULT_NODE_CAPABILITIES))
         and any(
             group.get("verified")
             and not group.get("paused")
@@ -462,9 +561,9 @@ def runtime_case(item, pools, worker):
     if pool["owner"] != identity["zone"]:
         raise ValueError("POOL_OWNER_MISMATCH")
     docker = item["docker"]
-    if docker is None and item["kind"] != "worker_probe":
+    if docker is None and item["kind"] not in {"worker_probe", "cli"}:
         docker = resolve_pool_default_docker(pool, kind=item["kind"])
-    return dict(
+    case = dict(
         name=item["case_id"],
         pool=item["target_pool"],
         resources=item["resources"],
@@ -475,6 +574,9 @@ def runtime_case(item, pools, worker):
         execution_timeout_seconds=item["execution_timeout_seconds"],
         force_reclaim=pool.get("force_reclaim", False),
     )
+    if item["kind"] == "cli":
+        case["cli"] = item["cli"]
+    return case
 
 
 def identify_worker(addresses, assigned, asserted=None):

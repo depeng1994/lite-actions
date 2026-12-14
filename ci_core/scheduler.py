@@ -2,6 +2,7 @@
 
 from ipaddress import ip_address
 
+from ci_core.config import node_scheduling_mode
 from ci_core.resources import resource_keys
 
 
@@ -33,6 +34,8 @@ def candidates(case: dict, pools: dict, *, include_paused=False) -> list[list[di
     ):
         if host.get("probe_unavailable"):
             continue
+        if not include_paused and node_scheduling_mode(pool, host) != "lite-actions":
+            continue
         if host.get("paused") and not include_paused:
             continue
         for group in host.get("allocation_groups", []):
@@ -50,6 +53,11 @@ def candidates(case: dict, pools: dict, *, include_paused=False) -> list[list[di
                 key=lambda node: (node.get("priority", 0), node["host_id"]),
             ):
                 if host.get("probe_unavailable"):
+                    continue
+                if (
+                    not include_paused
+                    and node_scheduling_mode(pool, host) != "lite-actions"
+                ):
                     continue
                 if host.get("paused") and not include_paused:
                     continue

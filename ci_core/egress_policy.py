@@ -248,9 +248,11 @@ def estimate_http1_request_bytes(request):
     )
 
 
-_CONTROL_READ = re.compile(r"/api/v1/worker/(?:commands|configs/[1-9][0-9]*)")
+_CONTROL_READ = re.compile(
+    r"/api/v1/worker/(?:commands|configs/[1-9][0-9]*|tasks(?:/[A-Za-z0-9_-]{1,128})?)"
+)
 _CONTROL_WRITE = re.compile(
-    r"/api/v1/worker/(?:heartbeat|command-receipts|events|snapshots|test-workers/(?:register|deregister))"
+    r"/api/v1/worker/(?:heartbeat|command-receipts|events|snapshots|test-workers/(?:register|deregister)|tasks/[A-Za-z0-9_-]{1,128}/report)"
 )
 
 
