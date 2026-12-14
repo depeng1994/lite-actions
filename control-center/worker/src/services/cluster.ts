@@ -1,6 +1,6 @@
 import {type Context, HttpError} from "../router";
-import type {SqlStatement} from "../storage/sqlStore";
-import type {ClusterPreview, HostQrunRuntime, QrunPolicy, SchedulingMode, WorkerId} from "../types/api";
+import type {SqlStatement, SqlStore} from "../storage/sqlStore";
+import type {ClusterPreview, HostQrunRuntime, QrunPolicy, SchedulingMode, TargetSchedulingMode, WorkerId} from "../types/api";
 import {auditStatement} from "./audit";
 import {pepper} from "./auth";
 import {
@@ -22,11 +22,13 @@ const RESERVED_RUNTIME_ENV_KEYS = new Set([
   "GLOO_SOCKET_IFNAME", "HCCL_IF_IP", "HCCL_SOCKET_IFNAME",
   "LITE_CI_JOB_ID", "NGPU", "NNODES", "NODE_IPS", "NODE_RANK",
 ]);
-const MODE_TRANSITIONS: Record<SchedulingMode, Record<"qrun" | "lite-actions", SchedulingMode | "MODE_ALREADY_ACTIVE" | "MODE_TRANSITION_IN_PROGRESS">> = {
-  qrun: {qrun: "MODE_ALREADY_ACTIVE", "lite-actions": "draining_to_la"},
-  draining_to_la: {qrun: "qrun", "lite-actions": "MODE_TRANSITION_IN_PROGRESS"},
-  "lite-actions": {qrun: "draining_to_qrun", "lite-actions": "MODE_ALREADY_ACTIVE"},
-  draining_to_qrun: {qrun: "MODE_TRANSITION_IN_PROGRESS", "lite-actions": "lite-actions"},
+const MODE_TRANSITIONS: Record<SchedulingMode, Record<TargetSchedulingMode, SchedulingMode | "MODE_ALREADY_ACTIVE" | "MODE_TRANSITION_IN_PROGRESS">> = {
+  qrun: {qrun: "MODE_ALREADY_ACTIVE", "lite-actions": "draining_to_la", manual: "draining_to_manual"},
+  draining_to_la: {qrun: "qrun", "lite-actions": "MODE_TRANSITION_IN_PROGRESS", manual: "draining_to_manual"},
+  "lite-actions": {qrun: "draining_to_qrun", "lite-actions": "MODE_ALREADY_ACTIVE", manual: "draining_to_manual"},
+  draining_to_qrun: {qrun: "MODE_TRANSITION_IN_PROGRESS", "lite-actions": "lite-actions", manual: "draining_to_manual"},
+  manual: {qrun: "qrun", "lite-actions": "lite-actions", manual: "MODE_ALREADY_ACTIVE"},
+  draining_to_manual: {qrun: "draining_to_qrun", "lite-actions": "draining_to_la", manual: "MODE_TRANSITION_IN_PROGRESS"},
 };
 type Revision = {revision: number; config_json: string; sha256: string};
 type ImpactGroup = ClusterPreview["affected_groups"][number] & {paused: boolean; scheduling_mode: SchedulingMode};
@@ -273,7 +275,7 @@ function operate(old: Pools, input: Record<string, unknown>): {pools: Pools; ope
     const targetHost = hostId(input.host_id);
     const node = pool.nodes.find(item => item.host_id === targetHost);
     if (!node) throw new HttpError(404, "NODE_NOT_FOUND");
-    const targetMode = member(input.mode, "mode", ["qrun", "lite-actions"] as const);
+    const targetMode = member(input.mode, "mode", ["qrun", "lite-actions", "manual"] as const);
     const current = resolveNodeSchedulingMode(pool, node);
     const nextMode = MODE_TRANSITIONS[current][targetMode];
     if (nextMode === "MODE_ALREADY_ACTIVE" || nextMode === "MODE_TRANSITION_IN_PROGRESS") {
@@ -893,8 +895,8 @@ export async function setClusterNote(context: Context, input: Record<string, unk
 export interface NodeModeTransition {
   poolName: string;
   hostId: string;
-  from: "draining_to_la" | "draining_to_qrun";
-  to: "lite-actions" | "qrun";
+  from: "draining_to_la" | "draining_to_qrun" | "draining_to_manual";
+  to: TargetSchedulingMode;
 }
 
 /** Atomically complete draining scheduling-mode transitions without disrupting in-flight jobs. */
@@ -953,34 +955,7 @@ export async function completeNodeModeTransitions(
   }
 }
 
-/** Complete draining_to_qrun -> qrun once the worker applied latest revision and node leases drained. */
-export async function reconcileDrainingToQrun(
-  context: Context,
-  workerId: WorkerId,
-): Promise<{transitioned: Array<{poolName: string; hostId: string; mode: SchedulingMode}>; revision: number | null}> {
-  const empty = {transitioned: [], revision: null};
-  const db = context.env.DB;
-  const latest = await db.prepare("SELECT revision,config_json FROM pools_configs ORDER BY revision DESC LIMIT 1")
-    .first<{revision: number; config_json: string}>();
-  if (!latest) return empty;
-  const pools = JSON.parse(latest.config_json) as Pools;
-  const candidates: Array<{poolName: string; hostId: string}> = [];
-  for (const [poolName, pool] of Object.entries(pools)) {
-    if (pool.owner !== workerId || pool.observe_only) continue;
-    for (const node of pool.nodes) {
-      if (resolveNodeSchedulingMode(pool, node) === "draining_to_qrun") {
-        candidates.push({poolName, hostId: node.host_id});
-      }
-    }
-  }
-  if (!candidates.length) return empty;
-
-  const worker = await db.prepare(`
-    SELECT worker_id,health_ok,last_heartbeat_at,last_idle_probe_at,applied_rev,active_count,queued_count
-    FROM workers WHERE worker_id=?
-  `).bind(workerId).first<WorkerRow>();
-  if (!worker || offline(context.now, worker) || worker.applied_rev < latest.revision) return empty;
-
+async function activeLaLeasedNodes(db: SqlStore, workerId: WorkerId): Promise<Set<string>> {
   const [activeRows, activeCliRows] = await Promise.all([
     db.prepare(`
       SELECT target_pool,allocation_json FROM tasks_active
@@ -1002,9 +977,106 @@ export async function reconcileDrainingToQrun(
     try { hosts = JSON.parse(row.allocated_nodes_json || "[]") as string[]; } catch { hosts = []; }
     for (const host of hosts) leasedNodes.add(`${row.pool}\0${host}`);
   }
+  return leasedNodes;
+}
 
-  const ready: NodeModeTransition[] = candidates
-    .filter(item => !leasedNodes.has(`${item.poolName}\0${item.hostId}`))
-    .map(item => ({poolName: item.poolName, hostId: item.hostId, from: "draining_to_qrun", to: "qrun"}));
+/** Complete draining_to_manual -> manual from host heartbeat once qrun jobs, LA leases, and worker sync are clear. */
+export async function tryCompleteDrainingToManual(
+  context: Context,
+  poolName: string,
+  nodeHostId: string,
+): Promise<boolean> {
+  const db = context.env.DB;
+  const latest = await db.prepare("SELECT revision,config_json FROM pools_configs ORDER BY revision DESC LIMIT 1")
+    .first<{revision: number; config_json: string}>();
+  if (!latest) return false;
+  const pools = JSON.parse(latest.config_json) as Pools;
+  const pool = Object.hasOwn(pools, poolName) ? pools[poolName] : undefined;
+  const node = pool?.nodes.find(candidate => candidate.host_id === nodeHostId);
+  if (!pool || pool.observe_only || !node || resolveNodeSchedulingMode(pool, node) !== "draining_to_manual") {
+    return false;
+  }
+  const leasedNodes = await activeLaLeasedNodes(db, pool.owner);
+  if (leasedNodes.has(`${poolName}\0${nodeHostId}`)) return false;
+
+  const worker = await db.prepare("SELECT applied_rev FROM workers WHERE worker_id=?")
+    .bind(pool.owner).first<{applied_rev: number}>();
+  const appliedRev = worker?.applied_rev ?? 0;
+  if (appliedRev < latest.revision) {
+    const appliedCfg = appliedRev > 0
+      ? await db.prepare("SELECT config_json FROM pools_configs WHERE revision=?").bind(appliedRev).first<string>("config_json")
+      : null;
+    if (appliedCfg) {
+      const appliedPools = JSON.parse(appliedCfg) as Pools;
+      const appliedPool = Object.hasOwn(appliedPools, poolName) ? appliedPools[poolName] : undefined;
+      const appliedNode = appliedPool?.nodes.find(candidate => candidate.host_id === nodeHostId);
+      if (appliedPool && appliedNode && resolveNodeSchedulingMode(appliedPool, appliedNode) === "lite-actions") {
+        return false;
+      }
+    }
+  }
+  const {transitioned} = await completeNodeModeTransitions(context, [{
+    poolName, hostId: nodeHostId, from: "draining_to_manual", to: "manual",
+  }]);
+  return transitioned.some(item => item.poolName === poolName && item.hostId === nodeHostId);
+}
+
+/** Complete draining_to_qrun -> qrun and draining_to_manual -> manual once worker applied latest revision and leases drained. */
+export async function reconcileDrainingModes(
+  context: Context,
+  workerId: WorkerId,
+): Promise<{transitioned: Array<{poolName: string; hostId: string; mode: SchedulingMode}>; revision: number | null}> {
+  const empty = {transitioned: [], revision: null};
+  const db = context.env.DB;
+  const latest = await db.prepare("SELECT revision,config_json FROM pools_configs ORDER BY revision DESC LIMIT 1")
+    .first<{revision: number; config_json: string}>();
+  if (!latest) return empty;
+  const pools = JSON.parse(latest.config_json) as Pools;
+  const candidates: Array<{poolName: string; hostId: string; from: "draining_to_qrun" | "draining_to_manual"}> = [];
+  for (const [poolName, pool] of Object.entries(pools)) {
+    if (pool.owner !== workerId || pool.observe_only) continue;
+    for (const node of pool.nodes) {
+      const cur = resolveNodeSchedulingMode(pool, node);
+      if (cur === "draining_to_qrun" || cur === "draining_to_manual") {
+        candidates.push({poolName, hostId: node.host_id, from: cur});
+      }
+    }
+  }
+  if (!candidates.length) return empty;
+
+  const worker = await db.prepare(`
+    SELECT worker_id,health_ok,last_heartbeat_at,last_idle_probe_at,applied_rev,active_count,queued_count
+    FROM workers WHERE worker_id=?
+  `).bind(workerId).first<WorkerRow>();
+  if (!worker || offline(context.now, worker) || worker.applied_rev < latest.revision) return empty;
+
+  const leasedNodes = await activeLaLeasedNodes(db, workerId);
+  const needsHostRuntime = candidates.some(item => item.from === "draining_to_manual");
+  const hostRuntimeMap = new Map<string, {scheduling_mode: SchedulingMode | null; active_qrun_jobs: number | null}>();
+  if (needsHostRuntime) {
+    const rtRows = await db.prepare("SELECT pool_name,host_id,scheduling_mode,active_qrun_jobs FROM host_runtime_states")
+      .all<{pool_name: string; host_id: string; scheduling_mode: SchedulingMode | null; active_qrun_jobs: number | null}>();
+    for (const row of rtRows.results) {
+      hostRuntimeMap.set(`${row.pool_name}\0${row.host_id}`, {
+        scheduling_mode: row.scheduling_mode,
+        active_qrun_jobs: row.active_qrun_jobs,
+      });
+    }
+  }
+
+  const ready: NodeModeTransition[] = [];
+  for (const item of candidates) {
+    const key = `${item.poolName}\0${item.hostId}`;
+    if (leasedNodes.has(key)) continue;
+    if (item.from === "draining_to_qrun") {
+      ready.push({poolName: item.poolName, hostId: item.hostId, from: "draining_to_qrun", to: "qrun"});
+    } else {
+      const rt = hostRuntimeMap.get(key);
+      if (rt && rt.active_qrun_jobs === 0
+        && (rt.scheduling_mode === "draining_to_manual" || rt.scheduling_mode === "lite-actions")) {
+        ready.push({poolName: item.poolName, hostId: item.hostId, from: "draining_to_manual", to: "manual"});
+      }
+    }
+  }
   return ready.length ? completeNodeModeTransitions(context, ready) : empty;
 }

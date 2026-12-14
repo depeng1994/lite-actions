@@ -677,22 +677,45 @@ export function formatClusterOperationDetail(op) {
 }
 
 const SCHEDULING_MODE_META = {
-  qrun: { label: "qrun", tone: "blue", targetMode: "lite-actions", actionLabel: "切至 LA", draining: false },
-  "lite-actions": { label: "Lite Actions", tone: "teal", targetMode: "qrun", actionLabel: "切至 qrun", draining: false },
-  draining_to_la: { label: "排空→LA", tone: "amber", targetMode: "qrun", actionLabel: "取消切换", draining: true },
-  draining_to_qrun: { label: "排空→qrun", tone: "amber", targetMode: "lite-actions", actionLabel: "取消切换", draining: true },
+  qrun: { label: "qrun-next", tone: "blue", draining: false },
+  "lite-actions": { label: "Lite Actions", tone: "teal", draining: false },
+  manual: { label: "手工调度", tone: "gray", draining: false },
+  draining_to_la: { label: "排空→LA", tone: "amber", draining: true },
+  draining_to_qrun: { label: "排空→qrun", tone: "amber", draining: true },
+  draining_to_manual: { label: "排空→手工", tone: "amber", draining: true },
 };
 
+const SCHEDULING_MODE_TARGETS = [
+  { value: "qrun", label: "qrun-next" },
+  { value: "lite-actions", label: "Lite Actions" },
+  { value: "manual", label: "手工调度" },
+];
+
 export function formatSchedulingMode(mode, runtime = null, activeLaLeases = 0) {
-  const meta = SCHEDULING_MODE_META[mode] || SCHEDULING_MODE_META.qrun;
+  const effectiveMode = SCHEDULING_MODE_META[mode] ? mode : "qrun";
+  const meta = SCHEDULING_MODE_META[effectiveMode];
   const syncing = Boolean(runtime?.mode && mode && runtime.mode !== mode);
-  const detail = mode === "draining_to_la"
-    ? (runtime?.active_qrun_jobs != null ? `剩余 ${runtime.active_qrun_jobs} 个 qrun 任务` : "等待 qrun 任务结束")
-    : mode === "draining_to_qrun"
-      ? (activeLaLeases > 0 ? `剩余 ${activeLaLeases} 个 LA 租约` : "等待 Worker 确认排空")
-      : "";
+  let detail = "";
+  if (effectiveMode === "draining_to_la") {
+    detail = runtime?.active_qrun_jobs != null ? `剩余 ${runtime.active_qrun_jobs} 个 qrun 任务` : "等待 qrun 任务结束";
+  } else if (effectiveMode === "draining_to_qrun") {
+    detail = activeLaLeases > 0 ? `剩余 ${activeLaLeases} 个 LA 租约` : "等待 Worker 确认排空";
+  } else if (effectiveMode === "draining_to_manual") {
+    const parts = [];
+    if (runtime?.active_qrun_jobs > 0) parts.push(`剩余 ${runtime.active_qrun_jobs} 个 qrun 任务`);
+    if (activeLaLeases > 0) parts.push(`剩余 ${activeLaLeases} 个 LA 租约`);
+    detail = parts.length ? parts.join(" · ") : "等待现有任务排空";
+  }
   const summary = [detail, syncing ? "同步中…" : ""].filter(Boolean).join(" · ");
-  return { ...meta, summary };
+  const disabledTarget = effectiveMode === "draining_to_la"
+    ? "lite-actions"
+    : effectiveMode === "draining_to_qrun"
+      ? "qrun"
+      : effectiveMode === "draining_to_manual"
+        ? "manual"
+        : null;
+  const options = SCHEDULING_MODE_TARGETS.filter((opt) => opt.value !== disabledTarget);
+  return { ...meta, mode: effectiveMode, summary, options };
 }
 
 export function formatQrunOnlySummary(enabled, runtime) {
@@ -845,13 +868,26 @@ function ClusterRow({ target, status, nodes, config, canManage, open, showResour
           <ClusterControls target={target} state={status} config={config} open={open} withPause={false} />
         </div>
       : <div className="cluster-actions">
-          {schedulingModeInfo && <button
-            type="button"
-            className={`button small${schedulingModeInfo.draining ? " danger-subtle" : ""}`}
-            disabled={Boolean(config.pending)}
-            title="排空切换节点调度模式，不强杀在跑任务"
-            onClick={() => switchSchedulingMode?.(policyTarget, schedulingModeInfo.targetMode)}
-          >{schedulingModeInfo.actionLabel}</button>}
+          {schedulingModeInfo && <label className="scope-select" title="切换节点调度模式（qrun-next / Lite Actions / 手工调度），有在跑任务时自动排空">
+            <span className="sr-only">调度模式</span>
+            <select
+              aria-label="调度模式"
+              value={schedulingModeInfo.mode}
+              disabled={Boolean(config.pending)}
+              onChange={(event) => {
+                const nextMode = event.target.value;
+                if (nextMode && nextMode !== schedulingModeInfo.mode) {
+                  switchSchedulingMode?.(policyTarget, nextMode);
+                }
+              }}
+            >
+              {schedulingModeInfo.draining && <option value={schedulingModeInfo.mode} disabled>{schedulingModeInfo.label}</option>}
+              {schedulingModeInfo.options.map((opt) => (
+                <option key={opt.value} value={opt.value}>{schedulingModeInfo.draining ? `改切 ${opt.label}` : opt.label}</option>
+              ))}
+            </select>
+            <CaretDown size={12} weight="bold" />
+          </label>}
           <ClusterControls target={target} state={status} config={config} open={open} />
         </div>}</td>}
   </tr>;

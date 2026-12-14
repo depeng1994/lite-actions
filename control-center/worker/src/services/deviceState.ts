@@ -1,7 +1,9 @@
 import type {SqlStore} from "../storage/sqlStore";
 import type {DeviceCardOccupant, DeviceCardState, DeviceGroup, DeviceHealth, OccupancyOccupant, QrunPolicy, SchedulingMode, WorkerId, WorkerStatus} from "../types/api";
 
-export const SCHEDULING_MODES: readonly SchedulingMode[] = ["qrun", "draining_to_la", "lite-actions", "draining_to_qrun"];
+export const SCHEDULING_MODES: readonly SchedulingMode[] = [
+  "qrun", "draining_to_la", "lite-actions", "draining_to_qrun", "manual", "draining_to_manual",
+];
 
 export interface WorkerRow {
   worker_id: WorkerId;
@@ -212,7 +214,8 @@ export function projectDevice(now: number, input: {
   if (group.paused) scopes.push("device_group");
 
   const schedulingMode = resolveNodeSchedulingMode(pool, node);
-  if (pool.observe_only || schedulingMode === "qrun" || schedulingMode === "draining_to_la") {
+  if (pool.observe_only || schedulingMode === "qrun" || schedulingMode === "draining_to_la"
+    || schedulingMode === "manual" || schedulingMode === "draining_to_manual") {
     const lastOnline = observation?.last_online_at ?? null;
     const stale = lastOnline != null && now - lastOnline > 90;
     const freshProbe = (observation?.probe_at ?? 0) > 0 && now - (observation?.probe_at ?? 0) <= 180;

@@ -219,13 +219,13 @@
       }
     ]
   },
-  "a5_400g_blue": {
+  "a5-share-blue": {
     "type": "ascend-a5",
     "owner": "blue",
     "enabled": false,
     "visibility": "authenticated",
     "process_indexing": "card",
-    "scheduling_mode": "qrun",
+    "scheduling_mode": "lite-actions",
     "qrun_policy": {
       "day_timeout_min": 30,
       "night_timeout_min": 120,
@@ -244,7 +244,7 @@
       "XDG_CACHE_HOME": "/local_cache/xdg",
       "PYTHONPYCACHEPREFIX": "/local_cache/pycache"
     },
-    "notes": "A5 400G cluster (a5-271..a5-286, 10.200.0.(7+4N) over bond0). Nodes start in qrun mode and switch per node via scheduling mode draining.",
+    "notes": "A5 400G Share pool (a5-share-blue; schedules Lite Actions only — never qrun). All 16 servers (a5-271..a5-286, 10.200.0.(7+4N) over bond0) are observed in Control Center and support per-node switching among qrun / lite-actions / manual. Initial cutover: a5-280 and a5-283 in lite-actions; other 14 servers in qrun.",
     "nodes": [
       {
         "host_id": "123.60.114.238:10271",
@@ -253,6 +253,7 @@
         "node_ip": "10.200.0.11",
         "network_interface": "bond0",
         "occupancy_policy": "wait",
+        "scheduling_mode": "qrun",
         "assets_group": "209",
         "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
         "allocation_groups": [
@@ -270,6 +271,7 @@
         "node_ip": "10.200.0.15",
         "network_interface": "bond0",
         "occupancy_policy": "wait",
+        "scheduling_mode": "qrun",
         "assets_group": "209",
         "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
         "allocation_groups": [
@@ -287,6 +289,7 @@
         "node_ip": "10.200.0.19",
         "network_interface": "bond0",
         "occupancy_policy": "wait",
+        "scheduling_mode": "qrun",
         "assets_group": "209",
         "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
         "allocation_groups": [
@@ -303,6 +306,7 @@
         "node_ip": "10.200.0.23",
         "network_interface": "bond0",
         "occupancy_policy": "wait",
+        "scheduling_mode": "qrun",
         "assets_group": "209",
         "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
         "allocation_groups": [
@@ -320,6 +324,7 @@
         "node_ip": "10.200.0.27",
         "network_interface": "bond0",
         "occupancy_policy": "wait",
+        "scheduling_mode": "qrun",
         "assets_group": "209",
         "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
         "allocation_groups": [
@@ -336,6 +341,7 @@
         "node_ip": "10.200.0.31",
         "network_interface": "bond0",
         "occupancy_policy": "wait",
+        "scheduling_mode": "qrun",
         "assets_group": "209",
         "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
         "allocation_groups": [
@@ -352,6 +358,7 @@
         "node_ip": "10.200.0.35",
         "network_interface": "bond0",
         "occupancy_policy": "wait",
+        "scheduling_mode": "qrun",
         "assets_group": "209",
         "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
         "allocation_groups": [
@@ -369,6 +376,7 @@
         "node_ip": "10.200.0.39",
         "network_interface": "bond0",
         "occupancy_policy": "wait",
+        "scheduling_mode": "qrun",
         "assets_group": "209",
         "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
         "allocation_groups": [
@@ -386,6 +394,7 @@
         "node_ip": "10.200.0.43",
         "network_interface": "bond0",
         "occupancy_policy": "wait",
+        "scheduling_mode": "qrun",
         "assets_group": "211",
         "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
         "allocation_groups": [
@@ -402,6 +411,7 @@
         "node_ip": "10.200.0.47",
         "network_interface": "bond0",
         "occupancy_policy": "wait",
+        "scheduling_mode": "lite-actions",
         "assets_group": "211",
         "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
         "allocation_groups": [
@@ -418,6 +428,7 @@
         "node_ip": "10.200.0.51",
         "network_interface": "bond0",
         "occupancy_policy": "wait",
+        "scheduling_mode": "qrun",
         "assets_group": "211",
         "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
         "allocation_groups": [
@@ -435,6 +446,7 @@
         "node_ip": "10.200.0.55",
         "network_interface": "bond0",
         "occupancy_policy": "wait",
+        "scheduling_mode": "qrun",
         "assets_group": "211",
         "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
         "allocation_groups": [
@@ -452,6 +464,7 @@
         "node_ip": "10.200.0.59",
         "network_interface": "bond0",
         "occupancy_policy": "wait",
+        "scheduling_mode": "lite-actions",
         "assets_group": "211",
         "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
         "allocation_groups": [
@@ -468,6 +481,7 @@
         "node_ip": "10.200.0.63",
         "network_interface": "bond0",
         "occupancy_policy": "wait",
+        "scheduling_mode": "qrun",
         "assets_group": "211",
         "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
         "allocation_groups": [
@@ -485,6 +499,7 @@
         "node_ip": "10.200.0.67",
         "network_interface": "bond0",
         "occupancy_policy": "wait",
+        "scheduling_mode": "qrun",
         "assets_group": "211",
         "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
         "allocation_groups": [
@@ -502,6 +517,7 @@
         "node_ip": "10.200.0.71",
         "network_interface": "bond0",
         "occupancy_policy": "wait",
+        "scheduling_mode": "qrun",
         "assets_group": "211",
         "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
         "allocation_groups": [

@@ -37,7 +37,14 @@ _RESERVED_RUNTIME_ENV_KEYS = CLI_FORBIDDEN_ENV_KEYS | frozenset(
         "NODE_RANK",
     }
 )
-SCHEDULING_MODES = ("qrun", "draining_to_la", "lite-actions", "draining_to_qrun")
+SCHEDULING_MODES = (
+    "qrun",
+    "draining_to_la",
+    "lite-actions",
+    "draining_to_qrun",
+    "manual",
+    "draining_to_manual",
+)
 # Runs as the user of the container. A directory that does not exist yet counts as writable
 # when its nearest existing ancestor can create it.
 WRITABLE_CHECK = """import os, sys

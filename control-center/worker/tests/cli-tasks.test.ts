@@ -16,7 +16,7 @@ let envConfig: Env;
 let adminCookie: string;
 
 const DEFAULT_POOLS_CONFIG = {
-  a5_400g_blue: {type: "ascend-a5", owner: "blue", enabled: true, process_indexing: "card", nodes: []},
+  "a5-share-blue": {type: "ascend-a5", owner: "blue", enabled: true, process_indexing: "card", nodes: []},
   a5_400g_yellow: {type: "ascend-a5", owner: "yellow", enabled: true, process_indexing: "card", nodes: []},
 };
 
@@ -25,7 +25,7 @@ function makePayload(overrides: Record<string, unknown> = {}) {
     task_id: "20261211-093015-a00888888",
     version_id: "7c1e9a0b42d3",
     task_name: "base-accuracy",
-    pool: "a5_400g_blue",
+    pool: "a5-share-blue",
     nnodes: 2,
     ngpus_per_node: 8,
     timeout_minute: 30,
@@ -222,7 +222,7 @@ test("E15 admin move-up swaps adjacent queued tasks and returns NOOP at queue he
   const noop = await request("/admin/tasks/t-ord-3/move-up", {method: "POST", cookie: adminCookie, now: BASE_NOW + 12}, envConfig);
   expect(await noop.json()).toMatchObject({ok: true, status: "NOOP", from_pos: 1, to_pos: 1});
 
-  const {tasks} = await (await request("/public/tasks?pool=a5_400g_blue", {}, envConfig)).json<{tasks: CliTaskView[]}>();
+  const {tasks} = await (await request("/public/tasks?pool=a5-share-blue", {}, envConfig)).json<{tasks: CliTaskView[]}>();
   expect(tasks.map(t => t.task_id)).toEqual(["t-ord-3", "t-ord-1", "t-ord-2"]);
 });
 

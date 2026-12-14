@@ -1,5 +1,5 @@
 import {body, type Router, HttpError} from "../router";
-import {reconcileDrainingToQrun} from "../services/cluster";
+import {reconcileDrainingModes} from "../services/cluster";
 import {deregisterTestWorker, ingestEvents, ingestSnapshot} from "../services/ingest";
 import {
   array, integer, isTestWorkerId, member, nullableInt, nullableString, object, POOL, REPO, RUN_ID,
@@ -36,7 +36,7 @@ export function workerRoutes(router: Router) {
       now, input.idle_ts == null ? null : Math.min(now, integer(input.idle_ts, "last idle probe")),
       input.probe_ts == null ? null : Math.min(now, integer(input.probe_ts, "last visibility probe")),
       integer(input.eu ?? 0, "egress used"), now).first<{need_snapshot: number; pending_commands: number; latest_revision: number}>();
-    const {transitioned, revision} = await reconcileDrainingToQrun(context, context.workerId!);
+    const {transitioned, revision} = await reconcileDrainingModes(context, context.workerId!);
     if (transitioned.length && stats && revision !== null) {
       stats.pending_commands += 1;
       stats.latest_revision = revision;

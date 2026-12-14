@@ -69,7 +69,8 @@ export interface DeviceCardState {
   state: "idle" | "busy";
   occupants: DeviceCardOccupant[];
 }
-export type SchedulingMode = "qrun" | "draining_to_la" | "lite-actions" | "draining_to_qrun";
+export type TargetSchedulingMode = "qrun" | "lite-actions" | "manual";
+export type SchedulingMode = TargetSchedulingMode | "draining_to_la" | "draining_to_qrun" | "draining_to_manual";
 export interface QrunPolicy {
   day_timeout_min: number;
   night_timeout_min: number;
@@ -222,7 +223,7 @@ export type ClusterOperation =
   | { op: "SET_OCCUPANCY_POLICY"; pool: string; host_id: string; occupancy_policy?: "wait" | "preempt"; value?: unknown }
   | { op: "SET_QRUN_POLICY"; scope: "pool" | "node"; pool: string; host_id?: string; qrun_policy?: QrunPolicy; value?: unknown }
   | { op: "SET_QRUN_ONLY"; scope: "pool" | "node"; pool: string; host_id?: string; qrun_only?: boolean; clear_node_overrides?: boolean; value?: unknown }
-  | { op: "SET_SCHEDULING_MODE"; scope?: "node"; pool: string; host_id: string; mode: "qrun" | "lite-actions" };
+  | { op: "SET_SCHEDULING_MODE"; scope?: "node"; pool: string; host_id: string; mode: TargetSchedulingMode };
 export interface ClusterPreview {
   base_revision: number;
   preview_hash: string;

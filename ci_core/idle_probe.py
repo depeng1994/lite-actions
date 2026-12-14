@@ -59,7 +59,7 @@ def observe(worker, pools, records, *, execute=run, extra_leased=None):
         ):
             continue
         for node in pool["nodes"]:
-            if node_scheduling_mode(pool, node) == "qrun":
+            if node_scheduling_mode(pool, node) in {"qrun", "manual"}:
                 continue
             host = node["host_id"]
             available = []
@@ -135,7 +135,7 @@ def observe_health(
         if pool.get("owner") != worker or pool.get("observe_only"):
             continue
         for node in pool["nodes"]:
-            if node_scheduling_mode(pool, node) == "qrun":
+            if node_scheduling_mode(pool, node) in {"qrun", "manual"}:
                 continue
             host = node["host_id"]
             groups = [group["devices"] for group in node.get("allocation_groups", [])]

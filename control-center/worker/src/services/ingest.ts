@@ -2,7 +2,7 @@ import {logicalModel} from "../modelMap";
 import {type Context, HttpError} from "../router";
 import type {SqlStatement, SqlStore} from "../storage/sqlStore";
 import type {DeviceCardOccupant, DeviceCardState, OccupancyOccupant, SchedulingMode, WorkerId} from "../types/api";
-import {completeNodeModeTransitions, validateQrunPolicy} from "./cluster";
+import {completeNodeModeTransitions, tryCompleteDrainingToManual, validateQrunPolicy} from "./cluster";
 import {hostRuntimeEnabled, loadLatestPools, type Pools, resolveNodeSchedulingMode, SCHEDULING_MODES} from "./deviceState";
 import {taskIdentity} from "../utils/taskIdentity";
 import {
@@ -1073,6 +1073,11 @@ export async function ingestHostHeartbeat(context: Context, input: Input) {
     }]);
     if (transitioned.some(item => item.poolName === poolName && item.hostId === nodeHostId)) {
       mode = "lite-actions";
+    }
+  } else if (!poolObj.observe_only && mode === "draining_to_manual" && activeQrunJobs === 0
+    && reportedMode === "draining_to_manual") {
+    if (await tryCompleteDrainingToManual(context, poolName, nodeHostId)) {
+      mode = "manual";
     }
   }
   const effectiveQrunOnly = poolObj.observe_only

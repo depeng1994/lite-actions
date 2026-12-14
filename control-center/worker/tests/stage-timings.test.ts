@@ -12,7 +12,7 @@ const DIGEST = "sha256:ade25af20123456789abcdef0123456789abcdef0123456789abcdef0
 let envConfig: Env;
 
 const POOLS_CONFIG = {
-  a5_400g_blue: {type: "ascend-a5", owner: "blue", enabled: true, process_indexing: "card", nodes: []},
+  "a5-share-blue": {type: "ascend-a5", owner: "blue", enabled: true, process_indexing: "card", nodes: []},
 };
 
 function makeTaskPayload(overrides: Record<string, unknown> = {}) {
@@ -20,7 +20,7 @@ function makeTaskPayload(overrides: Record<string, unknown> = {}) {
     task_id: "20261211-100000-u1",
     version_id: "a1b2c3d4e5f6",
     task_name: "bench-kimi",
-    pool: "a5_400g_blue",
+    pool: "a5-share-blue",
     nnodes: 1,
     ngpus_per_node: 8,
     timeout_minute: 30,
@@ -84,7 +84,7 @@ test("public task-timings aggregates 4-stage p50/p95/SLA and excludes missing st
     now: BASE_NOW + 200,
   }, envConfig)).status).toBe(400);
 
-  const summary = await (await request("/public/task-timings?pool=a5_400g_blue&limit=50", {}, envConfig)).json<TaskTimingsSummary>();
+  const summary = await (await request("/public/task-timings?pool=a5-share-blue&limit=50", {}, envConfig)).json<TaskTimingsSummary>();
   expect(summary.sample_tasks).toBe(3);
   expect(summary.stages.submit_ms).toMatchObject({count: 3, p50: 10000, p95: 19000, sla_pass: false});
   // Queued task without stage_a/b/c is excluded from those stage counts.

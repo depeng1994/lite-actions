@@ -4,9 +4,10 @@ import copy
 import hashlib
 import json
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from ci_core import idle_probe, pools_sync, scheduler
+from ci_core import config as ci_config, idle_probe, pools_sync, scheduler
 
 HOST_A = "123.60.114.238:10281"
 DEVICES = [0, 1, 2, 3, 4, 5, 6, 7]
@@ -42,15 +43,19 @@ def _pools(mode: str) -> dict:
 class SchedulingModeDrainingST(unittest.TestCase):
     def test_only_lite_actions_mode_is_schedulable_and_qrun_skips_idle_probe(self):
         case = {"pool": "a5_cluster", "resources": {"nodes": 1, "devices_per_node": 8}}
-        for mode, expected in (
-            ("qrun", 0),
-            ("draining_to_la", 0),
-            ("lite-actions", 1),
-            ("draining_to_qrun", 0),
+        for mode, expected_candidates, expected_probed in (
+            ("qrun", 0, False),
+            ("draining_to_la", 0, True),
+            ("lite-actions", 1, True),
+            ("draining_to_qrun", 0, True),
+            ("manual", 0, False),
+            ("draining_to_manual", 0, True),
         ):
             with self.subTest(mode=mode):
                 pools = _pools(mode)
-                self.assertEqual(len(scheduler.candidates(case, pools)), expected)
+                self.assertEqual(
+                    len(scheduler.candidates(case, pools)), expected_candidates
+                )
                 probed = []
                 idle_probe.observe(
                     "blue",
@@ -58,7 +63,28 @@ class SchedulingModeDrainingST(unittest.TestCase):
                     {},
                     execute=lambda *a, **kw: probed.append(a),
                 )
-                self.assertEqual(bool(probed), mode != "qrun")
+                self.assertEqual(bool(probed), expected_probed)
+
+    def test_a5_share_blue_pool_config_initial_cutover(self):
+        root = Path(__file__).resolve().parents[1]
+        _, pools = ci_config.load(root, "blue")
+        self.assertNotIn("a5_400g_blue", pools)
+        self.assertIn("a5-share-blue", pools)
+        pool = pools["a5-share-blue"]
+        self.assertEqual(pool["scheduling_mode"], "lite-actions")
+        modes = {
+            node["ssh"]: ci_config.node_scheduling_mode(pool, node)
+            for node in pool["nodes"]
+        }
+        self.assertEqual(len(modes), 16)
+        self.assertEqual(
+            {ssh for ssh, m in modes.items() if m == "lite-actions"},
+            {"a5-280", "a5-283"},
+        )
+        self.assertEqual(
+            len([ssh for ssh, m in modes.items() if m == "qrun"]),
+            14,
+        )
 
     def test_entering_lite_actions_triggers_preflight_probe_once(self):
         old_pools = _pools("draining_to_la")

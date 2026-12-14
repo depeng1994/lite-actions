@@ -496,7 +496,7 @@ export function App() {
         extraOp?.op === "SET_QRUN_ONLY"
           ? `qrun only 已${extraOp.qrun_only ? "开始" : "暂停"}（r${sync.revision}）`
           : extraOp?.op === "SET_SCHEDULING_MODE"
-            ? `已发起调度模式切换至 ${extraOp.mode === "lite-actions" ? "Lite Actions" : "qrun"}（r${sync.revision}）`
+            ? `已发起调度模式切换至 ${({ "lite-actions": "Lite Actions", manual: "手工调度", qrun: "qrun-next" }[extraOp.mode] || extraOp.mode)}（r${sync.revision}）`
             : extraOp?.op === "SET_QRUN_POLICY"
               ? `超时策略 r${sync.revision} 已发布`
               : `配置 r${sync.revision} 已提交，等待 Worker 应用`,
@@ -605,7 +605,7 @@ export function App() {
 
   const switchSchedulingMode = (target, nextMode) => publishConfig(
     target,
-    nextMode === "lite-actions" ? "切换至 Lite Actions" : "切换至 qrun",
+    `切换至 ${({ "lite-actions": "Lite Actions", manual: "手工调度", qrun: "qrun-next" }[nextMode] || nextMode)}`,
     { operation: { op: "SET_SCHEDULING_MODE", scope: "node", pool: target.pool, host_id: target.node, mode: nextMode } },
   );
 
