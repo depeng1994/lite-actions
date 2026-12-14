@@ -298,8 +298,9 @@ def validate_cli_payload(cli, *, nodes, ngpu, timeout_seconds, run=None):
         "env",
         "timeout_minute",
         "version_id",
+        "user",
     }
-    optional = {"task_id", "user", "submit_ms"}
+    optional = {"task_id", "submit_ms"}
     if not required <= set(cli) or set(cli) - required - optional:
         raise ValueError("invalid cli payload fields")
     image_ref = cli["image_ref"]
@@ -370,6 +371,9 @@ def validate_cli_payload(cli, *, nodes, ngpu, timeout_seconds, run=None):
             rank: validate_env_map(values, context="cli node env")
             for rank, values in nodes_env.items()
         }
+    user = cli["user"]
+    if not isinstance(user, str) or not CLI_USER.fullmatch(user):
+        raise ValueError("invalid cli user")
     result = {
         "image_ref": image_ref,
         "gitea_repo": gitea_repo,
@@ -381,15 +385,15 @@ def validate_cli_payload(cli, *, nodes, ngpu, timeout_seconds, run=None):
         "env": clean_env,
         "timeout_minute": timeout_minute,
         "version_id": version_id,
+        "user": user,
     }
-    for field, pattern in (("task_id", CLI_TASK_ID), ("user", CLI_USER)):
-        if field in cli:
-            value = cli[field]
-            if not isinstance(value, str) or not pattern.fullmatch(value):
-                raise ValueError(f"invalid cli {field}")
-            if field == "task_id" and run is not None and value != str(run["id"]):
-                raise ValueError("cli task_id mismatch")
-            result[field] = value
+    if "task_id" in cli:
+        task_id = cli["task_id"]
+        if not isinstance(task_id, str) or not CLI_TASK_ID.fullmatch(task_id):
+            raise ValueError("invalid cli task_id")
+        if run is not None and task_id != str(run["id"]):
+            raise ValueError("cli task_id mismatch")
+        result["task_id"] = task_id
     if "submit_ms" in cli:
         submit_ms = cli["submit_ms"]
         if type(submit_ms) not in (int, float) or not 0 <= submit_ms <= 3600000:

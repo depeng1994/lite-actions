@@ -280,6 +280,7 @@ function formatTaskRow(
   queuePositions: Map<string, number>,
   userRunningCounts: Map<string, number>,
   poolOwners: Map<string, WorkerId>,
+  context: Context,
   options: {publicView?: boolean} = {},
 ): CliTaskView {
   const queuePos = row.status === "queued" ? (queuePositions.get(row.task_id) ?? null) : null;
@@ -315,7 +316,9 @@ function formatTaskRow(
     started_at: row.started_at ?? null,
     finished_at: row.finished_at ?? null,
   };
-  if (!options.publicView) {
+  const canReadSecrets = !options.publicView
+    && (Boolean(context.principal) || Boolean(context.workerId) || context.taskUserId === row.user_id);
+  if (canReadSecrets) {
     view.commands = safeParseJson<Record<string, string>>(row.commands_json, {});
     view.env = safeParseJson<Record<string, unknown>>(row.env_json, {});
   }
@@ -325,6 +328,7 @@ function formatTaskRow(
 async function formatSingleTask(
   db: SqlStore,
   row: CliTaskRow,
+  context: Context,
   options: {publicView?: boolean} = {},
 ): Promise<CliTaskView> {
   const [queuePositions, userRunningCounts, poolOwners] = await Promise.all([
@@ -332,7 +336,7 @@ async function formatSingleTask(
     loadUserRunningCounts(db),
     loadPoolOwners(db),
   ]);
-  return formatTaskRow(row, queuePositions, userRunningCounts, poolOwners, options);
+  return formatTaskRow(row, queuePositions, userRunningCounts, poolOwners, context, options);
 }
 
 async function insertQueuedCliTask(
@@ -423,7 +427,7 @@ export async function submitCliTask(context: Context, input: Record<string, unkn
     imageRef, imageDigest, giteaRepo, gitRef, gitCommit,
     commandsJson, envJson, assetsGroup, stageTimingsJson,
   }, context.now);
-  return {created, task: await formatSingleTask(db, row)};
+  return {created, task: await formatSingleTask(db, row, context)};
 }
 
 export async function listCliTasks(context: Context, options: {publicView?: boolean; defaultStatus?: string | null} = {}) {
@@ -480,7 +484,7 @@ export async function listCliTasks(context: Context, options: {publicView?: bool
     loadUserRunningCounts(db),
   ]);
 
-  const tasks = rows.map(row => formatTaskRow(row, queuePositions, userRunningCounts, poolOwners, {publicView: options.publicView}));
+  const tasks = rows.map(row => formatTaskRow(row, queuePositions, userRunningCounts, poolOwners, context, {publicView: options.publicView}));
   return {tasks, now: context.now};
 }
 
@@ -493,7 +497,7 @@ export async function getCliTask(context: Context, taskId: string, options: {pub
   ]);
   if (!row) throw new HttpError(404, "TASK_NOT_FOUND");
   assertWorkerPoolOwnership(context, row.pool, poolOwners);
-  return formatSingleTask(db, row, options);
+  return formatSingleTask(db, row, context, options);
 }
 
 export async function cancelCliTask(context: Context, taskId: string) {
@@ -547,6 +551,9 @@ export async function resubmitCliTask(context: Context, idOrVersion: string, inp
 
   const isAdmin = Boolean(context.principal);
   const userId = isAdmin && !context.hostAuthorized ? source.user_id : requireHeaderUserId(context, input);
+  if (!isAdmin && source.user_id !== userId) {
+    throw new HttpError(403, "FORBIDDEN", "Only the task owner or an admin can resubmit this task");
+  }
 
   const explicitTaskId = input.task_id !== undefined && input.task_id !== null
     ? string(input.task_id, "task_id", 128, RUN_ID)
@@ -588,7 +595,7 @@ export async function resubmitCliTask(context: Context, idOrVersion: string, inp
       summary: {source_task_id: source.task_id, version_id: source.version_id, user_id: userId, pool},
     })).run();
   }
-  return {created, source_task_id: source.task_id, task: await formatSingleTask(db, row)};
+  return {created, source_task_id: source.task_id, task: await formatSingleTask(db, row, context)};
 }
 
 export async function moveCliTaskUp(context: Context, taskId: string) {
@@ -617,15 +624,18 @@ export async function moveCliTaskUp(context: Context, taskId: string) {
   }
 
   const predecessor = queued[index - 1];
+  const matchPair = "status = 'queued' AND ((task_id = ? AND queue_priority = ?) OR (task_id = ? AND queue_priority = ?))";
   const updateResult = await db.prepare(`
     UPDATE cli_tasks
     SET queue_priority = CASE task_id WHEN ? THEN ? WHEN ? THEN ? END, updated_at = ?
-    WHERE status = 'queued'
-      AND ((task_id = ? AND queue_priority = ?) OR (task_id = ? AND queue_priority = ?))
+    WHERE ${matchPair}
+      AND (SELECT COUNT(*) FROM cli_tasks WHERE ${matchPair}) = 2
   `).bind(
     task.task_id, predecessor.queue_priority,
     predecessor.task_id, task.queue_priority,
     context.now,
+    task.task_id, task.queue_priority,
+    predecessor.task_id, predecessor.queue_priority,
     task.task_id, task.queue_priority,
     predecessor.task_id, predecessor.queue_priority,
   ).run();

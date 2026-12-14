@@ -1,5 +1,7 @@
 import {beforeAll, beforeEach, expect, test} from "vitest";
-import type {Env} from "../src/router";
+import type {Context, Env} from "../src/router";
+import {moveCliTaskUp} from "../src/services/tasks";
+import type {SqlStore} from "../src/storage/sqlStore";
 import type {CliTaskView} from "../src/types/api";
 import {hmac, sha256} from "../src/utils/crypto";
 import {bindings, db, migrate, request, sessionCookie, signIn} from "./db";
@@ -244,9 +246,24 @@ test("E21 resubmit by task_id and version_id reuses immutable image_ref and git_
   }, envConfig);
   expect(byVersion.status).toBe(201);
   expect((await byVersion.json<CliTaskView>()).version_id).toBe("deadbeef1234");
+
+  // Non-owner cannot resubmit another user's task by task_id or version_id.
+  expect((await request("/tasks/t-orig-1/resubmit", {
+    headers: hostHeaders("bob"), data: {}, now: BASE_NOW + 25,
+  }, envConfig)).status).toBe(403);
+  expect((await request("/tasks/deadbeef1234/resubmit", {
+    headers: hostHeaders("bob"), data: {}, now: BASE_NOW + 26,
+  }, envConfig)).status).toBe(403);
+
+  // Admin can resubmit on behalf of the original owner.
+  const adminResub = await request("/tasks/t-orig-1/resubmit", {
+    cookie: adminCookie, data: {task_id: "t-admin-resub-1"}, now: BASE_NOW + 30,
+  }, envConfig);
+  expect(adminResub.status).toBe(201);
+  expect(await adminResub.json<CliTaskView>()).toMatchObject({task_id: "t-admin-resub-1", user_id: "alice"});
 });
 
-test("enforces worker pool ownership isolation and masks commands/env on public view", async () => {
+test("enforces worker pool ownership isolation and masks commands/env across users", async () => {
   expect((await request("/tasks", {
     headers: hostHeaders("alice"),
     data: makePayload({task_id: "t-yellow-1", pool: "a5_400g_yellow"}),
@@ -266,4 +283,79 @@ test("enforces worker pool ownership isolation and masks commands/env on public 
   expect(pubList.tasks).toHaveLength(1);
   expect(pubList.tasks[0].commands).toBeUndefined();
   expect(pubList.tasks[0].env).toBeUndefined();
+
+  // Cross-user host-proxy reads (and headerless host reads) must mask commands/env.
+  const bobGet = await (await request("/tasks/t-yellow-1", {headers: hostHeaders("bob")}, envConfig)).json<CliTaskView>();
+  expect(bobGet.commands).toBeUndefined();
+  expect(bobGet.env).toBeUndefined();
+  const bobList = await (await request("/tasks", {headers: hostHeaders("bob")}, envConfig)).json<{tasks: CliTaskView[]}>();
+  expect(bobList.tasks[0].commands).toBeUndefined();
+  expect(bobList.tasks[0].env).toBeUndefined();
+  const anonHost = await (await request("/tasks/t-yellow-1", {headers: hostHeaders()}, envConfig)).json<CliTaskView>();
+  expect(anonHost.commands).toBeUndefined();
+  expect(anonHost.env).toBeUndefined();
+
+  // Owner, admin, and owning worker receive commands/env.
+  const aliceGet = await (await request("/tasks/t-yellow-1", {headers: hostHeaders("alice")}, envConfig)).json<CliTaskView>();
+  expect(aliceGet.commands).toBeDefined();
+  expect(aliceGet.env).toBeDefined();
+  const adminGet = await (await request("/tasks/t-yellow-1", {cookie: adminCookie}, envConfig)).json<CliTaskView>();
+  expect(adminGet.commands).toBeDefined();
+  expect(adminGet.env).toBeDefined();
+  const workerGet = await (await request("/worker/tasks/t-yellow-1", {headers: workerHeaders("yellow")}, envConfig)).json<CliTaskView>();
+  expect(workerGet.commands).toBeDefined();
+  expect(workerGet.env).toBeDefined();
+});
+
+test("moveCliTaskUp conflict leaves zero partial writes and no duplicate queue_priority", async () => {
+  for (let i = 1; i <= 3; i += 1) {
+    expect((await request("/tasks", {
+      headers: hostHeaders("alice"),
+      data: makePayload({task_id: `t-race-${i}`}),
+      now: BASE_NOW + i,
+    }, envConfig)).status).toBe(201);
+  }
+  let raceInjected = false;
+  const racingDb: SqlStore = {
+    prepare(query: string) {
+      const stmt = db.prepare(query);
+      if (!query.includes("UPDATE cli_tasks") || raceInjected) return stmt;
+      return {
+        bind(...values: unknown[]) {
+          const bound = stmt.bind(...values);
+          return {
+            ...bound,
+            async run() {
+              raceInjected = true;
+              // Simulate predecessor claimed concurrently between SELECT and UPDATE.
+              await db.prepare("UPDATE cli_tasks SET status='staging' WHERE task_id='t-race-2'").run();
+              return bound.run();
+            },
+          };
+        },
+        first: stmt.first.bind(stmt),
+        all: stmt.all.bind(stmt),
+        run: stmt.run.bind(stmt),
+      };
+    },
+    batch: db.batch.bind(db),
+    dbSizeBytes: db.dbSizeBytes.bind(db),
+  };
+  const ctx = {
+    env: {...envConfig, DB: racingDb},
+    now: BASE_NOW + 100,
+    principal: {username: "super", role: "super"},
+    request: new Request("https://control.test/api/v1/admin/tasks/t-race-3/move-up", {method: "POST"}),
+    url: new URL("https://control.test/api/v1/admin/tasks/t-race-3/move-up"),
+    params: {id: "t-race-3"},
+  } as unknown as Context;
+
+  await expect(moveCliTaskUp(ctx, "t-race-3")).rejects.toMatchObject({status: 409, code: "TASK_STATE_CONFLICT"});
+  const rows = (await db.prepare("SELECT task_id, status, queue_priority FROM cli_tasks ORDER BY task_id")
+    .all<{task_id: string; status: string; queue_priority: number}>()).results;
+  expect(rows).toEqual([
+    {task_id: "t-race-1", status: "queued", queue_priority: 1},
+    {task_id: "t-race-2", status: "staging", queue_priority: 2},
+    {task_id: "t-race-3", status: "queued", queue_priority: 3},
+  ]);
 });

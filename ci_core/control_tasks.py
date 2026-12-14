@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from ci_core.contract import (
     CLI_PROVIDER,
     CLI_TASK_ID,
+    CLI_USER,
     SHA40,
     digest,
     is_valid_cli_repo,
@@ -82,6 +83,7 @@ class ControlCenterTaskClient(ControlTransport):
         gitea_repo = task.get("gitea_repo")
         git_commit = task.get("git_commit")
         git_ref = task.get("git_ref")
+        user_id = task.get("user_id")
         if (
             not isinstance(task_id, str)
             or not CLI_TASK_ID.fullmatch(task_id)
@@ -90,6 +92,8 @@ class ControlCenterTaskClient(ControlTransport):
             or not SHA40.fullmatch(git_commit)
             or not isinstance(git_ref, str)
             or not git_ref.startswith("refs/runs/")
+            or not isinstance(user_id, str)
+            or not CLI_USER.fullmatch(user_id)
         ):
             return None
         try:
@@ -97,7 +101,6 @@ class ControlCenterTaskClient(ControlTransport):
         except (ValueError, TypeError, OverflowError):
             return None
         task_name = task.get("task_name") or task_id
-        user_id = task.get("user_id")
         return {
             "_ci_provider": CLI_PROVIDER,
             "_ci_repo": gitea_repo,
@@ -106,7 +109,7 @@ class ControlCenterTaskClient(ControlTransport):
             "run_attempt": 1,
             "head_sha": git_commit,
             "head_branch": git_ref,
-            "actor": {"login": user_id} if isinstance(user_id, str) and user_id else {},
+            "actor": {"login": user_id},
             "path": CLI_PROVIDER,
             "name": f"lite-ci-cli-{_safe_workflow_suffix(task_name, task_id)}",
             "display_title": _safe_label(task_name, task_id),
@@ -150,9 +153,8 @@ class ControlCenterTaskClient(ControlTransport):
             "timeout_minute": task.get("timeout_minute"),
             "version_id": task.get("version_id"),
             "task_id": str(run["id"]),
+            "user": task.get("user_id"),
         }
-        if task.get("user_id") is not None:
-            cli["user"] = task["user_id"]
         stage_timings = task.get("stage_timings")
         if (
             isinstance(stage_timings, dict)

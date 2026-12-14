@@ -14,6 +14,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from ci_core.contract import validate_cli_payload
 from ci_core.control_tasks import ControlCenterTaskClient
 from ci_core.egress_policy import Egress
 from ci_core.gitcode import MultiPlatformClient
@@ -304,22 +305,24 @@ class CliTaskDispatchST(unittest.TestCase):
             )
             task = _sample_cli_task(submit_ms=520)
             server = FakeControlServer([task])
-            run_envs: dict[int, dict] = {}
+            prepare_payloads: dict[int, dict] = {}
+            run_payloads: dict[int, dict] = {}
             result_dir = f"/mnt/share/results/a00888888/{task['task_id']}/"
 
             def fake_run(host, script, timeout=90, check=True, stdin=None):
                 action, payload = _parse_agent_cmd(script)
                 if action == "prepare":
+                    prepare_payloads[payload["rank"]] = payload
                     return _ssh_json({"stage_a_ms": 1400})
                 if action == "run":
-                    run_envs[payload["rank"]] = payload["env"]
+                    run_payloads[payload["rank"]] = payload
                     return _ssh_json({"stage_b_ms": 4800})
                 if action == "finalize":
                     return _ssh_json(
                         {
                             "lease_released": True,
                             "stage_c_ms": 900,
-                            "result_dir": result_dir,
+                            "result_dir": f"{result_dir.rstrip('/')}/node{payload['rank']}",
                         }
                     )
                 raise AssertionError(f"unexpected action {action}")
@@ -337,15 +340,20 @@ class CliTaskDispatchST(unittest.TestCase):
             self.assertEqual(rec["report"]["status"], "PASS")
             # CLI tasks use cli_tasks as single source of truth and never leak into legacy telemetry.
             self.assertEqual(router.control_view()["records"], {})
+            # Prepare uses full lease TTL (+780s margin) and user-only identity; run uses execution timeout.
+            self.assertEqual(prepare_payloads[0]["user"], task["user_id"])
+            self.assertNotIn("uid", prepare_payloads[0])
+            self.assertEqual(prepare_payloads[0]["timeout_seconds"], 30 * 60 + 780)
+            self.assertEqual(run_payloads[0]["timeout_seconds"], 30 * 60)
             self.assertEqual(
-                run_envs[0],
+                run_payloads[0]["env"],
                 {
                     "ASCEND_CACHE_PATH": "/local_cache/ascend",
                     "MODEL_PATH": "/mnt/share_assets/models/Kimi-K3",
                     "ROLE": "prefill",
                 },
             )
-            self.assertEqual(run_envs[1]["ROLE"], "decode")
+            self.assertEqual(run_payloads[1]["env"]["ROLE"], "decode")
             final_body = server.reports[-1][1]
             self.assertLessEqual(set(final_body), CC_REPORT_FIELDS)
             self.assertEqual(final_body["status"], "passed")
@@ -353,7 +361,7 @@ class CliTaskDispatchST(unittest.TestCase):
                 final_body["allocated_nodes"], [n["host_id"] for n in nodes]
             )
             self.assertEqual(final_body["exit_codes"], {"0": 0, "1": 0})
-            self.assertEqual(final_body["result_dir"], result_dir)
+            self.assertEqual(final_body["result_dir"], result_dir.rstrip("/"))
             self.assertEqual(final_body["assets_group"], "mixed")
             self.assertEqual(
                 final_body["stage_timings"],
@@ -364,3 +372,72 @@ class CliTaskDispatchST(unittest.TestCase):
                     "stage_c_ms": 900,
                 },
             )
+
+    def test_cli_user_required_in_contract_and_task_to_run(self) -> None:
+        task = _sample_cli_task()
+        cli_payload = {
+            "image_ref": task["image_ref"],
+            "gitea_repo": task["gitea_repo"],
+            "git_ref": task["git_ref"],
+            "git_commit": task["git_commit"],
+            "nnodes": task["nnodes"],
+            "ngpus_per_node": task["ngpus_per_node"],
+            "commands": task["commands"],
+            "env": task["env"],
+            "timeout_minute": task["timeout_minute"],
+            "version_id": task["version_id"],
+        }
+        with self.assertRaisesRegex(ValueError, "invalid cli payload fields"):
+            validate_cli_payload(cli_payload, nodes=2, ngpu=8, timeout_seconds=1800)
+        cli_payload["user"] = "a00888888"
+        validated = validate_cli_payload(
+            cli_payload, nodes=2, ngpu=8, timeout_seconds=1800
+        )
+        self.assertEqual(validated["user"], "a00888888")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = {
+                "state_dir": tmp,
+                "control_center": {"url": "https://control.example.test"},
+            }
+            client = ControlCenterTaskClient(
+                "blue", cfg, CONTROL_TOKEN, Egress("blue", cfg)
+            )
+            missing_user = {k: v for k, v in task.items() if k != "user_id"}
+            self.assertIsNone(client._task_to_run(missing_user))
+            self.assertIsNotNone(client._task_to_run(task))
+
+    def test_run_stage_exception_fills_nonzero_exit_codes_after_prepare_succeeds(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _configure_pools(root, assets_groups=("209", "209"))
+            server = FakeControlServer([_sample_cli_task()])
+
+            def fake_run(host, script, timeout=90, check=True, stdin=None):
+                action, _payload = _parse_agent_cmd(script)
+                if action == "prepare":
+                    return _ssh_json({"stage_a_ms": 500})
+                if action == "cancel":
+                    return _ssh_json({"lease_released": True})
+                raise AssertionError(f"unexpected action {action}")
+
+            with (
+                patch.dict(
+                    os.environ,
+                    {"LITE_ACTIONS_RESOURCE_LOCK_ROOT": str(root / "locks")},
+                ),
+                patch("ci_core.transport.run", side_effect=fake_run),
+                patch(
+                    "ci_core.ssh_runner.agent_run_payload",
+                    side_effect=RuntimeError("boom in run stage"),
+                ),
+            ):
+                router = _make_router(root, server)
+                rec = _drive_until_reported(router)
+
+            self.assertEqual(rec["report"]["status"], "INFRA_ERROR")
+            final_body = server.reports[-1][1]
+            self.assertEqual(final_body["status"], "failed")
+            self.assertEqual(final_body["exit_codes"], {"0": 125, "1": 125})

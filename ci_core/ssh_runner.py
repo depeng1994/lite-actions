@@ -280,8 +280,20 @@ def agent_prepare_all(
     pool: dict | None = None,
     timeout: int = 600,
 ) -> tuple[dict[str, dict], dict[str, str]]:
-    """Run host agent prepare concurrently on every allocated node."""
+    """Run host agent prepare concurrently on every allocated node.
+
+    Contract with `lite-actions-agent` (faster-rsi):
+    - Control Center and Router pass `user` only (no `uid`); host `node_prepare`
+      resolves `uid` locally from `user` via `/etc/passwd` / identity map.
+    - `timeout_seconds` here sets the host lease TTL, so it uses the full case
+      budget (`timeout_seconds`, defaulting to `execution_timeout_seconds + 780`)
+      rather than bare container execution timeout, preventing premature lease
+      reaping during cold image pulls or finalize.
+    """
     cli = case["cli"]
+    lease_timeout_seconds = int(
+        case.get("timeout_seconds", int(case["execution_timeout_seconds"]) + 780)
+    )
 
     def _payload(node: dict) -> dict:
         extra = {
@@ -291,7 +303,7 @@ def agent_prepare_all(
             "gitea_repo": cli["gitea_repo"],
             "git_ref": cli["git_ref"],
             "git_commit": cli["git_commit"],
-            "timeout_seconds": int(case["execution_timeout_seconds"]),
+            "timeout_seconds": lease_timeout_seconds,
         }
         assets_group = node.get("assets_group") or (pool or {}).get("assets_group")
         if isinstance(assets_group, str) and assets_group:

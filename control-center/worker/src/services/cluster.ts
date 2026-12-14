@@ -490,6 +490,21 @@ async function plan(context: Context, input: Record<string, unknown>, rollback =
         }
       }
     }
+    const cliActive = await db.prepare(`
+      SELECT task_id, pool, allocated_nodes_json
+      FROM cli_tasks
+      WHERE status IN ('staging', 'running', 'cancelling')
+      ORDER BY task_id
+    `).all<{task_id: string; pool: string; allocated_nodes_json: string}>();
+    for (const row of cliActive.results) {
+      const relevant = affected.filter(group => group.pool_name === row.pool);
+      if (!relevant.length) continue;
+      let hosts: string[] = [];
+      try { hosts = JSON.parse(row.allocated_nodes_json || "[]") as string[]; } catch { hosts = []; }
+      if (hosts.some(host => relevant.some(group => group.host_id === host))) {
+        active_leases.push(`cli:${row.task_id}`);
+      }
+    }
   }
   if (target && operationName?.startsWith("DELETE")) {
     const drainRow = await db.prepare(`SELECT revision FROM cluster_drain_targets WHERE target_key=?`)
@@ -520,7 +535,10 @@ async function plan(context: Context, input: Record<string, unknown>, rollback =
         return true;
       }
     }).length;
-    if (queued > 0) blocking_reasons.push("QUEUED_TASKS_REMAINING");
+    const cliQueued = await db.prepare(
+      "SELECT COUNT(*) AS n FROM cli_tasks WHERE pool=? AND status='queued'",
+    ).bind(target.pool_name).first<number>("n");
+    if (queued > 0 || (cliQueued ?? 0) > 0) blocking_reasons.push("QUEUED_TASKS_REMAINING");
     if (!blocking_reasons.includes("NODE_QUARANTINED")) {
       const quarantine = target.scope === "pool"
         ? db.prepare(`SELECT COUNT(*) AS n FROM device_group_states
@@ -708,8 +726,10 @@ export async function cluster(context: Context) {
     const ids = [...group.devices].sort((a, b) => a - b);
     const worker = workerRows.find(row => row.worker_id === pool.owner);
     const observation = probeMap.get(JSON.stringify([pool.owner, poolName, node.host_id, JSON.stringify(ids)]));
-    const leased = activeLeases.some(lease => lease.worker_id === pool.owner && lease.target_pool === poolName
-      && overlaps(node.host_id, ids, lease.allocation));
+    const singleGroupCliLeased = (node.allocation_groups?.length ?? 0) <= 1
+      && (activeCliByNode.get(`${poolName}\0${node.host_id}`) ?? 0) > 0;
+    const leased = singleGroupCliLeased || activeLeases.some(lease => lease.worker_id === pool.owner
+      && lease.target_pool === poolName && overlaps(node.host_id, ids, lease.allocation));
     const draining = isGroupDraining(poolName, node.host_id, ids);
     const projected = projectDevice(context.now, {worker, observation, pool, node, group, leased, draining});
     return {

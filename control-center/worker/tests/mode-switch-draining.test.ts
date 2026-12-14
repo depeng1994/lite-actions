@@ -112,6 +112,20 @@ test("lite-actions -> draining_to_qrun holds until worker applies latest rev and
     now: now + 22,
   }, config)).status).toBe(200);
 
+  // Active CLI task projects single-group A5 node as LEASED and blocks delete preview with active_leases.
+  const clusterSnap = await (await request("/admin/cluster", {cookie, now: now + 22}, config)).json<{
+    config: {a5_400g_blue: {nodes: Array<{active_la_leases: number; allocation_groups: Array<{occupancy_state: string}>}>}};
+  }>();
+  expect(clusterSnap.config.a5_400g_blue.nodes[0].active_la_leases).toBe(1);
+  expect(clusterSnap.config.a5_400g_blue.nodes[0].allocation_groups[0].occupancy_state).toBe("LEASED");
+  const activePreview = await (await request("/admin/cluster/preview", {
+    cookie,
+    data: {base_revision: rev0, operation: {op: "DELETE_NODE", pool: "a5_400g_blue", host_id: host281}},
+    now: now + 22,
+  }, config)).json<ClusterPreview>();
+  expect(activePreview.active_leases).toContain("cli:t-drain-1");
+  expect(activePreview.blocking_reasons).toContain("ACTIVE_LEASES_REMAINING");
+
   // Initiate draining_to_qrun.
   const sync = await publishOp(cookie, rev0, {
     op: "SET_SCHEDULING_MODE", scope: "node", pool: "a5_400g_blue", host_id: host281, mode: "qrun",
@@ -134,4 +148,24 @@ test("lite-actions -> draining_to_qrun holds until worker applies latest rev and
   expect(await (await hostHb({mode: "lite-actions", active_qrun_jobs: 0}, now + 30)).json()).toMatchObject({
     ok: true, mode: "qrun", qrun_only: true,
   });
+
+  // Queued CLI task in pool blocks DELETE_NODE/DELETE_POOL with QUEUED_TASKS_REMAINING.
+  const revAfter = await currentRev(cookie, now + 31);
+  expect((await request("/tasks", {
+    headers: {Authorization: `Bearer ${hostToken}`, "X-Lite-User-Id": "u1"},
+    data: {
+      task_id: "t-queued-block-1", version_id: "a1b2c3d4e5f7", task_name: "queued-job", pool: "a5_400g_blue",
+      nnodes: 1, ngpus_per_node: 8, timeout_minute: 30,
+      image_ref: `10.200.0.209:5000/u1/vllm@${DIGEST}`, image_digest: DIGEST,
+      gitea_repo: "u1/vllm", git_ref: "refs/runs/t-queued-block-1", git_commit: "c".repeat(40),
+      commands: {"0": "bash run.sh"}, env: {},
+    },
+    now: now + 32,
+  }, config)).status).toBe(201);
+  const queuedPreview = await (await request("/admin/cluster/preview", {
+    cookie,
+    data: {base_revision: revAfter, operation: {op: "DELETE_NODE", pool: "a5_400g_blue", host_id: host281}},
+    now: now + 33,
+  }, config)).json<ClusterPreview>();
+  expect(queuedPreview.blocking_reasons).toContain("QUEUED_TASKS_REMAINING");
 });

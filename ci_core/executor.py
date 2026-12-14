@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import posixpath
 import re
 import shlex
 import signal
@@ -1259,9 +1260,12 @@ def execute_cli(case: dict, run: dict, *, root: Path = BASE) -> Execution:
         for n in nodes:
             rank_key = str(n["position"])
             if rank_key not in exit_codes:
-                exit_codes[rank_key] = int(
-                    prep_results.get(n["host_id"], {}).get("rc", default_rc)
+                prep_rc = (
+                    prep_results.get(n["host_id"], {}).get("rc")
+                    if stage == "prepare"
+                    else None
                 )
+                exit_codes[rank_key] = int(prep_rc if prep_rc else default_rc)
 
     try:
         stream = logfile.open("w", encoding="utf-8")
@@ -1291,7 +1295,7 @@ def execute_cli(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                 release_verified, _ = _release(
                     reason, targets=nodes, stream=stream, tag="ROLLBACK_CANCEL_ERROR"
                 )
-                _fill_missing_codes(125)
+                _fill_missing_codes(125 if prep_errors else 130)
                 if prep_errors:
                     tail = [
                         f"PREPARE_FAILED host={host_id}: {detail}"
@@ -1440,20 +1444,17 @@ def execute_cli(case: dict, run: dict, *, root: Path = BASE) -> Execution:
             infra_error=True,
         )
 
-    result_dir = next(
-        (
-            d.strip()
-            for node in nodes
-            if isinstance(
-                d := (fin_results.get(node["host_id"], {}).get("data") or {}).get(
-                    "result_dir"
-                ),
-                str,
-            )
-            and d.strip()
-        ),
-        None,
-    )
+    result_dir = None
+    for node in nodes:
+        raw = (fin_results.get(node["host_id"], {}).get("data") or {}).get("result_dir")
+        if isinstance(raw, str) and raw.strip():
+            cleaned = raw.strip().rstrip("/")
+            result_dir = (
+                posixpath.dirname(cleaned)
+                if posixpath.basename(cleaned) == f"node{node['position']}"
+                else cleaned
+            ) or raw.strip()
+            break
     if (stage_b := _max_timing_ms(run_results, "stage_b_ms")) is not None:
         timings["stage_b_ms"] = stage_b
     if (stage_c := _max_timing_ms(fin_results, "stage_c_ms")) is not None:
