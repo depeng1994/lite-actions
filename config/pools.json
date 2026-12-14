@@ -225,16 +225,14 @@
     "enabled": false,
     "visibility": "authenticated",
     "process_indexing": "card",
-    "qrun_only": true,
+    "scheduling_mode": "qrun",
     "qrun_policy": {
       "day_timeout_min": 30,
       "night_timeout_min": 120,
       "night_start_hour": 22,
       "night_end_hour": 8
     },
-    "stage_root": "/var/lib/lite-actions/runs",
     "stage_min_free_gb": 50,
-    "stage_retention_days": 3,
     "runtime_env": {
       "ASCEND_CACHE_PATH": "/local_cache/ascend",
       "TUNE_BANK_PATH": "/local_cache/ascend_tune",

@@ -28,9 +28,7 @@ from ci_core.config import (
     DEFAULT_STAGE_ROOT,
     execution_pools,
     remote_lease_dir,
-    resolve_stage_policy,
     resolve_stage_root,
-    validate_agent_bin,
     validate_stage_root,
 )
 from ci_core.contract import PRELAUNCH_BUSY_EXIT, RANK_DISPATCH_MARKER
@@ -50,133 +48,6 @@ class StageDiskLow(Exception):
     """Execution node stage_root free space remains below watermark after pruning."""
 
 
-_PRUNE_STAGE_CODE = """\
-import os, shutil, sys, time
-from pathlib import Path
-
-root = Path(sys.argv[1])
-retention_days = int(sys.argv[2])
-keep_name = sys.argv[3]
-min_bytes = int(sys.argv[4])
-
-if min_bytes > 0:
-    root.mkdir(parents=True, exist_ok=True)
-    avail = shutil.disk_usage(root).free
-    if avail >= min_bytes:
-        print(avail)
-        sys.exit(0)
-elif not root.is_dir():
-    sys.exit(0)
-
-now = time.time()
-cutoff = now - retention_days * 86400
-live_job_ids = set()
-try:
-    for proc_entry in os.scandir("/proc"):
-        if not proc_entry.name.isdecimal():
-            continue
-        try:
-            for item in Path(f"/proc/{proc_entry.name}/environ").read_bytes().split(b"\\x00"):
-                if item.startswith(b"LITE_CI_JOB_ID="):
-                    live_job_ids.add(item[15:].decode("utf-8", errors="ignore"))
-        except OSError:
-            continue
-except OSError:
-    pass
-
-
-def has_recent_activity(entry: Path) -> bool:
-    try:
-        if entry.lstat().st_mtime >= cutoff:
-            return True
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    for dirpath, _dirnames, filenames in os.walk(entry, followlinks=False):
-        for target in (dirpath, *(os.path.join(dirpath, name) for name in filenames)):
-            try:
-                if os.lstat(target).st_mtime >= cutoff:
-                    return True
-            except FileNotFoundError:
-                continue
-            except OSError:
-                return True
-    return False
-
-
-def is_live_run(entry: Path) -> bool:
-    for node_dir in entry.iterdir():
-        if not node_dir.is_dir() or node_dir.is_symlink():
-            continue
-        intent = node_dir / "job.intent"
-        if not intent.is_file() or (node_dir / "exit_code.txt").exists() or (node_dir / "cleanup_verified.txt").exists():
-            continue
-        marker = intent.read_text(encoding="utf-8", errors="ignore").strip()
-        if marker and marker in live_job_ids:
-            return True
-    return False
-
-
-for entry in sorted(root.iterdir(), key=lambda p: p.name):
-    if entry.name.startswith(".") or entry.name == keep_name or not entry.is_dir() or entry.is_symlink():
-        continue
-    try:
-        if not has_recent_activity(entry) and not is_live_run(entry):
-            shutil.rmtree(entry, ignore_errors=True)
-    except OSError:
-        continue
-
-cache_dir = root / ".archive-cache"
-if cache_dir.is_dir():
-    entries = []
-    for item in cache_dir.iterdir():
-        try:
-            st = item.lstat()
-        except OSError:
-            continue
-        if item.is_file() or item.is_symlink():
-            entries.append((st.st_mtime, item))
-    entries.sort(key=lambda pair: (pair[0], pair[1].name))
-    remaining = []
-    for mtime, item in entries:
-        if mtime < cutoff:
-            item.unlink(missing_ok=True)
-        else:
-            remaining.append((mtime, item))
-    if min_bytes > 0:
-        recent_cutoff = now - 600
-        for mtime, item in remaining:
-            if shutil.disk_usage(root).free >= min_bytes:
-                break
-            if mtime < recent_cutoff:
-                item.unlink(missing_ok=True)
-
-if min_bytes > 0:
-    print(shutil.disk_usage(root).free)
-"""
-
-
-def _prune_stage_command(
-    stage_root: str,
-    retention_days: int = DEFAULT_STAGE_RETENTION_DAYS,
-    *,
-    keep_name: str = "",
-    min_free_bytes: int = 0,
-) -> str:
-    checked_root = validate_stage_root(stage_root, "stage_root")
-    min_bytes = max(0, int(min_free_bytes))
-    prefix = (
-        f"mkdir -p -- {q(checked_root)} && "
-        if min_bytes > 0
-        else f"test -d {q(checked_root)} && "
-    )
-    return (
-        f"{prefix}python3 -c {q(_PRUNE_STAGE_CODE)} {q(checked_root)} "
-        f"{int(retention_days)} {q(keep_name)} {min_bytes}"
-    )
-
-
 def check_stage_disk(
     host: str,
     stage_root: str,
@@ -187,15 +58,20 @@ def check_stage_disk(
     if min_free_gb <= 0:
         return
     min_bytes = min_free_gb * 1024 * 1024 * 1024
-    res = ssh(
-        host,
-        _prune_stage_command(
-            checked_root,
-            retention_days,
-            min_free_bytes=min_bytes,
-        ),
-        timeout=60,
+    days = max(1, int(retention_days))
+    cmd = (
+        f"mkdir -p -- {q(checked_root)} && "
+        f"avail=$(df -B1 --output=avail {q(checked_root)} | tail -n 1 | tr -d ' ') && "
+        f'if [ "$avail" -lt {min_bytes} ]; then '
+        f"cd {q(checked_root)} && for d in */; do "
+        '[ -d "$d" ] || continue; '
+        f'[ -n "$(find "$d" -mtime -{days} -print -quit 2>/dev/null)" ] || rm -rf -- "$d"; '
+        "done; "
+        f"[ -d .archive-cache ] && find .archive-cache -maxdepth 1 \\( -type f -o -type l \\) -mtime +{days} -delete 2>/dev/null || true; "
+        f"avail=$(df -B1 --output=avail {q(checked_root)} | tail -n 1 | tr -d ' '); "
+        "fi && printf '%s\\n' \"$avail\""
     )
+    res = ssh(host, cmd, timeout=60)
     lines = res.stdout.strip().splitlines()
     raw = lines[-1] if lines else ""
     if not raw.isdigit():
@@ -245,29 +121,17 @@ def ssh(
     return run(host, command, timeout=timeout, check=check)
 
 
+AGENT_BIN = "lite-actions-agent"
 AGENT_ACTIONS = frozenset({"prepare", "run", "finalize", "cancel"})
 
 
-def agent_binary(node: dict, pool: dict | None = None) -> str:
-    raw = (
-        node.get("agent_bin")
-        or (pool or {}).get("agent_bin")
-        or os.environ.get("LITE_ACTIONS_AGENT_BIN", "")
-        or "lite-actions-agent"
-    )
-    return validate_agent_bin(raw, "lite-actions-agent")
-
-
-def agent_command(
-    action: str, payload: dict, *, agent_bin: str = "lite-actions-agent"
-) -> str:
+def agent_command(action: str, payload: dict) -> str:
     if action not in AGENT_ACTIONS:
         raise ValueError("unsupported lite-actions-agent action")
-    validate_agent_bin(agent_bin, "lite-actions-agent")
     encoded = json.dumps(
         payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
     )
-    return f"{q(agent_bin)} {action} --payload {q(encoded)}"
+    return f"{AGENT_BIN} {action} --payload {q(encoded)}"
 
 
 def parse_agent_json(output: str) -> dict:
@@ -298,51 +162,23 @@ def _agent_error_detail(rc: int, stdout: str, stderr: str) -> str:
 
 
 def agent_invoke(
-    node: dict,
-    action: str,
-    payload: dict,
-    *,
-    pool: dict | None = None,
-    timeout: int = 120,
-    runner=None,
-    retries: int = 1,
+    node: dict, action: str, payload: dict, *, timeout: int = 120
 ) -> tuple[int, dict, str, str]:
-    exec_fn = runner if runner is not None else ssh
-    cmd = agent_command(action, payload, agent_bin=agent_binary(node, pool))
-    last_rc = 125
-    last_out = ""
-    last_err = ""
-    for attempt in range(max(1, retries)):
-        try:
-            proc = exec_fn(node["ssh"], cmd, timeout=timeout, check=False)
-            last_rc = getattr(proc, "returncode", 1)
-            last_out = getattr(proc, "stdout", "") or ""
-            last_err = getattr(proc, "stderr", "") or ""
-            data = parse_agent_json(last_out)
-            if last_rc == 0:
-                return 0, data, last_out, last_err
-            if last_rc != 255 or attempt + 1 >= retries:
-                return last_rc, data, last_out, last_err
-        except subprocess.TimeoutExpired:
-            last_rc = 124
-            last_err = f"agent {action} timed out after {timeout}s"
-            if attempt + 1 >= retries:
-                return 124, {}, "", last_err
-        except (OSError, RuntimeError) as exc:
-            last_rc = 255 if "exit=255" in str(exc) else 125
-            last_err = f"{type(exc).__name__}: {exc}"
-            if attempt + 1 >= retries:
-                return last_rc, {}, "", last_err
-    return last_rc, parse_agent_json(last_out), last_out, last_err
+    cmd = agent_command(action, payload)
+    try:
+        proc = ssh(node["ssh"], cmd, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        return 124, {}, "", f"agent {action} timed out after {timeout}s"
+    except (OSError, RuntimeError) as exc:
+        return 125, {}, "", f"{type(exc).__name__}: {exc}"
+    rc = getattr(proc, "returncode", 1)
+    out = getattr(proc, "stdout", "") or ""
+    err = getattr(proc, "stderr", "") or ""
+    return rc, parse_agent_json(out), out, err
 
 
-def _agent_base_payload(
-    node: dict,
-    task_id: str,
-    lease_id: str,
-    cli: dict | None = None,
-    *,
-    extra_cli_keys: tuple[str, ...] = ("user", "uid"),
+def _agent_payload(
+    node: dict, task_id: str, lease_id: str, cli: dict | None = None, **extra
 ) -> dict:
     payload = {
         "task_id": task_id,
@@ -351,41 +187,9 @@ def _agent_base_payload(
     }
     if cli is not None:
         payload["version_id"] = cli["version_id"]
-        for key in extra_cli_keys:
-            if cli.get(key) is not None:
-                payload[key] = cli[key]
-    return payload
-
-
-def agent_prepare_payload(
-    node: dict,
-    nodes: list[dict],
-    case: dict,
-    task_id: str,
-    lease_id: str,
-    *,
-    pool: dict | None = None,
-) -> dict:
-    cli = case["cli"]
-    payload = {
-        **_agent_base_payload(
-            node,
-            task_id,
-            lease_id,
-            cli,
-            extra_cli_keys=("user", "uid", "base_image_id"),
-        ),
-        "nnodes": len(nodes),
-        "devices": list(node["devices"]),
-        "image_ref": cli["image_ref"],
-        "gitea_repo": cli["gitea_repo"],
-        "git_ref": cli["git_ref"],
-        "git_commit": cli["git_commit"],
-        "timeout_seconds": int(case["execution_timeout_seconds"]),
-    }
-    assets_group = node.get("assets_group") or (pool or {}).get("assets_group")
-    if isinstance(assets_group, str) and assets_group:
-        payload["assets_group"] = assets_group
+        if cli.get("user") is not None:
+            payload["user"] = cli["user"]
+    payload.update(extra)
     return payload
 
 
@@ -399,59 +203,29 @@ def agent_run_payload(
     pool: dict | None = None,
 ) -> dict:
     cli = case["cli"]
-    rank = int(node["position"])
-    merged_env = {}
-    if isinstance((pool or {}).get("runtime_env"), dict):
-        merged_env.update(pool["runtime_env"])
-    merged_env.update(cli.get("env") or {})
-    node_env = (cli.get("node_env") or {}).get(str(rank))
-    if isinstance(node_env, dict):
-        merged_env.update(node_env)
-    payload = {
-        **_agent_base_payload(node, task_id, lease_id, cli),
+    rank = str(node["position"])
+    cli_env = cli.get("env") or {}
+    merged_env = {
+        **((pool or {}).get("runtime_env") or {}),
+        **(cli_env.get("global") or {}),
+        **((cli_env.get("nodes") or {}).get(rank) or {}),
+    }
+    extra = {
         "nnodes": len(nodes),
         "node_ips": [n["node_ip"] for n in nodes],
         "master_addr": nodes[0]["node_ip"],
-        "master_port": int(case.get("master_port", 16000)),
-        "hccl_if_base_port": int(case.get("hccl_if_base_port", 20000)),
-        "hccl_host_port_range": str(case.get("hccl_host_port_range", "24000-24063")),
-        "hccl_npu_port_range": str(case.get("hccl_npu_port_range", "28000-28063")),
+        "master_port": int(case["master_port"]),
+        "hccl_if_base_port": int(case["hccl_if_base_port"]),
+        "hccl_host_port_range": str(case["hccl_host_port_range"]),
+        "hccl_npu_port_range": str(case["hccl_npu_port_range"]),
         "devices": list(node["devices"]),
-        "command": cli["commands"][str(rank)],
+        "command": cli["commands"][rank],
         "env": merged_env,
         "timeout_seconds": int(case["execution_timeout_seconds"]),
     }
     if node.get("network_interface"):
-        payload["network_interface"] = node["network_interface"]
-    return payload
-
-
-def agent_finalize_payload(
-    node: dict,
-    case: dict,
-    task_id: str,
-    lease_id: str,
-    *,
-    exit_code: int,
-    status: str,
-) -> dict:
-    return {
-        **_agent_base_payload(node, task_id, lease_id, case["cli"]),
-        "exit_code": int(exit_code),
-        "status": status,
-    }
-
-
-def agent_cancel_payload(
-    node: dict, task_id: str, lease_id: str, *, reason: str
-) -> dict:
-    return {**_agent_base_payload(node, task_id, lease_id), "reason": reason}
-
-
-def _lease_released_confirmed(data: dict) -> bool:
-    return isinstance(data, dict) and (
-        data.get("lease_released") is True or data.get("lease_removed") is True
-    )
+        extra["network_interface"] = node["network_interface"]
+    return _agent_payload(node, task_id, lease_id, cli, **extra)
 
 
 def _agent_fanout(
@@ -459,9 +233,7 @@ def _agent_fanout(
     action: str,
     payload_fn,
     *,
-    pool: dict | None = None,
     timeout: int = 120,
-    runner=None,
     retries: int = 1,
     require_lease_release: bool = False,
 ) -> tuple[dict[str, dict], set[str], dict[str, str]]:
@@ -470,15 +242,14 @@ def _agent_fanout(
     errors: dict[str, str] = {}
 
     def _one(node: dict):
-        rc, data, out, err = agent_invoke(
-            node,
-            action,
-            payload_fn(node),
-            pool=pool,
-            timeout=timeout,
-            runner=runner,
-            retries=retries,
-        )
+        payload = payload_fn(node)
+        rc, data, out, err = 125, {}, "", ""
+        for _ in range(max(1, retries)):
+            rc, data, out, err = agent_invoke(node, action, payload, timeout=timeout)
+            if rc == 0 and (
+                not require_lease_release or data.get("lease_released") is True
+            ):
+                break
         return node, rc, data, out, err
 
     with ThreadPoolExecutor(max_workers=max(1, len(nodes))) as executor:
@@ -487,7 +258,7 @@ def _agent_fanout(
             host_id = node["host_id"]
             results[host_id] = {"rc": rc, "data": data, "stdout": out, "stderr": err}
             if require_lease_release:
-                if rc == 0 and _lease_released_confirmed(data):
+                if rc == 0 and data.get("lease_released") is True:
                     revoked.add(node["ssh"])
                 else:
                     errors[host_id] = (
@@ -508,17 +279,26 @@ def agent_prepare_all(
     *,
     pool: dict | None = None,
     timeout: int = 600,
-    runner=None,
 ) -> tuple[dict[str, dict], dict[str, str]]:
     """Run host agent prepare concurrently on every allocated node."""
-    results, _, errors = _agent_fanout(
-        nodes,
-        "prepare",
-        lambda n: agent_prepare_payload(n, nodes, case, task_id, lease_id, pool=pool),
-        pool=pool,
-        timeout=timeout,
-        runner=runner,
-    )
+    cli = case["cli"]
+
+    def _payload(node: dict) -> dict:
+        extra = {
+            "nnodes": len(nodes),
+            "devices": list(node["devices"]),
+            "image_ref": cli["image_ref"],
+            "gitea_repo": cli["gitea_repo"],
+            "git_ref": cli["git_ref"],
+            "git_commit": cli["git_commit"],
+            "timeout_seconds": int(case["execution_timeout_seconds"]),
+        }
+        assets_group = node.get("assets_group") or (pool or {}).get("assets_group")
+        if isinstance(assets_group, str) and assets_group:
+            extra["assets_group"] = assets_group
+        return _agent_payload(node, task_id, lease_id, cli, **extra)
+
+    results, _, errors = _agent_fanout(nodes, "prepare", _payload, timeout=timeout)
     return results, errors
 
 
@@ -528,22 +308,18 @@ def agent_cancel_all(
     lease_id: str,
     *,
     reason: str,
-    pool: dict | None = None,
     timeout: int = 60,
-    runner=None,
-) -> tuple[set[str], dict[str, str], dict[str, dict]]:
+) -> tuple[set[str], dict[str, str]]:
     """Stop containers and remove lease files concurrently on every node."""
-    results, revoked, errors = _agent_fanout(
+    _, revoked, errors = _agent_fanout(
         nodes,
         "cancel",
-        lambda n: agent_cancel_payload(n, task_id, lease_id, reason=reason),
-        pool=pool,
+        lambda n: _agent_payload(n, task_id, lease_id, reason=reason),
         timeout=timeout,
-        runner=runner,
         retries=3,
         require_lease_release=True,
     )
-    return revoked, errors, {h: r["data"] for h, r in results.items()}
+    return revoked, errors
 
 
 def agent_finalize_all(
@@ -554,28 +330,21 @@ def agent_finalize_all(
     *,
     exit_codes: dict[str, int],
     status: str,
-    pool: dict | None = None,
     timeout: int = 180,
-    runner=None,
 ) -> tuple[dict[str, dict], set[str], dict[str, str]]:
     """Run host agent finalize concurrently across all allocated nodes."""
     return _agent_fanout(
         nodes,
         "finalize",
-        lambda n: agent_finalize_payload(
+        lambda n: _agent_payload(
             n,
-            case,
             task_id,
             lease_id,
-            exit_code=exit_codes.get(
-                str(n["position"]), exit_codes.get(n["host_id"], 125)
-            ),
+            case["cli"],
+            exit_code=int(exit_codes.get(str(n["position"]), 125)),
             status=status,
         ),
-        pool=pool,
         timeout=timeout,
-        runner=runner,
-        retries=2,
         require_lease_release=True,
     )
 
@@ -779,32 +548,15 @@ def allocations(case: dict, pools: dict) -> list[dict]:
 
 
 def stage(
-    node: dict,
-    base: str,
-    archive: Path,
-    sha: str,
-    test_case: str | None = None,
-    *,
-    retention_days: int | None = None,
+    node: dict, base: str, archive: Path, sha: str, test_case: str | None = None
 ) -> str:
     import hashlib
 
     host = node["ssh"]
     dest = f"{base}/node{node['position']}"
-    stage_root = posixpath.dirname(base)
-    cache_dir = f"{stage_root}/.archive-cache"
+    cache_dir = f"{posixpath.dirname(base)}/.archive-cache"
     checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
     cache_file = f"{cache_dir}/{sha}.{checksum[:12]}.tar.gz"
-    prune_cmd = ""
-    if type(retention_days) is int and retention_days >= 1:
-        prune_cmd = (
-            _prune_stage_command(
-                stage_root,
-                retention_days,
-                keep_name=posixpath.basename(base),
-            )
-            + " 2>/dev/null || true; "
-        )
 
     def checked_step(phase, command):
         result = ssh(host, command, check=False)
@@ -821,7 +573,7 @@ def stage(
     # identity. Only prelaunch workspaces can be staged again.
     checked_step(
         "prepare workspace",
-        f"{prune_cmd}mkdir -p -- {q(dest)} {q(cache_dir)} && cd {q(dest)} && "
+        f"mkdir -p -- {q(dest)} {q(cache_dir)} && cd {q(dest)} && "
         "if test -e job.intent || test -e run.log; then "
         "echo 'workspace already launched' >&2; exit 1; fi",
     )
@@ -906,12 +658,8 @@ def remote_command(
         + " --output-dir "
         + q(dest + "/output")
     )
-    runtime_env = {
-        key: str(val).replace("<run_dir>", dest)
-        for key, val in (runner.get("runtime_env") or {}).items()
-    }
     env = {
-        **runtime_env,
+        **(runner.get("runtime_env") or {}),
         "NODE_IPS": ",".join(x["node_ip"] for x in nodes),
         "NGPU": str(len(node["devices"])),
         "NNODES": str(len(nodes)),
@@ -1531,22 +1279,17 @@ def run(
         }
         dirs = {}
         with ThreadPoolExecutor(max_workers=len(nodes)) as executor:
-            futures = {}
-            for node in nodes:
-                node_stage_root = stage_root_for(pool, node)
-                _, retention_days = resolve_stage_policy(pool, node)
-                base = f"{node_stage_root}/{remote_dir}"
-                futures[
-                    executor.submit(
-                        stage,
-                        node,
-                        base,
-                        archive,
-                        sha,
-                        test_case,
-                        retention_days=retention_days,
-                    )
-                ] = node
+            futures = {
+                executor.submit(
+                    stage,
+                    node,
+                    f"{stage_root_for(pool, node)}/{remote_dir}",
+                    archive,
+                    sha,
+                    test_case,
+                ): node
+                for node in nodes
+            }
             errors = []
             for future in as_completed(futures):
                 node = futures[future]

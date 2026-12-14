@@ -1,8 +1,8 @@
 export type WorkerId = "blue" | "yellow";
-export type Provider = "github" | "gitcode" | "lite-cli";
+export type Provider = "github" | "gitcode";
 export type Role = "admin" | "super";
 export type Phase = "QUEUED" | "RESERVED" | "STAGING" | "RUNNING" | "CLEANING";
-export type CaseKind = "train" | "npu_smoke" | "cli" | "worker_probe" | "test_worker_deploy" | "test_worker_cleanup";
+export type CaseKind = "train" | "npu_smoke" | "worker_probe" | "test_worker_deploy" | "test_worker_cleanup";
 export type Occupancy = "LEASED" | "UNKNOWN_BUSY" | "CONFIRMED_IDLE";
 export type CommandStatus = "PENDING" | "ACKED" | "APPLIED" | "PARTIAL_APPLIED" | "NOOP" | "CONFLICT" | "FAILED" | "EXPIRED";
 
@@ -328,7 +328,6 @@ export interface CliTaskView {
   status: CliTaskStatus;
   nnodes: number;
   ngpus_per_node: number;
-  shape: string;
   timeout_minute: number;
   image_ref: string;
   image_digest: string;
@@ -337,7 +336,7 @@ export interface CliTaskView {
   git_commit: string;
   commands?: Record<string, string>;
   env?: Record<string, unknown>;
-  allocated_nodes: unknown[];
+  allocated_nodes: string[];
   exit_codes: Record<string, number>;
   result_dir: string | null;
   assets_group: string | null;
@@ -360,42 +359,13 @@ export interface StageTimingStats {
   label: string;
   sla_ms: number;
   count: number;
-  min: number | null;
   p50: number | null;
   p95: number | null;
-  mean: number | null;
-  max: number | null;
   sla_pass: boolean | null;
 }
 
-export interface StageAssetsGroupSummary {
-  assets_group: string;
-  task_count: number;
-  stage_b: StageTimingStats;
-}
-
-export interface TaskTimingRow {
-  task_id: string;
-  task_name: string;
-  user_id: string;
-  status: CliTaskStatus;
-  pool: string;
-  assets_group: string | null;
-  stage_timings: Record<string, number>;
-  created_at: number;
-  finished_at: number | null;
-}
-
 export interface TaskTimingsSummary {
-  filters: {
-    pool: string | null;
-    assets_group: string | null;
-    limit: number;
-  };
   sample_tasks: number;
   stages: Record<StageTimingKey, StageTimingStats>;
-  stage_b_by_assets_group: StageAssetsGroupSummary[];
-  available_assets_groups: string[];
-  tasks: TaskTimingRow[];
   now: number;
 }

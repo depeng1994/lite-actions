@@ -10,7 +10,6 @@ export interface WorkerRow {
   last_idle_probe_at: number | null;
   last_visibility_probe_at?: number | null;
   applied_rev: number;
-  state_synced_rev?: number;
   code_sha?: string | null;
   active_count: number;
   queued_count: number;
@@ -49,12 +48,7 @@ export interface PoolNode {
   qrun_policy?: QrunPolicy;
   qrun_only?: boolean;
   scheduling_mode?: SchedulingMode;
-  stage_root?: string;
-  stage_min_free_gb?: number;
-  stage_retention_days?: number;
-  runtime_env?: Record<string, string>;
   assets_group?: string;
-  agent_bin?: string;
   [key: string]: unknown;
 }
 export interface Pool {
@@ -72,7 +66,6 @@ export interface Pool {
   stage_retention_days?: number;
   runtime_env?: Record<string, string>;
   assets_group?: string;
-  agent_bin?: string;
   nodes: PoolNode[];
   default_docker?: string;
   verified_multinode_allocations?: RawAllocation[][];
@@ -81,23 +74,11 @@ export interface Pool {
 export type Pools = Record<string, Pool>;
 
 export function resolveNodeSchedulingMode(pool: Pool, node: PoolNode): SchedulingMode {
-  if (node.scheduling_mode) return node.scheduling_mode;
-  if (pool.scheduling_mode) return pool.scheduling_mode;
-  if (pool.observe_only) return "qrun";
-  const qrunOnly = node.qrun_only !== undefined ? node.qrun_only : pool.qrun_only;
-  return qrunOnly === true ? "qrun" : "lite-actions";
+  return node.scheduling_mode ?? pool.scheduling_mode ?? (pool.observe_only ? "qrun" : "lite-actions");
 }
 
 export function hostRuntimeEnabled(pool: Pool, node?: PoolNode): boolean {
-  return Boolean(
-    pool.observe_only
-    || pool.qrun_only !== undefined
-    || pool.qrun_policy !== undefined
-    || pool.scheduling_mode !== undefined
-    || node?.qrun_only !== undefined
-    || node?.qrun_policy !== undefined
-    || node?.scheduling_mode !== undefined,
-  );
+  return Boolean(pool.observe_only || pool.scheduling_mode !== undefined || node?.scheduling_mode !== undefined);
 }
 
 export function isPoolVisible(pool: Pool, principal?: unknown): boolean {

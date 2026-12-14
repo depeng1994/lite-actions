@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import json
 import logging
 import re
 import urllib.error
@@ -16,74 +15,22 @@ from ci_core.contract import (
     digest,
     is_valid_cli_repo,
     normalize,
-    parse_plan,
 )
 from ci_core.control_client import ControlTransport
-from ci_core.egress_policy import estimate_http1_request_bytes
-from ci_core.gitcode import _attempt_number
 
-CONTROL_REQUEST_BYTE_LIMIT = 2000
-ACTIVE_TASK_STATES = frozenset(
-    {"QUEUED", "PENDING", "RESERVED", "STAGING", "RUNNING", "IN_PROGRESS"}
-)
-CANCELLED_TASK_STATES = frozenset(
-    {"CANCELLED", "CANCELED", "CANCEL_REQUESTED", "CANCELLING", "STOPPED"}
-)
-TERMINAL_TASK_STATES = CANCELLED_TASK_STATES | frozenset(
-    {
-        "COMPLETED",
-        "PASSED",
-        "PASS",
-        "FAILED",
-        "FAIL",
-        "TIMED_OUT",
-        "INFRA_ERROR",
-        "RESOURCE_TIMEOUT",
-        "NOT_RUN",
-    }
-)
+ACTIVE_TASK_STATES = frozenset({"queued", "staging", "running"})
+TERMINAL_TASK_STATES = frozenset({"passed", "failed", "timed_out", "cancelled"})
 REPORT_STATUS_MAP = {
-    "QUEUED": "queued",
-    "PENDING": "queued",
-    "RESERVED": "staging",
     "STAGING": "staging",
-    "PREPARE": "staging",
     "RUNNING": "running",
-    "IN_PROGRESS": "running",
     "PASS": "passed",
-    "PASSED": "passed",
     "FAIL": "failed",
-    "FAILED": "failed",
     "INFRA_ERROR": "failed",
     "RESOURCE_TIMEOUT": "failed",
     "NOT_RUN": "failed",
     "TIMED_OUT": "timed_out",
     "CANCELLED": "cancelled",
-    "CANCELED": "cancelled",
 }
-_OPTIONAL_REPORT_FIELDS = (
-    "assets_groups",
-    "result_status",
-    "last_20_lines",
-    "assets_group",
-    "finished_at",
-)
-
-
-class TaskLaunchDeferred(RuntimeError):
-    """Control Center rejected launching a task right now (e.g. 409 USER_RUNNING_LIMIT)."""
-
-    def __init__(
-        self,
-        reason: str = "USER_RUNNING_LIMIT",
-        *,
-        status_code: int = 409,
-        retry_after: float = 15.0,
-    ):
-        super().__init__(reason)
-        self.reason = reason
-        self.status_code = status_code
-        self.retry_after = retry_after
 
 
 def _require_task_id(task_id: object) -> str:
@@ -94,13 +41,7 @@ def _require_task_id(task_id: object) -> str:
 
 def _iso_timestamp(raw) -> str:
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        ts = float(raw) / 1000.0 if raw > 10**11 else float(raw)
-        return dt.datetime.fromtimestamp(ts, dt.timezone.utc).isoformat()
-    if isinstance(raw, str) and raw.strip():
-        parsed = dt.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=dt.timezone.utc)
-        return parsed.astimezone(dt.timezone.utc).isoformat()
+        return dt.datetime.fromtimestamp(float(raw), dt.timezone.utc).isoformat()
     return dt.datetime.now(dt.timezone.utc).isoformat()
 
 
@@ -120,71 +61,24 @@ class ControlCenterTaskClient(ControlTransport):
 
     provider = CLI_PROVIDER
 
-    def __init__(
-        self,
-        worker: str,
-        cfg: dict,
-        token: str | None,
-        *,
-        policy=None,
-        owned_pools=None,
-    ):
+    def __init__(self, worker: str, cfg: dict, token: str | None, policy):
         super().__init__(
             worker, cfg, token, policy, extra_headers={"Accept": "application/json"}
         )
-        self.owned_pools = owned_pools
         self._tasks_api_missing = False
 
-    def _owns_task(self, task: dict) -> bool:
-        task_worker = task.get("worker")
-        if task_worker is not None and task_worker != self.worker:
-            return False
-        target_pool = task.get("target_pool") or task.get("pool")
-        if not isinstance(target_pool, str) or not target_pool:
-            return False
-        owned = self.owned_pools() if callable(self.owned_pools) else self.owned_pools
-        return owned is None or target_pool in owned
-
-    def _fit_report_budget(
-        self, path: str, body: dict, *, limit: int = CONTROL_REQUEST_BYTE_LIMIT
-    ) -> dict:
-        """Trim optional fields until the final HTTP/1.1 request is strictly < limit bytes."""
-        while (
-            estimate_http1_request_bytes(self._request(path, body, method="POST"))
-            >= limit
-        ):
-            lines = body.get("last_20_lines")
-            if isinstance(lines, list) and lines:
-                lines.pop()
-                continue
-            for field in _OPTIONAL_REPORT_FIELDS:
-                if field in body:
-                    body.pop(field)
-                    break
-            else:
-                raise ValueError("CLI result request exceeds egress byte budget")
-        return body
-
     def request(self, method: str, path: str, data=None, *, timeout: int = 15):
-        if (
-            not path.startswith("/api/v1/worker/tasks")
-            or path.startswith("//")
-            or "://" in path
-            or "\\" in path
-            or ".." in path.split("/")
-        ):
-            raise ValueError("relative Control Center task API path required")
         return self._send(path, data, method=method, timeout=timeout, unique_keys=True)
 
     def _task_to_run(self, task: dict) -> dict | None:
-        if not isinstance(task, dict) or not self._owns_task(task):
+        if not isinstance(task, dict):
             return None
-        raw_status = str(task.get("status") or task.get("state") or "QUEUED").upper()
-        if task.get("cancel_requested") is True or raw_status not in ACTIVE_TASK_STATES:
+        status = task.get("status")
+        if task.get("cancel_requested") is True or status not in ACTIVE_TASK_STATES:
             return None
-        if raw_status in {"QUEUED", "PENDING"} and task.get("can_start") is False:
+        if status == "queued" and task.get("can_start") is False:
             return None
-        task_id = task.get("task_id") or task.get("id")
+        task_id = task.get("task_id")
         gitea_repo = task.get("gitea_repo")
         git_commit = task.get("git_commit")
         git_ref = task.get("git_ref")
@@ -199,30 +93,27 @@ class ControlCenterTaskClient(ControlTransport):
         ):
             return None
         try:
-            attempt = _attempt_number(task.get("attempt", 1))
             created_at = _iso_timestamp(task.get("created_at"))
         except (ValueError, TypeError, OverflowError):
             return None
-        task_name = task.get("task_name") or task.get("name") or task_id
-        user = task.get("user") or task.get("user_id")
+        task_name = task.get("task_name") or task_id
+        user_id = task.get("user_id")
         return {
             "_ci_provider": CLI_PROVIDER,
             "_ci_repo": gitea_repo,
             "_ci_task": task,
             "id": task_id,
-            "run_attempt": attempt,
+            "run_attempt": 1,
             "head_sha": git_commit,
             "head_branch": git_ref,
-            "actor": {"login": user} if isinstance(user, str) and user else {},
+            "actor": {"login": user_id} if isinstance(user_id, str) and user_id else {},
             "path": CLI_PROVIDER,
             "name": f"lite-ci-cli-{_safe_workflow_suffix(task_name, task_id)}",
             "display_title": _safe_label(task_name, task_id),
             "run_number": 1,
             "created_at": created_at,
             "event": "cli",
-            "status": "queued"
-            if raw_status in {"QUEUED", "PENDING"}
-            else "in_progress",
+            "status": "queued" if status == "queued" else "in_progress",
         }
 
     def running_workflows(self) -> list[dict]:
@@ -247,52 +138,27 @@ class ControlCenterTaskClient(ControlTransport):
         ]
 
     def _build_cli_payload(self, task: dict, run: dict) -> dict:
-        image_ref = task.get("image_ref")
-        image_digest = task.get("image_digest")
-        if (
-            isinstance(image_ref, str)
-            and "@sha256:" not in image_ref
-            and isinstance(image_digest, str)
-            and image_digest.startswith("sha256:")
-        ):
-            image_ref = f"{image_ref}@{image_digest}"
-        raw_env = task.get("env", {})
-        node_env = task.get("node_env")
-        if (
-            isinstance(raw_env, dict)
-            and isinstance(raw_env.get("global"), dict)
-            and node_env is None
-            and set(raw_env).issubset({"global", "nodes"})
-        ):
-            env, node_env = raw_env["global"], raw_env.get("nodes")
-        else:
-            env = raw_env
         cli = {
-            "image_ref": image_ref,
+            "image_ref": task.get("image_ref"),
             "gitea_repo": task.get("gitea_repo"),
             "git_ref": task.get("git_ref"),
             "git_commit": task.get("git_commit"),
             "nnodes": task.get("nnodes"),
             "ngpus_per_node": task.get("ngpus_per_node"),
             "commands": task.get("commands"),
-            "env": env,
+            "env": task.get("env") or {},
             "timeout_minute": task.get("timeout_minute"),
             "version_id": task.get("version_id"),
             "task_id": str(run["id"]),
         }
-        if node_env is not None:
-            cli["node_env"] = node_env
-        user = task.get("user") or task.get("user_id")
-        if user is not None:
-            cli["user"] = user
-        submit_ms = task.get("submit_ms")
-        if submit_ms is None and isinstance(task.get("stage_timings"), dict):
-            submit_ms = task["stage_timings"].get("submit_ms")
-        if submit_ms is not None:
-            cli["submit_ms"] = submit_ms
-        for optional in ("uid", "base_image_id"):
-            if task.get(optional) is not None:
-                cli[optional] = task[optional]
+        if task.get("user_id") is not None:
+            cli["user"] = task["user_id"]
+        stage_timings = task.get("stage_timings")
+        if (
+            isinstance(stage_timings, dict)
+            and stage_timings.get("submit_ms") is not None
+        ):
+            cli["submit_ms"] = stage_timings["submit_ms"]
         return cli
 
     def ci_request(self, run: dict) -> dict | None:
@@ -301,55 +167,42 @@ class ControlCenterTaskClient(ControlTransport):
             task_id = _require_task_id(str(run["id"]))
             body = self.request("GET", f"/api/v1/worker/tasks/{task_id}")
             task = body.get("task", body) if isinstance(body, dict) else None
-        if not isinstance(task, dict) or not self._owns_task(task):
+        if not isinstance(task, dict):
             return None
-        raw_status = str(task.get("status") or task.get("state") or "QUEUED").upper()
-        if task.get("cancel_requested") is True or raw_status in TERMINAL_TASK_STATES:
+        status = task.get("status")
+        if task.get("cancel_requested") is True or status in TERMINAL_TASK_STATES:
             return None
         worker = task.get("worker") or self.worker
-        target_pool = task.get("target_pool") or task.get("pool")
+        pool = task.get("pool")
         timeout_minute = task.get("timeout_minute")
-        if type(timeout_minute) is not int or timeout_minute < 1:
-            raise ValueError("invalid cli timeout_minute")
-        defaults = {
-            "worker": worker,
-            "target_pool": str(target_pool or ""),
-            "docker": "",
-        }
+        defaults = {"worker": worker, "target_pool": str(pool or ""), "docker": ""}
         case = normalize(
             SimpleNamespace(
                 test_name="cli_task",
-                test_descr=_safe_label(
-                    task.get("task_name") or task.get("name"), str(run["id"])
-                ),
+                test_descr=_safe_label(task.get("task_name"), str(run["id"])),
                 nnodes=task.get("nnodes"),
                 ngpu=task.get("ngpus_per_node"),
                 ci_kind="cli",
-                ci_overrides={
-                    "worker": worker,
-                    "target_pool": target_pool,
-                    "docker": None,
-                },
-                timeout=timeout_minute * 60,
+                ci_overrides={"worker": worker, "target_pool": pool, "docker": None},
+                timeout=timeout_minute * 60 if type(timeout_minute) is int else -1,
                 cli=self._build_cli_payload(task, run),
             ),
             defaults,
             0,
+            run=run,
         )
-        workflow = run["path"].rsplit("/", 1)[-1]
         repo = run.get("_ci_repo") or task.get("gitea_repo")
         plan = dict(
             schema=3,
             repo=repo,
-            workflow=workflow,
+            workflow=run["path"].rsplit("/", 1)[-1],
             run_id=run["id"],
-            attempt=run.get("run_attempt", 1),
+            attempt=1,
             sha=run["head_sha"],
             defaults=defaults,
             cases=[case],
         )
         plan["plan_digest"] = digest(plan)
-        parse_plan(plan, run, workflow, repo=repo)
         return plan
 
     def workflow_status(self, run_id: str) -> dict:
@@ -358,67 +211,35 @@ class ControlCenterTaskClient(ControlTransport):
         task = body.get("task", body) if isinstance(body, dict) else None
         if not isinstance(task, dict):
             raise ValueError("invalid Control Center task payload")
-        raw_status = str(task.get("status") or task.get("state") or "").upper()
-        cancelled = (
-            bool(task.get("cancel_requested")) or raw_status in CANCELLED_TASK_STATES
-        )
-        completed = cancelled or raw_status in TERMINAL_TASK_STATES
+        status = task.get("status")
+        cancelled = bool(task.get("cancel_requested")) or status == "cancelled"
+        completed = cancelled or status in TERMINAL_TASK_STATES
         return {
             "status": "completed" if completed else "in_progress",
-            "run_attempt": _attempt_number(task.get("attempt", 1)),
+            "run_attempt": 1,
             "cancelled": cancelled,
-            "task_status": raw_status,
+            "task_status": status,
         }
 
     def send_result(self, task_id: str, payload: dict):
         task_id = _require_task_id(task_id)
         if not isinstance(payload, dict):
             raise ValueError("CLI result payload must be a JSON object")
-        body = dict(payload)
-        if isinstance(body.get("last_20_lines"), list):
-            body["last_20_lines"] = list(body["last_20_lines"])
-        raw_status = str(body.get("status") or "").upper()
-        if raw_status in REPORT_STATUS_MAP:
-            body.setdefault("result_status", raw_status)
-            body["status"] = REPORT_STATUS_MAP[raw_status]
-        if "timings" in body and "stage_timings" not in body:
-            body["stage_timings"] = body.pop("timings")
-        path = f"/api/v1/worker/tasks/{task_id}/report"
-        self._fit_report_budget(path, body)
-        return self.request("POST", path, body)
+        return self.request("POST", f"/api/v1/worker/tasks/{task_id}/report", payload)
 
     def send_progress(self, task_id: str, phase: str, *, allocation=None):
         task_id = _require_task_id(task_id)
-        mapped = REPORT_STATUS_MAP.get(str(phase or "").upper())
-        body = {"task_id": task_id, "worker": self.worker, "phase": phase}
-        if mapped is not None:
-            body["status"] = mapped
+        mapped = REPORT_STATUS_MAP.get(phase)
+        if mapped is None:
+            return None
+        body: dict = {"status": mapped}
         if allocation is not None:
             body["allocated_nodes"] = list(allocation)
         try:
             return self.request("POST", f"/api/v1/worker/tasks/{task_id}/report", body)
         except urllib.error.HTTPError as exc:
             if exc.code == 409:
-                detail = ""
-                try:
-                    raw = exc.read(1024)
-                    parsed = json.loads(raw) if raw else None
-                    if isinstance(parsed, dict):
-                        detail = str(parsed.get("error") or parsed.get("message") or "")
-                except Exception:
-                    pass
-                retry_after = 15.0
-                header = exc.headers.get("Retry-After") if exc.headers else None
-                if isinstance(header, str) and header.strip():
-                    try:
-                        retry_after = max(0.0, float(header.strip()))
-                    except ValueError:
-                        pass
-                raise TaskLaunchDeferred(
-                    detail or "CONTROL_TASK_CONFLICT",
-                    status_code=exc.code,
-                    retry_after=retry_after,
-                ) from exc
+                raise
             logging.warning(
                 "Control Center CLI status update deferred for %s (HTTPError %d)",
                 task_id,

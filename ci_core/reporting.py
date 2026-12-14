@@ -7,27 +7,6 @@ from ci_core.contract import CLI_PROVIDER, REPO, worker_zone
 from ci_core.logs import clean, sanitized_lines, yellow_lines
 
 
-def allocated_node_labels(allocation) -> list[str]:
-    if not allocation:
-        return []
-    labels = []
-    for entry in allocation:
-        if isinstance(entry, str) and entry:
-            labels.append(entry)
-        elif isinstance(entry, dict) and entry.get("host_id"):
-            labels.append(str(entry["host_id"]))
-    return labels
-
-
-def summarize_assets_group(assets_groups):
-    if not assets_groups:
-        return None
-    unique = sorted({str(v) for v in assets_groups.values() if v})
-    if not unique:
-        return None
-    return unique[0] if len(unique) == 1 else "mixed"
-
-
 def result_sha(run):
     if run.get("_ci_provider") == "gitcode" and run.get("_ci_execution_sha"):
         return run["_ci_execution_sha"]
@@ -49,7 +28,7 @@ def report(
     cleanup_verified=True,
     *,
     cli_result=None,
-    assets_groups=None,
+    assets_group=None,
     allocation=None,
 ):
     result = dict(
@@ -75,74 +54,38 @@ def report(
         result["dispatch_id"] = run["_ci_dispatch_id"]
     if run.get("_ci_source"):
         result["native_source"] = run["_ci_source"]
-    cli_meta = item.get("cli") if isinstance(item.get("cli"), dict) else None
     if item.get("kind") == "cli" or cli_result is not None:
         meta = cli_result if isinstance(cli_result, dict) else {}
-        version_id = meta.get("version_id") or (cli_meta or {}).get("version_id")
-        if version_id:
-            result["version_id"] = version_id
         result["exit_codes"] = dict(meta.get("exit_codes") or {})
         if meta.get("result_dir") is not None:
             result["result_dir"] = meta["result_dir"]
-        timings = dict(meta.get("timings") or {})
-        if (
-            "submit_ms" not in timings
-            and cli_meta is not None
-            and cli_meta.get("submit_ms") is not None
-        ):
-            timings["submit_ms"] = cli_meta["submit_ms"]
-        if timings:
-            result["timings"] = timings
-        allocated = allocated_node_labels(
-            allocation if allocation is not None else meta.get("allocated_nodes")
-        )
-        if allocated:
-            result["allocated_nodes"] = allocated
-    if assets_groups:
-        clean_groups = {
-            str(host): str(group) for host, group in assets_groups.items() if group
-        }
-        if clean_groups:
-            result["assets_groups"] = clean_groups
-            summary = summarize_assets_group(clean_groups)
-            if summary:
-                result["assets_group"] = summary
+        if meta.get("timings"):
+            result["timings"] = dict(meta["timings"])
+        if allocation:
+            result["allocated_nodes"] = [a["host_id"] for a in allocation]
+    if assets_group:
+        result["assets_group"] = assets_group
     return result
 
 
-def cli_result_payload(run, item, result, *, local_worker=None):
+def cli_result_payload(result, *, local_worker=None):
     from ci_core.control_tasks import REPORT_STATUS_MAP
 
     if local_worker is not None and result["worker"] != local_worker:
         raise ValueError("STATE_OWNER_MISMATCH")
-    cli_meta = item.get("cli") if isinstance(item.get("cli"), dict) else {}
-    lines = list(result.get("last_20_lines") or [])
-    if local_worker is not None and worker_zone(local_worker) == "yellow":
-        lines = yellow_lines(lines)
-    raw_status = str(result["status"] or "").upper()
-    payload = {
-        "task_id": str(run["id"]),
-        "status": REPORT_STATUS_MAP.get(raw_status, raw_status.lower()),
-        "exit_code": result["exit_code"],
-        "exit_codes": dict(result.get("exit_codes") or {}),
-        "allocated_nodes": allocated_node_labels(result.get("allocated_nodes")),
-        "result_dir": result.get("result_dir"),
-        "version_id": result.get("version_id") or cli_meta.get("version_id"),
-        "stage_timings": dict(result.get("timings") or {}),
-        "cleanup_verified": bool(result["cleanup_verified"]),
-        "worker": result["worker"],
-        "target_pool": result["target_pool"],
-        "last_20_lines": lines,
+    return {
+        k: v
+        for k, v in {
+            "status": REPORT_STATUS_MAP[result["status"]],
+            "allocated_nodes": list(result.get("allocated_nodes") or ()),
+            "exit_codes": dict(result.get("exit_codes") or {}),
+            "result_dir": result.get("result_dir"),
+            "assets_group": result.get("assets_group"),
+            "stage_timings": dict(result.get("timings") or {}),
+            "finished_at": result.get("finished_at"),
+        }.items()
+        if v is not None
     }
-    if raw_status in REPORT_STATUS_MAP:
-        payload["result_status"] = raw_status
-    if result.get("finished_at") is not None:
-        payload["finished_at"] = result["finished_at"]
-    if result.get("assets_group"):
-        payload["assets_group"] = result["assets_group"]
-    if result.get("assets_groups"):
-        payload["assets_groups"] = dict(result["assets_groups"])
-    return payload
 
 
 def body_for(run, item, result, *, local_worker=None):
@@ -177,6 +120,15 @@ def body_for(run, item, result, *, local_worker=None):
         result["last_20_lines"].pop()
 
 
+def _post_cli(client, run, result, *, local_worker=None, verify_only=False):
+    task_id = str(run["id"])
+    if verify_only:
+        if client.workflow_status(task_id).get("status") == "completed":
+            return
+        raise ValueError("UNCONFIRMED_MANUAL_RECOVERY")
+    client.send_result(task_id, cli_result_payload(result, local_worker=local_worker))
+
+
 def post(
     client,
     run,
@@ -190,47 +142,35 @@ def post(
     retry=False,
 ):
     if run.get("_ci_provider") == CLI_PROVIDER:
-        task_id = str(run["id"])
-        if verify_only:
-            if client.workflow_status(task_id).get("status") == "completed":
-                return
-            raise ValueError("UNCONFIRMED_MANUAL_RECOVERY")
-        target, payload, send_kwargs = (
-            task_id,
-            cli_result_payload(run, item, result, local_worker=local_worker),
-            {},
+        _post_cli(
+            client, run, result, local_worker=local_worker, verify_only=verify_only
         )
-    else:
-        body = body_for(run, item, result, local_worker=local_worker)
-        prefix = marker(run, item) + "\n"
-        cache = {} if cache is None else cache
-        sha = result_sha(run)
-        key = (id(client), sha)
-        if key not in cache:
-            cache[key] = client.commit_comments(
-                sha,
-                category="old_result_replay_lookup"
-                if verify_only
-                else ("terminal_retry_lookup" if retry else "terminal_replay_lookup"),
-            )
-        prior = [
-            c
-            for c in cache[key]
-            if c.get("user", {}).get("login") == author
-            and c.get("body", "").startswith(prefix)
-        ]
-        if prior:
-            if any(c["body"] != body for c in prior):
-                raise ValueError("conflicting existing result")
-            return
-        if verify_only:
-            raise ValueError("UNCONFIRMED_MANUAL_RECOVERY")
-        target, payload, send_kwargs = (
+        return
+    body = body_for(run, item, result, local_worker=local_worker)
+    prefix = marker(run, item) + "\n"
+    cache = {} if cache is None else cache
+    sha = result_sha(run)
+    key = (id(client), sha)
+    if key not in cache:
+        cache[key] = client.commit_comments(
             sha,
-            body,
-            {"category": "terminal_retry" if retry else "terminal"},
+            category="old_result_replay_lookup"
+            if verify_only
+            else ("terminal_retry_lookup" if retry else "terminal_replay_lookup"),
         )
-    client.send_result(target, payload, **send_kwargs)
+    prior = [
+        c
+        for c in cache[key]
+        if c.get("user", {}).get("login") == author
+        and c.get("body", "").startswith(prefix)
+    ]
+    if prior:
+        if any(c["body"] != body for c in prior):
+            raise ValueError("conflicting existing result")
+        return
+    if verify_only:
+        raise ValueError("UNCONFIRMED_MANUAL_RECOVERY")
+    client.send_result(sha, body, category="terminal_retry" if retry else "terminal")
 
 
 def progress_body(run, item, digest, phase):
@@ -256,11 +196,8 @@ def progress(
     client, run, item, digest, phase, comment_id=None, *, retry=False, allocation=None
 ):
     if run.get("_ci_provider") == CLI_PROVIDER:
-        if hasattr(client, "send_progress"):
-            nodes = (
-                allocated_node_labels(allocation) if allocation is not None else None
-            )
-            client.send_progress(str(run["id"]), phase, allocation=nodes)
+        nodes = [a["host_id"] for a in allocation] if allocation is not None else None
+        client.send_progress(str(run["id"]), phase, allocation=nodes)
         return comment_id or f"cli:{run['id']}"
     body = progress_body(run, item, digest, phase)
     if comment_id:

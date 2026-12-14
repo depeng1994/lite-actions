@@ -8,7 +8,11 @@ import re
 import subprocess
 from pathlib import Path
 
-from ci_core.contract import parse_worker_identity
+from ci_core.contract import (
+    CLI_FORBIDDEN_ENV_KEYS,
+    parse_worker_identity,
+    validate_env_map,
+)
 from ci_core.permissions import NON_OWNER_WRITE_BITS
 from ci_core.transport import run
 
@@ -18,8 +22,7 @@ DEFAULT_STAGE_ROOT = "/var/lib/lite-actions/runs"
 DEFAULT_STAGE_RETENTION_DAYS = 3
 LEASE_ROOT = "/run/lite-actions-leases"
 _STAGE_ROOT = re.compile(r"/[A-Za-z0-9_./-]{1,200}")
-_ENV_KEY_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
-_RESERVED_RUNTIME_ENV_KEYS = frozenset(
+_RESERVED_RUNTIME_ENV_KEYS = CLI_FORBIDDEN_ENV_KEYS | frozenset(
     {
         "ASCEND_RT_VISIBLE_DEVICES",
         "ASCEND_SET_ENV_PATH",
@@ -51,22 +54,11 @@ for path in sys.argv[1:]:
 
 
 def node_scheduling_mode(pool, node):
-    """Resolve effective node scheduling mode from generic pool/node fields."""
-    explicit = node.get("scheduling_mode")
-    if explicit is not None:
-        return explicit
-    pool_mode = pool.get("scheduling_mode")
-    if pool_mode is not None:
-        return pool_mode
-    if pool.get("observe_only"):
-        return "qrun"
-    qrun_only = node["qrun_only"] if "qrun_only" in node else pool.get("qrun_only")
-    return "qrun" if qrun_only is True else "lite-actions"
-
-
-def node_allows_lite_actions(pool, node):
-    """Return True only when the node is actively accepting Lite Actions tasks."""
-    return node_scheduling_mode(pool, node) == "lite-actions"
+    """Resolve effective node scheduling mode from pool/node scheduling_mode."""
+    mode = node.get("scheduling_mode") or pool.get("scheduling_mode")
+    if mode is not None:
+        return mode
+    return "qrun" if pool.get("observe_only") else "lite-actions"
 
 
 def validate_stage_root(value, context="pool"):
@@ -81,20 +73,6 @@ def validate_stage_root(value, context="pool"):
     return root
 
 
-def _validate_stage_fields(target, context):
-    if "stage_root" in target:
-        validate_stage_root(target["stage_root"], context)
-    if "stage_min_free_gb" in target and (
-        type(target["stage_min_free_gb"]) is not int or target["stage_min_free_gb"] < 0
-    ):
-        raise ValueError(f"invalid {context} stage_min_free_gb")
-    if "stage_retention_days" in target and (
-        type(target["stage_retention_days"]) is not int
-        or target["stage_retention_days"] < 1
-    ):
-        raise ValueError(f"invalid {context} stage_retention_days")
-
-
 def resolve_stage_root(pool, node=None, *, fallback=DEFAULT_STAGE_ROOT):
     """The stage root that the node of a pool keeps the workspaces of its cases below."""
     return validate_stage_root(
@@ -103,43 +81,7 @@ def resolve_stage_root(pool, node=None, *, fallback=DEFAULT_STAGE_ROOT):
     )
 
 
-def resolve_stage_policy(pool, node=None):
-    min_free_gb = (
-        node["stage_min_free_gb"]
-        if node and "stage_min_free_gb" in node
-        else (pool or {}).get("stage_min_free_gb", 0)
-    )
-    retention_days = (
-        node["stage_retention_days"]
-        if node and "stage_retention_days" in node
-        else (pool or {}).get("stage_retention_days", DEFAULT_STAGE_RETENTION_DAYS)
-    )
-    _validate_stage_fields(
-        {
-            "stage_min_free_gb": min_free_gb,
-            "stage_retention_days": retention_days,
-        },
-        "stage",
-    )
-    return min_free_gb, retention_days
-
-
-def _validate_runtime_env(env, context):
-    if not isinstance(env, dict) or len(env) > 64:
-        raise ValueError(f"invalid {context} runtime_env")
-    for key, val in env.items():
-        if (
-            not isinstance(key, str)
-            or not _ENV_KEY_RE.fullmatch(key)
-            or key in _RESERVED_RUNTIME_ENV_KEYS
-            or not isinstance(val, str)
-            or len(val) > 1024
-            or any(ch in val for ch in ("\x00", "\n", "\r"))
-        ):
-            raise ValueError(f"invalid {context} runtime_env entry: {key}")
-
-
-def _validate_scope_fields(obj, context, *, observe_only=False):
+def _validate_scope_fields(obj, context, *, observe_only=False, is_pool=False):
     if "qrun_policy" in obj:
         _validate_qrun_policy(obj["qrun_policy"], context)
     if "qrun_only" in obj and type(obj["qrun_only"]) is not bool:
@@ -150,13 +92,29 @@ def _validate_scope_fields(obj, context, *, observe_only=False):
             raise ValueError(f"invalid {context} scheduling_mode")
         if observe_only and mode != "qrun":
             raise ValueError("observe_only pool cannot leave qrun scheduling_mode")
-    _validate_stage_fields(obj, context)
-    if "runtime_env" in obj:
-        _validate_runtime_env(obj["runtime_env"], context)
+    if "stage_root" in obj:
+        validate_stage_root(obj["stage_root"], context)
     if "assets_group" in obj:
-        _validate_assets_group(obj["assets_group"], context)
-    if "agent_bin" in obj:
-        validate_agent_bin(obj["agent_bin"], context)
+        if not isinstance(obj["assets_group"], str) or not ASSETS_GROUP_RE.fullmatch(
+            obj["assets_group"]
+        ):
+            raise ValueError(f"invalid {context} assets_group")
+    if is_pool:
+        if "stage_min_free_gb" in obj and (
+            type(obj["stage_min_free_gb"]) is not int or obj["stage_min_free_gb"] < 0
+        ):
+            raise ValueError(f"invalid {context} stage_min_free_gb")
+        if "stage_retention_days" in obj and (
+            type(obj["stage_retention_days"]) is not int
+            or obj["stage_retention_days"] < 1
+        ):
+            raise ValueError(f"invalid {context} stage_retention_days")
+        if "runtime_env" in obj:
+            validate_env_map(
+                obj["runtime_env"],
+                context=f"{context} runtime_env",
+                reserved=_RESERVED_RUNTIME_ENV_KEYS,
+            )
 
 
 def remote_lease_dir(explicit: str | None = None) -> str:
@@ -260,43 +218,29 @@ def _validate_qrun_policy(policy, context):
             raise ValueError(f"invalid {context} qrun_policy {key}")
 
 
-ASSETS_GROUP_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
-AGENT_BIN_RE = re.compile(r"^[A-Za-z0-9_./-]{1,256}\Z")
+ASSETS_GROUP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 DEFAULT_NODE_CAPABILITIES = ("train", "npu_smoke", "cli")
 ALLOWED_NODE_CAPABILITIES = frozenset(DEFAULT_NODE_CAPABILITIES)
 
 
-def _validate_assets_group(value, context):
-    if not isinstance(value, str) or not ASSETS_GROUP_RE.fullmatch(value):
-        raise ValueError(f"invalid {context} assets_group")
-
-
-def validate_agent_bin(value, context="agent_bin"):
-    if (
-        not isinstance(value, str)
-        or not AGENT_BIN_RE.fullmatch(value)
-        or ".." in Path(value).parts
-    ):
-        raise ValueError(f"invalid {context} agent_bin")
-    return value
-
-
-def allocation_assets_groups(allocation, pool):
-    """Collect configured assets_group tags per allocated host for any pool."""
+def summarize_allocation_assets_group(allocation, pool) -> str | None:
+    """Summarize configured assets_group across allocated hosts (single tag or 'mixed')."""
     if not allocation or not isinstance(pool, dict):
-        return {}
+        return None
     pool_group = pool.get("assets_group")
     by_host = {node["host_id"]: node for node in pool.get("nodes", [])}
-    groups = {}
-    for entry in allocation:
-        host_id = entry.get("host_id")
-        if not host_id:
-            continue
-        node = by_host.get(host_id, {})
-        group = node.get("assets_group") or pool_group
-        if isinstance(group, str) and group:
-            groups[host_id] = group
-    return groups
+    unique = {
+        group
+        for entry in allocation
+        if (host_id := entry.get("host_id"))
+        and isinstance(
+            group := by_host.get(host_id, {}).get("assets_group") or pool_group, str
+        )
+        and group
+    }
+    if not unique:
+        return None
+    return next(iter(unique)) if len(unique) == 1 else "mixed"
 
 
 def validate_pools(pools, workers):
@@ -322,7 +266,7 @@ def validate_pools(pools, workers):
         }:
             raise ValueError("invalid pool visibility")
         _validate_scope_fields(
-            pool, "pool", observe_only=bool(pool.get("observe_only"))
+            pool, "pool", observe_only=bool(pool.get("observe_only")), is_pool=True
         )
         if pool.get("owner") not in workers:
             raise ValueError("unknown pool owner")

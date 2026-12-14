@@ -24,13 +24,8 @@ function slaTag(stats) {
   return stats.sla_pass ? <Tag tone="teal">达标</Tag> : <Tag tone="amber">超阈值</Tag>;
 }
 
-function StageTimingsPanel({ timings, loading, error, poolFilter, assetsGroup, onAssetsGroupChange, limit, onLimitChange }) {
+function StageTimingsPanel({ timings, loading, error, poolFilter, limit, onLimitChange }) {
   const stageList = timings?.stages ? Object.values(timings.stages) : [];
-  const assetsGroups = timings?.available_assets_groups || [];
-  const groupOptions = assetsGroup && !assetsGroups.includes(assetsGroup)
-    ? [assetsGroup, ...assetsGroups]
-    : assetsGroups;
-  const groupComparisons = timings?.stage_b_by_assets_group || [];
   const sampleTasks = timings?.sample_tasks ?? 0;
 
   return <section className="stage-timings-panel" aria-label="四段耗时看板">
@@ -39,20 +34,11 @@ function StageTimingsPanel({ timings, loading, error, poolFilter, assetsGroup, o
         <h2>四段耗时看板</h2>
         <span className="subtle">
           {poolFilter ? `资源池 ${poolFilter}` : "全部资源池"}
-          {assetsGroup ? ` · 资产组 ${assetsGroup}` : ""}
           {timings ? ` · 样本 ${sampleTasks} 条` : ""}
           {loading ? " · 加载中…" : ""}
         </span>
       </div>
       <div className="stage-timings-controls">
-        {groupOptions.length > 0 && (
-          <label>资产组
-            <select value={assetsGroup} onChange={(event) => onAssetsGroupChange(event.target.value)}>
-              <option value="">全部资产组</option>
-              {groupOptions.map((group) => <option key={group} value={group}>{group}</option>)}
-            </select>
-          </label>
-        )}
         <label>窗口
           <select value={String(limit)} onChange={(event) => onLimitChange(Number(event.target.value))}>
             <option value="50">最近 50</option>
@@ -89,55 +75,10 @@ function StageTimingsPanel({ timings, loading, error, poolFilter, assetsGroup, o
             </div>
             <div className="stage-card-foot subtle mono">
               <span>SLA &lt;= {Math.round(card.sla_ms / 1000)}s</span>
-              <span>均值 {formatStageDuration(card.mean)}</span>
-              <span>{card.count > 0 ? `${formatStageDuration(card.min)}–${formatStageDuration(card.max)}` : "—"}</span>
               <span>n={card.count}</span>
             </div>
           </article>;
         })}
-      </div>
-    )}
-
-    {groupComparisons.length > 0 && (
-      <div className="stage-subpanel">
-        <div className="stage-subpanel-header">
-          <h3>阶段 B（权重加载）资产组对比</h3>
-          <span className="subtle">按 assets_group 分组统计</span>
-        </div>
-        <div className="table-scroll">
-          <table className="data-table stage-compact-table" aria-label="阶段 B 资产组对比">
-            <thead>
-              <tr>
-                <th scope="col">资产组</th>
-                <th scope="col">任务数</th>
-                <th scope="col">样本</th>
-                <th scope="col">P50</th>
-                <th scope="col">P95</th>
-                <th scope="col">均值</th>
-                <th scope="col">最小 / 最大</th>
-                <th scope="col">SLA</th>
-              </tr>
-            </thead>
-            <tbody>
-              {groupComparisons.map((entry) => (
-                <tr key={entry.assets_group}>
-                  <td className="mono"><strong>{entry.assets_group}</strong></td>
-                  <td className="mono">{entry.task_count}</td>
-                  <td className="mono">{entry.stage_b.count}</td>
-                  <td className="mono">{formatStageDuration(entry.stage_b.p50)}</td>
-                  <td className="mono">{formatStageDuration(entry.stage_b.p95)}</td>
-                  <td className="mono">{formatStageDuration(entry.stage_b.mean)}</td>
-                  <td className="mono">
-                    {entry.stage_b.count > 0
-                      ? `${formatStageDuration(entry.stage_b.min)} / ${formatStageDuration(entry.stage_b.max)}`
-                      : "—"}
-                  </td>
-                  <td>{slaTag(entry.stage_b)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
       </div>
     )}
   </section>;
@@ -166,47 +107,31 @@ function TaskStageTimingsCell({ task, stageMeta }) {
   </div>;
 }
 
-export function TasksView({ cliTasks = [], clusterPools = [], access = "public", live = false, canManage, open, onMoveUp, busyTaskId }) {
-  const [filters, setFilters] = useState({ pool: "", user: "", status: "", assetsGroup: "" });
+export function TasksView({ cliTasks = [], cliTasksError = "", clusterPools = [], live = false, canManage, open, onMoveUp, busyTaskId }) {
+  const [filters, setFilters] = useState({ pool: "", user: "", status: "" });
   const [timingsLimit, setTimingsLimit] = useState(50);
-  const [timingsState, setTimingsState] = useState({ key: "", data: null, loading: false, error: "" });
-
-  const timingsQueryKey = JSON.stringify([access, filters.pool, filters.assetsGroup, timingsLimit]);
+  const [timingsState, setTimingsState] = useState({ data: null, loading: false, error: "" });
 
   useEffect(() => {
     if (!live) {
-      setTimingsState({ key: "", data: null, loading: false, error: "" });
+      setTimingsState({ data: null, loading: false, error: "" });
       return undefined;
     }
     const controller = new AbortController();
-    setTimingsState((previous) => ({
-      key: timingsQueryKey,
-      data: previous.key === timingsQueryKey ? previous.data : null,
-      loading: true,
-      error: "",
-    }));
-    getCliTaskTimings(access, {
-      pool: filters.pool,
-      assetsGroup: filters.assetsGroup,
-      limit: timingsLimit,
-      signal: controller.signal,
-    })
+    setTimingsState((previous) => ({ ...previous, loading: true, error: "" }));
+    getCliTaskTimings({ pool: filters.pool, limit: timingsLimit, signal: controller.signal })
       .then((payload) => {
         if (!controller.signal.aborted) {
-          setTimingsState({ key: timingsQueryKey, data: payload, loading: false, error: "" });
+          setTimingsState({ data: payload, loading: false, error: "" });
         }
       })
       .catch((error) => {
         if (!controller.signal.aborted) {
-          setTimingsState({ key: timingsQueryKey, data: null, loading: false, error: error?.message || "请求失败" });
+          setTimingsState({ data: null, loading: false, error: error?.message || "请求失败" });
         }
       });
     return () => controller.abort();
-  }, [access, cliTasks, filters.assetsGroup, filters.pool, live, timingsLimit, timingsQueryKey]);
-
-  const activeTimings = timingsState.key === timingsQueryKey ? timingsState.data : null;
-  const timingsLoading = timingsState.key === timingsQueryKey ? timingsState.loading : live;
-  const timingsError = timingsState.key === timingsQueryKey ? timingsState.error : "";
+  }, [filters.pool, timingsLimit, live]);
 
   const visible = filterCliTasks(cliTasks, filters);
   const activeCount = visible.filter((task) => ACTIVE_CLI_STATUSES.has(task.status)).length;
@@ -217,11 +142,7 @@ export function TasksView({ cliTasks = [], clusterPools = [], access = "public",
     ...cliTasks.map((task) => task.pool).filter(Boolean),
   ])].sort();
 
-  const updateFilter = (key, value) => setFilters((previous) => ({
-    ...previous,
-    [key]: value,
-    ...(key === "pool" ? { assetsGroup: "" } : {}),
-  }));
+  const updateFilter = (key, value) => setFilters((previous) => ({ ...previous, [key]: value }));
 
   return <main className="standard-view">
     <div className="page-heading">
@@ -255,21 +176,21 @@ export function TasksView({ cliTasks = [], clusterPools = [], access = "public",
           <option value="finished">已完成</option>
         </select>
       </label>
-      {(filters.pool || filters.user || filters.status || filters.assetsGroup) && (
-        <button className="text-button" onClick={() => setFilters({ pool: "", user: "", status: "", assetsGroup: "" })}>清除筛选</button>
+      {(filters.pool || filters.user || filters.status) && (
+        <button className="text-button" onClick={() => setFilters({ pool: "", user: "", status: "" })}>清除筛选</button>
       )}
     </div>
 
     <StageTimingsPanel
-      timings={activeTimings}
-      loading={timingsLoading}
-      error={timingsError}
+      timings={timingsState.data}
+      loading={timingsState.loading}
+      error={timingsState.error}
       poolFilter={filters.pool}
-      assetsGroup={filters.assetsGroup}
-      onAssetsGroupChange={(value) => updateFilter("assetsGroup", value)}
       limit={timingsLimit}
       onLimitChange={setTimingsLimit}
     />
+
+    {cliTasksError && <p className="stage-timings-status form-error" role="alert">CLI 任务加载失败：{cliTasksError}</p>}
 
     <div className="workflow-count subtle">
       <div className="workflow-count-main">
@@ -322,7 +243,7 @@ export function TasksView({ cliTasks = [], clusterPools = [], access = "public",
                   ? <code className="cli-result-dir" title={task.result_dir}>{task.result_dir}</code>
                   : <span className="subtle">—</span>}
               </td>
-              <td><TaskStageTimingsCell task={task} stageMeta={activeTimings?.stages} /></td>
+              <td><TaskStageTimingsCell task={task} stageMeta={timingsState.data?.stages} /></td>
               <td className="case-times">
                 <WorkflowTime value={task.created_at == null ? null : task.created_at * 1000} />
                 <span className="subtle"> / </span>
@@ -353,7 +274,7 @@ export function TasksView({ cliTasks = [], clusterPools = [], access = "public",
               </td>
             </tr>;
           })}
-          {!visible.length && (
+          {!visible.length && !cliTasksError && (
             <tr><td colSpan={12} className="empty">当前没有 CLI 任务</td></tr>
           )}
         </tbody>

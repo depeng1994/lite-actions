@@ -48,7 +48,7 @@ export const CLI_TASK_STATUSES = [
   "queued", "staging", "running", "cancelling", "passed", "failed", "timed_out", "cancelled",
 ] as const;
 export const PHASES = ["QUEUED", "RESERVED", "STAGING", "RUNNING", "CLEANING"] as const;
-export const CASE_KINDS = ["npu_smoke", "train", "cli", "worker_probe", "test_worker_deploy", "test_worker_cleanup"] as const;
+export const CASE_KINDS = ["npu_smoke", "train", "worker_probe", "test_worker_deploy", "test_worker_cleanup"] as const;
 export const STATUSES = ["PASS", "FAIL", "TIMED_OUT", "CANCELLED", "INFRA_ERROR", "RESOURCE_TIMEOUT", "NOT_RUN"] as const;
 
 export function isTestWorkerId(value: unknown): value is string {

@@ -2,7 +2,7 @@ import {logicalModel} from "../modelMap";
 import {type Context, HttpError} from "../router";
 import type {SqlStatement, SqlStore} from "../storage/sqlStore";
 import type {DeviceCardOccupant, DeviceCardState, OccupancyOccupant, SchedulingMode, WorkerId} from "../types/api";
-import {completeNodeModeTransitions, reconcileDrainingToQrun, validateQrunPolicy} from "./cluster";
+import {completeNodeModeTransitions, validateQrunPolicy} from "./cluster";
 import {hostRuntimeEnabled, loadLatestPools, type Pools, resolveNodeSchedulingMode, SCHEDULING_MODES} from "./deviceState";
 import {taskIdentity} from "../utils/taskIdentity";
 import {
@@ -192,7 +192,7 @@ async function resolveReporter(context: Context, input: Input): Promise<Reporter
 }
 
 async function task(context: Context, input: Input, reporter: Reporter) {
-  const provider = member(input.p, "provider", ["github", "gitcode", "lite-cli"] as const);
+  const provider = member(input.p, "provider", ["github", "gitcode"] as const);
   const repo = string(input.r, "repo", 128, REPO);
   const run_id = string(input.run, "run", 128, RUN_ID);
   const attempt = integer(input.att, "attempt", 1, 2**31 - 1);
@@ -377,7 +377,7 @@ function occupancyWrite(db: SqlStore, group: DeviceWrite): Statement[] {
 
 function queuePage(context: Context, input: Input, reporter: Reporter) {
   const pool = string(input.pool, "pool", 64, POOL);
-  const kind = member(input.k, "kind", ["train", "npu_smoke", "cli"] as const);
+  const kind = member(input.k, "kind", ["train", "npu_smoke"] as const);
   const version = integer(input.v, "queue_version", 1);
   const rev = integer(input.rev ?? 0, "revision");
   const rows = array(input.items, "queue items", 8).map(item => {
@@ -660,7 +660,6 @@ export async function ingestEvents(context: Context, input: Input) {
           await reconcileStoppedTestWorker(context, tw.worker_id, tw.zone, "test_worker_cleanup_finished", true);
         }
       }
-      await reconcileDrainingToQrun(context, reporter.zone);
     }
   }
   return {ok: true, need_snapshot: false};
@@ -747,16 +746,12 @@ export async function ingestSnapshot(context: Context, input: Input) {
           FROM json_each(?)
         )`).bind(reporter.zone, observeOnlyList, JSON.stringify(filteredGroups)),
       ...(filteredGroups.length ? [deviceUpsert(db, filteredGroups, previous.last_snapshot_id == null)] : []),
-      db.prepare("UPDATE workers SET need_snapshot=0,state_synced_rev=MAX(state_synced_rev,applied_rev),updated_at=? WHERE worker_id=?")
-        .bind(context.now, reporter.zone),
+      db.prepare("UPDATE workers SET need_snapshot=0,updated_at=? WHERE worker_id=?").bind(context.now, reporter.zone),
     ]),
     advance(context, instance, seq, sid, reporter),
     db.prepare("DELETE FROM snapshot_staging WHERE worker_id=? AND instance_id=? AND seq<=?").bind(reporter.reporterId, instance, seq),
     db.prepare("DELETE FROM worker_event_dedup WHERE worker_id=? AND instance_id=? AND seq=-1").bind(reporter.reporterId, instance),
   ]);
-  if (!reporter.isTest) {
-    await reconcileDrainingToQrun(context, reporter.zone);
-  }
   return {ok: true, complete: true};
 }
 
@@ -1071,21 +1066,18 @@ export async function ingestHostHeartbeat(context: Context, input: Input) {
   if (statements.length) await db.batch(statements);
 
   let mode: SchedulingMode = resolveNodeSchedulingMode(poolObj, node);
-  let effectiveQrunOnly = node.qrun_only ?? poolObj.qrun_only ?? (mode === "qrun" || mode === "draining_to_la");
   if (!poolObj.observe_only && mode === "draining_to_la" && activeQrunJobs === 0
     && reportedMode === "draining_to_la") {
     const {transitioned} = await completeNodeModeTransitions(context, [{
-      poolName,
-      hostId: nodeHostId,
-      from: "draining_to_la",
-      to: "lite-actions",
-      reason: "qrun_jobs_drained",
+      poolName, hostId: nodeHostId, from: "draining_to_la", to: "lite-actions",
     }]);
     if (transitioned.some(item => item.poolName === poolName && item.hostId === nodeHostId)) {
       mode = "lite-actions";
-      effectiveQrunOnly = false;
     }
   }
+  const effectiveQrunOnly = poolObj.observe_only
+    ? (node.qrun_only ?? poolObj.qrun_only ?? true)
+    : (mode === "qrun" || mode === "draining_to_la");
 
   return {
     ok: true,

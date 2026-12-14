@@ -169,25 +169,14 @@ def main():
                 else {}
             )
             control_tasks = None
-            if (
-                cfg.get("control_center")
-                and not is_test
-                and os.environ.get("LITE_ACTIONS_CONTROL_TASKS_ENABLED", "true").lower()
-                != "false"
-            ):
+            if cfg.get("control_center") and not is_test:
                 control_token = os.environ.get("LITE_ACTIONS_CONTROL_TOKEN")
                 if control_token:
                     from ci_core.control_tasks import ControlCenterTaskClient
 
-                    try:
-                        control_tasks = ControlCenterTaskClient(
-                            a.worker_id, cfg, control_token, policy=policy
-                        )
-                    except Exception as exc:
-                        logging.warning(
-                            "control center task polling deferred (%s)",
-                            type(exc).__name__,
-                        )
+                    control_tasks = ControlCenterTaskClient(
+                        a.worker_id, cfg, control_token, policy
+                    )
             if gitcode_clients or control_tasks is not None:
                 client = MultiPlatformClient(
                     client,

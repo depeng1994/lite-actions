@@ -166,9 +166,6 @@ def task_descriptor(key, record, *, reporter_id=None):
         "tm": record.get("phase_timestamps", {}),
         "reliable": int(bool(record.get("phase_timestamps", {}).get("QUEUED"))),
     }
-    cli_meta = item.get("cli") if isinstance(item.get("cli"), dict) else None
-    if cli_meta and cli_meta.get("version_id"):
-        result["vid"] = _bounded(cli_meta["version_id"], 32)
     compact = {name: value for name, value in result.items() if value is not None}
     # Under worst-case identity lengths + 80-char origin + 64-char Bearer token,
     # trim optional display fields dynamically so one TU / snapshot task item
@@ -251,6 +248,8 @@ class ControlTransport:
     def __init__(self, worker, cfg, token, policy, *, extra_headers=None):
         if not re.fullmatch(r"[!-~]{16,64}", token or ""):
             raise ValueError("INVALID_CONTROL_MACHINE_TOKEN")
+        if policy is None:
+            raise ValueError("EGRESS_POLICY_REQUIRED")
         self.worker = worker
         self.origin = control_origin(cfg["control_center"]["url"])
         self.proxy = (
@@ -279,9 +278,9 @@ class ControlTransport:
         )
 
     def _send(self, route, payload=None, *, method=None, timeout=5, unique_keys=False):
-        request = self._request(route, payload, method=method)
-        if self.policy is not None:
-            request = self.policy.before(request, repo="", provider="control")
+        request = self.policy.before(
+            self._request(route, payload, method=method), repo="", provider="control"
+        )
         # Keep environment proxies disabled by default. A proxy is used only
         # when explicitly present in the root-owned deployment configuration.
         proxy_handlers = {"https": self.proxy} if self.proxy is not None else {}
@@ -450,33 +449,18 @@ class ControlClient(ControlTransport):
             if phase in TERMINAL:
                 if alloc != current.get("allocation", []):
                     events.extend(self._lease_parts(base, tid, now, alloc))
-                tf_event = {
-                    "t": "TF",
-                    "tid": tid,
-                    "ts": finished or now,
-                    "tm": task["tm"],
-                    "st": report.get("status", "INFRA_ERROR"),
-                    "ec": report.get("exit_code"),
-                    "cv": int(bool(report.get("cleanup_verified"))),
-                    "qu": int(bool(record.get("quarantined"))),
-                }
-                if report.get("version_id"):
-                    tf_event["vid"] = _bounded(report["version_id"], 64)
-                if report.get("assets_group"):
-                    tf_event["ag"] = _bounded(report["assets_group"], 32)
-                if report.get("result_dir"):
-                    tf_event["rd"] = _bounded(report["result_dir"], 160)
-                    probe = {**base, "ev": [{**tf_event, "s": 999999999999}]}
-                    overflow = estimate_http1_request_bytes(
-                        self._request("events", probe)
-                    ) - (TARGET_BYTES - 1)
-                    if overflow > 0:
-                        trimmed = max(0, len(tf_event["rd"].encode()) - overflow)
-                        if trimmed > 0:
-                            tf_event["rd"] = _bounded(tf_event["rd"], trimmed)
-                        else:
-                            tf_event.pop("rd", None)
-                events.append(tf_event)
+                events.append(
+                    {
+                        "t": "TF",
+                        "tid": tid,
+                        "ts": finished or now,
+                        "tm": task["tm"],
+                        "st": report.get("status", "INFRA_ERROR"),
+                        "ec": report.get("exit_code"),
+                        "cv": int(bool(report.get("cleanup_verified"))),
+                        "qu": int(bool(record.get("quarantined"))),
+                    }
+                )
             elif phase != current.get("phase") or task["tm"] != current.get("times"):
                 events.append(
                     {

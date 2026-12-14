@@ -61,18 +61,10 @@ export async function authorize(context: Context): Promise<void> {
     context.gateAuthorized = true;
   }
   if (path === "/api/v1/tasks" || path.startsWith("/api/v1/tasks/")) {
-    const {present, matched} = await verifyBearer(context, {
-      node: context.env.NODE_AGENT_KEY_HASH,
-      host: context.env.HOST_REPORTER_KEY_HASH,
-      blue: context.env.WORKER_BLUE_KEY_HASH,
-      yellow: context.env.WORKER_YELLOW_KEY_HASH,
-    });
+    const {present, matched} = await verifyBearer(context, {host: context.env.HOST_REPORTER_KEY_HASH});
     if (present) {
-      const workers = matched.filter((key): key is "blue" | "yellow" => key === "blue" || key === "yellow");
-      const isHost = matched.includes("node") || matched.includes("host");
-      if (!isHost && workers.length !== 1) throw new HttpError(401, "TASK_AUTH_REQUIRED");
-      if (isHost) context.hostAuthorized = true;
-      if (workers.length === 1) context.workerId = workers[0];
+      if (!matched.length) throw new HttpError(401, "TASK_AUTH_REQUIRED");
+      context.hostAuthorized = true;
       const headerUser = context.request.headers.get("X-Lite-User-Id");
       if (headerUser !== null) {
         context.taskUserId = string(headerUser.trim(), "user_id", 64, CLI_USER_ID);

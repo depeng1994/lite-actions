@@ -105,6 +105,7 @@ export function App() {
   const [clusterHistory, setClusterHistory] = useState([]);
   const [cases, setCases] = useState(initialCases);
   const [cliTasks, setCliTasks] = useState([]);
+  const [cliTasksError, setCliTasksError] = useState("");
   const [busyCliTaskId, setBusyCliTaskId] = useState(null);
   const [timelineCases, setTimelineCases] = useState(initialCases);
   const [workflowOrder, setWorkflowOrder] = useState(initialQueueOrder);
@@ -148,6 +149,7 @@ export function App() {
     setClusterHistory(snapshot.clusterHistory || []);
     setCases(snapshot.cases);
     setCliTasks(snapshot.cliTasks || []);
+    setCliTasksError(snapshot.cliTasksError || "");
     setTimelineCases(snapshot.timelineCases || snapshot.cases);
     setWorkflowOrder(snapshot.workflowOrder);
     setQueueVersion(snapshot.queueVersion || 0);
@@ -596,7 +598,7 @@ export function App() {
 
   const cancelCliTask = (task) => runCliTaskAction(task, async () => {
     const response = await apiCancelCliTask(task.task_id);
-    return response?.task?.status === "cancelled"
+    return response?.status === "cancelled"
       ? `任务 ${task.task_name} 已取消`
       : `已向任务 ${task.task_name} 下发取消请求`;
   }, { closeModal: true });
@@ -608,7 +610,7 @@ export function App() {
   );
 
   const viewProps = {
-    nodes, clusterPools, clusterHistory, cases, cliTasks, timelineCases, config, queueVersion,
+    nodes, clusterPools, clusterHistory, cases, timelineCases, config, queueVersion,
     history, historyLoading, historyLoaded: Boolean(historyPage), historyHasMore: Boolean(historyPage?.hasMore),
     historyTotal: historyPage?.historyTotal ?? 0, truncatedByCapacity, purgedNotice, loadMoreHistory,
     rollbackCluster, saveClusterNote, toggleQrunOnly, switchSchedulingMode, canManage, access, open, go, audit, live: dataMode === "live",
@@ -633,7 +635,7 @@ export function App() {
     {route.page === "models" && <ModelsView key={route.model} {...viewProps} model={route.model}
       onHistoryFiltersChange={(next) => setCustomHistoryFilters({ page: route.page, routeModel: route.model, filters: next })}
       cancellations={cancellations} priorities={priorities} queue={queue} />}
-    {route.page === "tasks" && <TasksView cliTasks={cliTasks} clusterPools={clusterPools} access={access} live={dataMode === "live"}
+    {route.page === "tasks" && <TasksView cliTasks={cliTasks} cliTasksError={cliTasksError} clusterPools={clusterPools} live={dataMode === "live"}
       canManage={canManage} open={open} onMoveUp={moveUpCliTask} busyTaskId={busyCliTaskId} />}
     {route.page === "cluster" && <ClusterView {...viewProps} nodes={clusterNodes} renderResourceDetail={renderResourceDetail} />}
     {route.page === "users" && (isSuper

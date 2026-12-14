@@ -12,7 +12,6 @@ export interface Env {
   WORKER_BLUE_KEY_HASH?: string;
   WORKER_YELLOW_KEY_HASH?: string;
   HOST_REPORTER_KEY_HASH?: string;
-  NODE_AGENT_KEY_HASH?: string;
   DEV_INSECURE_COOKIE?: string;
   GITHUB_APP_ID?: string;
   GITHUB_APP_PRIVATE_KEY?: string;
@@ -60,17 +59,10 @@ export class HttpError extends Error {
   }
 }
 
-export async function body(
-  context: Context,
-  options?: number | {maxBytes?: number; allowEmpty?: boolean},
-): Promise<Record<string, unknown>> {
-  const opts = typeof options === "number" ? {maxBytes: options} : (options ?? {});
-  const limit = opts.maxBytes ?? (context.workerId ? 1999 : context.hostAuthorized ? 16 * 1024 : 128 * 1024);
+export async function body(context: Context, maxBytes?: number): Promise<Record<string, unknown>> {
+  const limit = maxBytes ?? (context.workerId ? 1999 : context.hostAuthorized ? 16 * 1024 : 128 * 1024);
   const reader = context.request.body?.getReader();
-  if (!reader) {
-    if (opts.allowEmpty) return {};
-    throw new HttpError(400, "INVALID_JSON");
-  }
+  if (!reader) throw new HttpError(400, "INVALID_JSON");
   const decoder = new TextDecoder("utf-8", {fatal: true, ignoreBOM: false});
   let size = 0;
   let text = "";
@@ -85,9 +77,7 @@ export async function body(
       }
       text += decoder.decode(value, {stream: true});
     }
-    const raw = text + decoder.decode();
-    if (opts.allowEmpty && !raw.trim()) return {};
-    const result = JSON.parse(raw);
+    const result = JSON.parse(text + decoder.decode());
     if (result && typeof result === "object" && !Array.isArray(result)) return result;
   } catch (error) {
     if (error instanceof HttpError) throw error;
@@ -107,15 +97,7 @@ export class Router {
       }
       return segment.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     }).join("/");
-    const entry = {method, pattern: new RegExp(`^${pattern}$`), keys, handler};
-    if (keys.length === 0) {
-      const firstDynamic = this.routes.findIndex(route => route.keys.length > 0);
-      if (firstDynamic >= 0) {
-        this.routes.splice(firstDynamic, 0, entry);
-        return;
-      }
-    }
-    this.routes.push(entry);
+    this.routes.push({method, pattern: new RegExp(`^${pattern}$`), keys, handler});
   }
 
   async dispatch(context: Context): Promise<Response> {

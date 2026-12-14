@@ -338,13 +338,17 @@ function applyLiveActive(snapshot) {
 
 export async function loadControlCenter(access = "public") {
   try {
+    let cliTasksError = "";
     const [overview, timeline, models, cluster, workflowSnapshot, cliTasksSnapshot] = await Promise.all([
       request(`/${access}/overview`),
       request(`/${access}/timeline?history_hours=72&compact_history=1`),
       request(`/${access}/models`),
       request(`/${access}/cluster`),
       request(`/${access}/workflows?history_limit=0`),
-      request(access === "admin" ? "/tasks" : "/public/tasks").catch(() => ({tasks: []})),
+      request(access === "admin" ? "/tasks" : "/public/tasks").catch((error) => {
+        cliTasksError = error?.message || "加载 CLI 任务失败";
+        return {tasks: []};
+      }),
     ]);
     if (!timeline?.workers?.length && !models?.models?.length) return null;
     const modelTabs = models.models || [];
@@ -373,6 +377,7 @@ export async function loadControlCenter(access = "public") {
       clusterHistory: cluster?.history || [],
       clusterPools: clusterPoolNames(cluster),
       cliTasks: cliTasksSnapshot?.tasks || [],
+      cliTasksError,
       nodes, clusterNodes, cases, timelineCases, timelineRuns: [...activeRuns, ...timelineHistoryRuns], workflowOrder, repositories, runs: activeRuns,
     };
     applyLiveActive(snapshot);
@@ -427,13 +432,12 @@ export async function moveWorkflowUp(run, queueVersion) {
   }});
 }
 export async function priorityOpDetail(opId) { return request(`/admin/workflow-priority-ops/${encodeURIComponent(opId)}`); }
-export async function getCliTaskTimings(access = "public", options = {}) {
+export async function getCliTaskTimings(options = {}) {
   const query = new URLSearchParams();
   if (options.pool) query.set("pool", options.pool);
-  if (options.assetsGroup) query.set("assets_group", options.assetsGroup);
   if (options.limit != null) query.set("limit", String(options.limit));
   const suffix = query.toString() ? `?${query}` : "";
-  return request(`/${access}/tasks/timings${suffix}`, {signal: options.signal});
+  return request(`/public/task-timings${suffix}`, {signal: options.signal});
 }
 export async function cancelCliTask(taskId) {
   return request(`/tasks/${encodeURIComponent(taskId)}/cancel`, {method: "POST", body: {}});

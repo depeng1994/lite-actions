@@ -2,7 +2,6 @@ import { CalendarBlank, CaretDown, CaretRight, Pause, Play, Plus, Ruler, Trash, 
 import { memo, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { clusterNoteKey, dateFormatter, displayNodeHost, flagFor, plannedTime, poolId, runs, statusTone, targetFor, timelineClock, timelineLabel, timelineRuns, workers, workflowKey } from "./formal-data.js";
 import { commandStatusLabel, commandStatusTone } from "./command-status.js";
-import { cliTaskShape } from "./cli-tasks.js";
 import { lastSeenDateTime, resourceHealth } from "./resource-health.js";
 import { measuredRange, rangeDuration, timelineSecondAt, timelineTicks } from "./timeline-viewport.js";
 import { computeElapsedMinutes } from "./workflows.js";
@@ -330,7 +329,7 @@ function PoolsSplit({ selected, detail, queue, children }) {
   </div>;
 }
 
-export function PoolsView({ nodes, cases, cliTasks = [], timelineCases, config, go, live, renderTimelineDetail, renderResourceDetail }) {
+export function PoolsView({ nodes, cases, timelineCases, config, go, live, renderTimelineDetail, renderResourceDetail }) {
   const [folded, setFolded] = useState({});
   const [queueScope, selectScope] = useState("");
   const [selected, setSelected] = useState(null);
@@ -500,8 +499,6 @@ export function PoolsView({ nodes, cases, cliTasks = [], timelineCases, config, 
   }, [queueScope, scopes.join("|")]);
   const queue = cases.filter((item) => item.status === "排队中" && queueScope === poolId(item.worker, item.pool))
     .sort((a, b) => a.position - b.position);
-  const selectedPoolName = queueScope.includes("/") ? queueScope.split("/").slice(1).join("/") : queueScope;
-  const queuedCliTasks = cliTasks.filter((task) => task.status === "queued" && selectedPoolName && task.pool === selectedPoolName);
   const queuePanel = <section className="queue-section" id="pools-queue" aria-labelledby="queue-title">
       <div className="queue-heading">
         <div className="queue-heading-main"><h2 id="queue-title">排队用例</h2>
@@ -512,7 +509,7 @@ export function PoolsView({ nodes, cases, cliTasks = [], timelineCases, config, 
           </label>
         </div>
         <div className="workflow-count-main">
-          {cliTasks.length > 0 && <button className="text-button" onClick={() => go("tasks")}>查看 CLI 任务队列 <CaretRight size={16} weight="bold" /></button>}
+          <button className="text-button" onClick={() => go("tasks")}>查看 CLI 任务队列 <CaretRight size={16} weight="bold" /></button>
           <button className="text-button" onClick={() => go("models")}>查看代码仓任务 <CaretRight size={16} weight="bold" /></button>
         </div>
       </div>
@@ -535,20 +532,7 @@ export function PoolsView({ nodes, cases, cliTasks = [], timelineCases, config, 
                 </td>
               </tr>;
             })}
-            {queuedCliTasks.map((task) => (
-              <tr key={`cli:${task.task_id}`}>
-                <td>
-                  <button className="cell-title" onClick={() => go("tasks")}>
-                    <Tag tone="blue">CLI</Tag> {task.task_name}
-                  </button>
-                  <small className="mono">{task.task_id} · v:{task.version_id}</small>
-                </td>
-                <td><span className="mono">@{task.user_id}</span> <span className="middot">·</span> {task.gitea_repo}</td>
-                <td className="mono">{task.pool} · {cliTaskShape(task)}</td>
-                <td><span>等待调度</span><small>队列顺位 {task.queue_pos ?? "—"}</small></td>
-              </tr>
-            ))}
-            {!queue.length && !queuedCliTasks.length && <tr><td colSpan={4} className="empty">当前资源范围内没有排队用例</td></tr>}
+            {!queue.length && <tr><td colSpan={4} className="empty">当前资源范围内没有排队用例</td></tr>}
           </tbody>
         </table>
       </div>
