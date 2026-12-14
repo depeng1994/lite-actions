@@ -23,6 +23,11 @@ async function verifyBearer<T extends string>(
 
 export async function authorize(context: Context): Promise<void> {
   const path = context.url.pathname;
+  if ((path === "/api/v1/public/cluster" || path === "/api/v1/public/overview")
+    && context.env.HOST_REPORTER_KEY_HASH && context.env.KEY_PEPPER) {
+    const {matched} = await verifyBearer(context, {host: context.env.HOST_REPORTER_KEY_HASH});
+    if (matched.length) context.hostAuthorized = true;
+  }
   if (path.startsWith("/api/v1/admin/")) {
     const actor = await principal(context);
     if (!actor) throw new HttpError(401, "ADMIN_REQUIRED");

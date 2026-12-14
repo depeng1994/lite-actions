@@ -754,7 +754,8 @@ export async function cluster(context: Context) {
   const notes = Object.fromEntries(((results[9]?.results ?? []) as {target_key: string; note: string}[]).map(row => [row.target_key, row.note]));
   const revision = results[0].results?.[0] as Revision | undefined;
   const allPools = JSON.parse(revision?.config_json ?? "{}") as Pools;
-  const pools = Object.fromEntries(Object.entries(allPools).filter(([, pool]) => isPoolVisible(pool, context.principal)));
+  const poolAuthenticated = Boolean(context.principal || context.hostAuthorized);
+  const pools = Object.fromEntries(Object.entries(allPools).filter(([, pool]) => isPoolVisible(pool, poolAuthenticated)));
   const workerRows = (results[1].results ?? []) as unknown as WorkerRow[];
   const commands = (results[2].results ?? []) as {worker_id: WorkerId; status: string; result_json: string; error_msg: string; payload_json: string}[];
   const drains = (results[3].results ?? []) as {target_key: string; worker_id: WorkerId; scope: string; pool_name: string;
