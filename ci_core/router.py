@@ -57,7 +57,11 @@ from ci_core.resources import (
     resource_keys,
     shared_resource_lock_root,
 )
-from ci_core.scheduler import candidates
+from ci_core.scheduler import (
+    busy_resources_for_pool,
+    candidates,
+    eligible_resource_keys,
+)
 from ci_core.ssh_runner import StageDiskLow, model_archive
 from ci_core.worker_probe import probe as probe_worker
 
@@ -95,36 +99,56 @@ def run_key(run):
     )
 
 
-def eligible_topologies(case, pools, *, include_paused=False):
-    options = candidates(case, pools, include_paused=include_paused)
-    if not options:
+def _filter_pool_nodes(case, pools, *, include_paused=False, limit=1):
+    if not candidates(case, pools, include_paused=include_paused, limit=1):
         raise ValueError("NO_VERIFIED_TOPOLOGY")
-    inventory = {n["host_id"]: n for n in pools[case["pool"]]["nodes"]}
-    options = [
-        allocation
-        for allocation in options
-        if all(
-            case.get("kind", "train")
-            in inventory[n["host_id"]].get(
-                "capabilities", list(DEFAULT_NODE_CAPABILITIES)
-            )
-            for n in allocation
-        )
+    pool_name = case["pool"]
+    pool = pools[pool_name]
+    kind = case.get("kind", "train")
+    capable_nodes = [
+        n
+        for n in pool["nodes"]
+        if kind in n.get("capabilities", list(DEFAULT_NODE_CAPABILITIES))
     ]
-    if not options:
+    target_pools = {pool_name: {**pool, "nodes": capable_nodes}}
+    docker = case.get("docker")
+    sample = candidates(
+        case,
+        target_pools,
+        include_paused=include_paused,
+        limit=1 if docker else limit,
+    )
+    if not sample:
         raise ValueError("NO_CAPABLE_TOPOLOGY")
-    if case.get("docker"):
-        options = [
-            a
-            for a in options
-            if all(
-                inventory[n["host_id"]].get("environments", {}).get(case["docker"])
-                for n in a
-            )
-        ]
-        if not options:
+    if docker:
+        env_nodes = [n for n in capable_nodes if n.get("environments", {}).get(docker)]
+        target_pools = {pool_name: {**pool, "nodes": env_nodes}}
+        sample = candidates(
+            case, target_pools, include_paused=include_paused, limit=limit
+        )
+        if not sample:
             raise ValueError("CONTAINER_BINDING_MISSING")
-    return options
+    return target_pools, sample
+
+
+def eligible_topologies(
+    case, pools, *, include_paused=False, exclude_resources=(), limit=None
+):
+    target_pools, sample = _filter_pool_nodes(
+        case,
+        pools,
+        include_paused=include_paused,
+        limit=1 if exclude_resources else limit,
+    )
+    if not exclude_resources:
+        return sample
+    return candidates(
+        case,
+        target_pools,
+        include_paused=include_paused,
+        exclude_resources=exclude_resources,
+        limit=limit,
+    )
 
 
 def queue_telemetry(worker, pools, records, quarantine):
@@ -157,7 +181,9 @@ def queue_telemetry(worker, pools, records, quarantine):
         queue = rows.setdefault((pool, kind), [])
         try:
             case = runtime_case(item, pools, worker)
-            options = eligible_topologies(case, pools)
+            options = eligible_topologies(
+                case, pools, exclude_resources=blocked, limit=64
+            )
         except ValueError:
             options = []
         indices = [
@@ -166,7 +192,6 @@ def queue_telemetry(worker, pools, records, quarantine):
                 for host in allocation
             ]
             for allocation in options
-            if not blocked.intersection(resource_keys(allocation))
         ]
         queue.append(
             {
@@ -562,12 +587,16 @@ class Router:
                     continue
                 try:
                     old_case = runtime_case(item, self.pools, self.worker)
-                    eligible_topologies(old_case, self.pools, include_paused=True)
+                    eligible_topologies(
+                        old_case, self.pools, include_paused=True, limit=1
+                    )
                 except ValueError:
                     continue
                 try:
                     new_case = runtime_case(item, next_pools, self.worker)
-                    eligible_topologies(new_case, next_pools, include_paused=True)
+                    eligible_topologies(
+                        new_case, next_pools, include_paused=True, limit=1
+                    )
                 except ValueError:
                     cancelled.append(key)
             for key in payload.get("drain_cancel_keys") or []:
@@ -581,7 +610,9 @@ class Router:
                     continue
                 try:
                     new_case = runtime_case(item, next_pools, self.worker)
-                    eligible_topologies(new_case, next_pools, include_paused=False)
+                    eligible_topologies(
+                        new_case, next_pools, include_paused=False, limit=1
+                    )
                 except ValueError:
                     cancelled.append(key)
             doc.update(applied_at=int(time.time()), drain_pending=cancelled)
@@ -978,92 +1009,144 @@ class Router:
             self._admit_plan({**run, "_ci_plan_stage": "cleanup"}, cleanup_plan)
 
     def claim(self, case, *, key=None):
-        all_options = eligible_topologies(case, self.pools, include_paused=True)
-        allowed = candidates(case, self.pools)
-        active = {resource_keys(option) for option in allowed}
-        options = [
-            option
-            for option in all_options
-            if resource_keys(option) in active
-            and not self.draining.intersection(resource_keys(option))
-        ]
+        target_pools, _ = _filter_pool_nodes(
+            case, self.pools, include_paused=True, limit=1
+        )
+        pool = target_pools[case["pool"]]
+        coord_active = getattr(self, "_coordinator_active", False) is True
+        records = self.state.read()
         blocked = set()
-        for r in self.state.read().values():
+        for r in records.values():
             if self.quarantine_enabled and r.get("quarantined"):
-                blocked.update(resource_keys(r.get("allocation", [])))
-        candidate_wait_resources = set()
-        for allocation in options:
-            if any(
-                resource_keys(x["allocation"]) == resource_keys(allocation)
-                and x["until"] > time.time()
-                for x in case.get("_temporarily_unavailable", [])
-            ):
-                continue
-            if blocked.intersection(resource_keys(allocation)):
-                continue
-            candidate_wait_resources.update(resource_keys(allocation))
-            if getattr(self, "_coordinator_active", False) is True:
+                blocked.update(resource_keys(r.get("allocation") or []))
+
+        def snapshot_busy():
+            draining = set(self.draining)
+            active_allocs = []
+            seen_ids: set[str] = set()
+            if coord_active:
+                draining.update(self.coordinator.all_draining_resources())
+                for doc in self.coordinator.all_active_leases():
+                    alloc = doc.get("allocation") or []
+                    if not alloc:
+                        continue
+                    active_allocs.append(alloc)
+                    if doc.get("lease_id"):
+                        seen_ids.add(f"lease:{doc['lease_id']}")
+                    if doc.get("task_key"):
+                        seen_ids.add(f"task:{doc['task_key']}")
+            for rec_key, r in records.items():
+                if r.get("phase") not in {"RESERVED", "RUNNING"}:
+                    continue
+                alloc = r.get("allocation") or []
+                if not alloc:
+                    continue
+                lease_id = (r.get("runtime") or {}).get("lease_id")
+                if (lease_id and f"lease:{lease_id}" in seen_ids) or (
+                    f"task:{rec_key}" in seen_ids
+                ):
+                    continue
+                active_allocs.append(alloc)
+            return draining, busy_resources_for_pool(
+                pool, active_allocs, extra_busy=draining | blocked
+            )
+
+        now = time.time()
+        temp_unavailable = {
+            resource_keys(x["allocation"])
+            for x in case.get("_temporarily_unavailable", [])
+            if x["until"] > now
+        }
+        draining, attempt_busy = snapshot_busy()
+        for _ in range(4):
+            options = candidates(
+                case, target_pools, exclude_resources=attempt_busy, limit=32
+            )
+            had_busy = False
+            for allocation in options:
+                if resource_keys(allocation) in temp_unavailable:
+                    continue
+                if coord_active:
+                    try:
+                        lease = self.coordinator.acquire(
+                            allocation,
+                            owner_worker=self.worker,
+                            owner_zone=self.zone,
+                            pool=case["pool"],
+                            is_production=getattr(self, "is_test", False) is not True,
+                            task_key=key or "",
+                            max_jobs_per_host=pool.get("max_jobs_per_host", 1),
+                            docker=case.get("docker"),
+                            wait_key=key,
+                            enforce_quarantine=self.quarantine_enabled,
+                        )
+                        return lease, {
+                            **case,
+                            "allocation": allocation,
+                            "host_budget_slots": lease.host_budget_slots,
+                            "lease_id": lease.lease_id,
+                            **lease.ports,
+                        }
+                    except ResourceBusy:
+                        had_busy = True
+                        continue
+                stack = ExitStack()
                 try:
-                    lease = self.coordinator.acquire(
-                        allocation,
-                        owner_worker=self.worker,
-                        owner_zone=self.zone,
-                        pool=case["pool"],
-                        is_production=getattr(self, "is_test", False) is not True,
-                        task_key=key or "",
-                        max_jobs_per_host=self.pools[case["pool"]].get(
-                            "max_jobs_per_host", 1
-                        ),
-                        docker=case.get("docker"),
-                        wait_key=key,
-                        enforce_quarantine=self.quarantine_enabled,
+                    root = shared_resource_lock_root()
+                    stack.enter_context(reserve(root / "devices", allocation))
+                    budget = stack.enter_context(
+                        reserve_host_budget(
+                            root / "host-budget",
+                            allocation,
+                            max_jobs_per_host=pool.get("max_jobs_per_host", 1),
+                        )
                     )
-                    return lease, {
+                    ports = stack.enter_context(
+                        reserve_ports(root / "ports", allocation)
+                    )
+                    return stack, {
                         **case,
                         "allocation": allocation,
-                        "host_budget_slots": lease.host_budget_slots,
-                        "lease_id": lease.lease_id,
-                        **lease.ports,
+                        "host_budget_slots": budget,
+                        **ports,
                     }
                 except ResourceBusy:
-                    continue
-            stack = ExitStack()
-            try:
-                root = shared_resource_lock_root()
-                stack.enter_context(reserve(root / "devices", allocation))
-                budget = stack.enter_context(
-                    reserve_host_budget(
-                        root / "host-budget",
-                        allocation,
-                        max_jobs_per_host=self.pools[case["pool"]].get(
-                            "max_jobs_per_host", 1
-                        ),
-                    )
+                    stack.close()
+                    had_busy = True
+                except BaseException:
+                    stack.close()
+                    raise
+            if not had_busy:
+                break
+            draining, refreshed_busy = snapshot_busy()
+            if refreshed_busy.issubset(attempt_busy):
+                break
+            attempt_busy |= refreshed_busy
+        if coord_active and getattr(self, "is_test", False) is not True and key:
+            wait_exclude = draining | blocked
+            has_non_temp = not temp_unavailable or any(
+                resource_keys(alloc) not in temp_unavailable
+                for alloc in candidates(
+                    case,
+                    target_pools,
+                    exclude_resources=wait_exclude,
+                    limit=len(temp_unavailable) + 1,
                 )
-                ports = stack.enter_context(reserve_ports(root / "ports", allocation))
-                return stack, {
-                    **case,
-                    "allocation": allocation,
-                    "host_budget_slots": budget,
-                    **ports,
-                }
-            except ResourceBusy:
-                stack.close()
-            except BaseException:
-                stack.close()
-                raise
-        if (
-            getattr(self, "_coordinator_active", False) is True
-            and getattr(self, "is_test", False) is not True
-            and key
-            and candidate_wait_resources
-        ):
-            self.coordinator.register_production_waiter(
-                key,
-                owner_worker=self.worker,
-                pool=case["pool"],
-                resources=candidate_wait_resources,
             )
+            candidate_wait_resources = (
+                eligible_resource_keys(
+                    case, target_pools, exclude_resources=wait_exclude
+                )
+                if has_non_temp
+                else set()
+            )
+            if candidate_wait_resources:
+                self.coordinator.register_production_waiter(
+                    key,
+                    owner_worker=self.worker,
+                    pool=case["pool"],
+                    resources=candidate_wait_resources,
+                )
         return None
 
     def case_folder(self, key):
