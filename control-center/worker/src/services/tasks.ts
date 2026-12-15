@@ -3,6 +3,7 @@ import type {SqlStore} from "../storage/sqlStore";
 import type {
   CliTaskStatus,
   CliTaskView,
+  QrunPolicy,
   StageTimingKey,
   StageTimingStats,
   TaskTimingsSummary,
@@ -21,8 +22,42 @@ export const MAX_UNFINISHED_PER_USER = 4;
 
 const MAX_NNODES = 16;
 const MAX_NGPUS_PER_NODE = 16;
-const MAX_TIMEOUT_MINUTE = 240;
+const DEFAULT_TIMEOUT_MINUTE = 15;
+const DEFAULT_TIMEOUT_LIMIT_MINUTE = 30;
+const MAX_TIMEOUT_MINUTE = 1440;
 const REPORT_CAS_ATTEMPTS = 3;
+
+export function resolveEffectiveTimeoutLimitMin(
+  policy: QrunPolicy | null | undefined,
+  nowSec: number,
+): number {
+  if (!policy) return DEFAULT_TIMEOUT_LIMIT_MINUTE;
+  const {day_timeout_min: dayMin, night_timeout_min: nightMin, night_start_hour: startH, night_end_hour: endH} = policy;
+  if (
+    !Number.isInteger(dayMin) || dayMin < 1 || dayMin > MAX_TIMEOUT_MINUTE
+    || !Number.isInteger(nightMin) || nightMin < 1 || nightMin > MAX_TIMEOUT_MINUTE
+    || !Number.isInteger(startH) || startH < 0 || startH > 23
+    || !Number.isInteger(endH) || endH < 0 || endH > 23
+  ) {
+    return DEFAULT_TIMEOUT_LIMIT_MINUTE;
+  }
+  if (startH === endH) return dayMin;
+  // Asia/Shanghai (UTC+8, no DST) — matches qrun-next's effective_runtime_limit_seconds().
+  const bjHour = Math.floor(((((Math.floor(nowSec) + 8 * 3600) % 86400) + 86400) % 86400) / 3600);
+  const isNight = startH < endH ? (bjHour >= startH && bjHour < endH) : (bjHour >= startH || bjHour < endH);
+  return isNight ? nightMin : dayMin;
+}
+
+async function clampTaskTimeoutMinute(
+  db: SqlStore,
+  pool: string,
+  requestedMin: number,
+  nowSec: number,
+): Promise<number> {
+  const pools = await loadLatestPools(db);
+  const poolCfg = Object.hasOwn(pools, pool) ? pools[pool] : undefined;
+  return Math.min(requestedMin, resolveEffectiveTimeoutLimitMin(poolCfg?.qrun_policy, nowSec));
+}
 
 const RUNNING_STATUSES = new Set<CliTaskStatus>(["staging", "running", "cancelling"]);
 const TERMINAL_STATUSES = new Set<CliTaskStatus>(["passed", "failed", "timed_out", "cancelled"]);
@@ -404,7 +439,7 @@ export async function submitCliTask(context: Context, input: Record<string, unkn
   if (!pool) invalid("pool");
   const nnodes = integer(input.nnodes ?? 1, "nnodes", 1, MAX_NNODES);
   const ngpusPerNode = integer(input.ngpus_per_node ?? 8, "ngpus_per_node", 1, MAX_NGPUS_PER_NODE);
-  const timeoutMinute = integer(input.timeout_minute ?? 30, "timeout_minute", 1, MAX_TIMEOUT_MINUTE);
+  const requestedTimeout = integer(input.timeout_minute ?? DEFAULT_TIMEOUT_MINUTE, "timeout_minute", 1, MAX_TIMEOUT_MINUTE);
   const imageRef = string(input.image_ref, "image_ref", 512, CLI_IMAGE_REF);
   if (imageRef.includes("..") || imageRef.includes("//")) invalid("image_ref");
   const imageDigest = string(input.image_digest, "image_digest", 128, IMAGE_DIGEST);
@@ -421,6 +456,7 @@ export async function submitCliTask(context: Context, input: Record<string, unkn
     : null;
 
   const db = context.env.DB;
+  const timeoutMinute = await clampTaskTimeoutMinute(db, pool, requestedTimeout, context.now);
   const {created, row} = await insertQueuedCliTask(db, {
     explicitTaskId, versionId, userId, taskName, pool,
     nnodes, ngpusPerNode, timeoutMinute,
@@ -570,6 +606,7 @@ export async function resubmitCliTask(context: Context, idOrVersion: string, inp
     : source.pool;
   if (!pool) invalid("pool");
 
+  const timeoutMinute = await clampTaskTimeoutMinute(db, pool, source.timeout_minute, context.now);
   const {created, row} = await insertQueuedCliTask(db, {
     explicitTaskId,
     versionId: source.version_id,
@@ -578,7 +615,7 @@ export async function resubmitCliTask(context: Context, idOrVersion: string, inp
     pool,
     nnodes: source.nnodes,
     ngpusPerNode: source.ngpus_per_node,
-    timeoutMinute: source.timeout_minute,
+    timeoutMinute,
     imageRef: source.image_ref,
     imageDigest: source.image_digest,
     giteaRepo: source.gitea_repo,
