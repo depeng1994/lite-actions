@@ -498,7 +498,8 @@ def normalize(test, defaults, order, *, run=None):
     timeout = test.timeout or (
         90 if kind == "worker_probe" or kind in LIFECYCLE_KINDS else 7200
     )
-    if type(timeout) is not int or not 1 <= timeout <= 14400:
+    max_timeout = CLI_MAX_TIMEOUT_MINUTES * 60 if kind == "cli" else 14400
+    if type(timeout) is not int or not 1 <= timeout <= max_timeout:
         raise ValueError("invalid execution timeout")
     case = dict(
         case_id=f"case_{order:03d}_{test.test_name}",

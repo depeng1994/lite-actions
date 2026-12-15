@@ -787,7 +787,7 @@ function effectiveTimeoutMinFromPolicy(policy, nowMs = Date.now()) {
   if (!policy) return 30;
   const { day_timeout_min: dayMin, night_timeout_min: nightMin, night_start_hour: startH, night_end_hour: endH } = policy;
   if (startH === endH) return dayMin;
-  const bjHour = Math.floor(((((Math.floor(nowMs / 1000) + 8 * 3600) % 86400) + 86400) % 86400) / 3600);
+  const bjHour = (((Math.floor(nowMs / 3_600_000) + 8) % 24) + 24) % 24;
   const isNight = startH < endH ? (bjHour >= startH && bjHour < endH) : (bjHour >= startH || bjHour < endH);
   return isNight ? nightMin : dayMin;
 }
@@ -901,32 +901,24 @@ function ClusterRow({ target, status, nodes, config, canManage, open, showResour
       </ResourceStatus>
     </td>
     <td className="subtle mono" title={group ? "该设备组上一次查到全部配置卡的时间" : "成员中最近一次查到配置卡的时间"}>{lastSeenDateTime(health.lastSeen)}</td>
-    {canManage && <td>{observeOnly
-      ? <div className="cluster-actions">
-          <SchedulingModeSelect
-            info={schedulingModeInfo}
-            disabled={Boolean(config.pending)}
-            onSelect={(nextMode) => switchSchedulingMode?.(policyTarget, nextMode)}
-          />
-          <QrunOnlySwitch
-            checked={qrunOnlyState.checked}
-            mixed={qrunOnlyState.mixed}
-            stateLabel={qrunOnlyState.stateLabel}
-            disabled={Boolean(config.pending)}
-            onToggle={() => toggleQrunOnly?.(policyTarget, !qrunOnlyState.checked)}
-          />
-          <button className="button small" disabled={Boolean(config.pending)} onClick={() => open({ type: "qrun-policy", target: policyTarget, policy: currentPolicy })}>配置超时</button>
-          <ClusterControls target={target} state={status} config={config} open={open} withPause={false} />
-        </div>
-      : <div className="cluster-actions">
-          <SchedulingModeSelect
-            info={schedulingModeInfo}
-            disabled={Boolean(config.pending)}
-            onSelect={(nextMode) => switchSchedulingMode?.(policyTarget, nextMode)}
-          />
-          {sharePoolTimeout && <button className="button small" disabled={Boolean(config.pending)} onClick={() => open({ type: "qrun-policy", target: policyTarget, policy: currentPolicy })}>配置超时</button>}
-          <ClusterControls target={target} state={status} config={config} open={open} />
-        </div>}</td>}
+    {canManage && <td>
+      <div className="cluster-actions">
+        <SchedulingModeSelect
+          info={schedulingModeInfo}
+          disabled={Boolean(config.pending)}
+          onSelect={(nextMode) => switchSchedulingMode?.(policyTarget, nextMode)}
+        />
+        {observeOnly && <QrunOnlySwitch
+          checked={qrunOnlyState.checked}
+          mixed={qrunOnlyState.mixed}
+          stateLabel={qrunOnlyState.stateLabel}
+          disabled={Boolean(config.pending)}
+          onToggle={() => toggleQrunOnly?.(policyTarget, !qrunOnlyState.checked)}
+        />}
+        {(observeOnly || sharePoolTimeout) && <button className="button small" disabled={Boolean(config.pending)} onClick={() => open({ type: "qrun-policy", target: policyTarget, policy: currentPolicy })}>配置超时</button>}
+        <ClusterControls target={target} state={status} config={config} open={open} withPause={!observeOnly} />
+      </div>
+    </td>}
   </tr>;
 }
 

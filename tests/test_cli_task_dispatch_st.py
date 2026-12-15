@@ -407,6 +407,13 @@ class CliTaskDispatchST(unittest.TestCase):
             self.assertIsNone(client._task_to_run(missing_user))
             self.assertIsNotNone(client._task_to_run(task))
 
+            # CLI tasks accept timeouts > 240m up to 1440m (matching qrun_policy range).
+            long_task = {**task, "timeout_minute": 360}
+            long_run = client._task_to_run(long_task)
+            self.assertIsNotNone(long_run)
+            plan = client.ci_request(long_run)
+            self.assertEqual(plan["cases"][0]["execution_timeout_seconds"], 360 * 60)
+
     def test_run_stage_exception_fills_nonzero_exit_codes_after_prepare_succeeds(
         self,
     ) -> None:

@@ -43,7 +43,7 @@ export function resolveEffectiveTimeoutLimitMin(
   }
   if (startH === endH) return dayMin;
   // Asia/Shanghai (UTC+8, no DST) — matches qrun-next's effective_runtime_limit_seconds().
-  const bjHour = Math.floor(((((Math.floor(nowSec) + 8 * 3600) % 86400) + 86400) % 86400) / 3600);
+  const bjHour = (((Math.floor(nowSec / 3600) + 8) % 24) + 24) % 24;
   const isNight = startH < endH ? (bjHour >= startH && bjHour < endH) : (bjHour >= startH || bjHour < endH);
   return isNight ? nightMin : dayMin;
 }
