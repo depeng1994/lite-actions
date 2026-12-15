@@ -972,6 +972,7 @@ export async function cluster(context: Context) {
           owner: value.owner, type: value.type, enabled: value.enabled,
           observe_only: Boolean(value.observe_only),
           visibility: value.visibility ?? "public",
+          ...(value.qrun_policy ? {qrun_policy: value.qrun_policy} : {}),
           paused: !value.observe_only && value.enabled === false || Boolean(value.paused),
           draining: isPoolDraining(poolName),
           health: poolHealth,

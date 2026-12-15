@@ -643,7 +643,7 @@ export function QrunPolicyDialog({ target, currentPolicy, close, save }) {
     return { value };
   };
 
-  return <Dialog title="配置 qrun-next 超时策略" subtitle={`${target.worker} / ${target.pool}${target.node ? ` · ${target.label}` : "（Pool 默认策略）"}`} close={close}>
+  return <Dialog title="配置超时策略" subtitle={`${target.worker} / ${target.pool}${target.node ? ` · ${target.label}` : "（Pool 默认策略）"}`} close={close}>
     <form onSubmit={(event) => {
       event.preventDefault();
       const day = parseIntField(dayTimeoutMin, "白天超时（分钟）", 1, 1440);
@@ -678,7 +678,7 @@ export function QrunPolicyDialog({ target, currentPolicy, close, save }) {
           <input type="number" min={0} max={23} step={1} required value={nightEndHour}
             onChange={(event) => { setNightEndHour(event.target.value); setError(""); }} />
         </label>
-        <p className="subtle span-two">按北京时间（Asia/Shanghai）整点自动切换；若开始与结束整点相同，则全天使用白天超时。主机采集器将自动热更新至 qrun-next。</p>
+        <p className="subtle span-two">按北京时间（Asia/Shanghai）整点自动切换；若开始与结束整点相同，则全天使用白天超时。单任务默认 15 分钟，超过当前生效上限时按上限截断执行。</p>
         {error && <p role="alert" className="form-error span-two">{error}</p>}
       </div>
       <DialogActions close={close}><button className="button primary" type="submit">保存策略</button></DialogActions>

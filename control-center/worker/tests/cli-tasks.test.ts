@@ -1,6 +1,6 @@
 import {beforeAll, beforeEach, expect, test} from "vitest";
 import type {Context, Env} from "../src/router";
-import {moveCliTaskUp} from "../src/services/tasks";
+import {moveCliTaskUp, resolveEffectiveTimeoutLimitMin} from "../src/services/tasks";
 import type {SqlStore} from "../src/storage/sqlStore";
 import type {CliTaskView} from "../src/types/api";
 import {hmac, sha256} from "../src/utils/crypto";
@@ -358,4 +358,77 @@ test("moveCliTaskUp conflict leaves zero partial writes and no duplicate queue_p
     {task_id: "t-race-2", status: "staging", queue_priority: 2},
     {task_id: "t-race-3", status: "queued", queue_priority: 3},
   ]);
+});
+
+test("cli task submit and resubmit enforce pool day/night timeout ceiling (default 15m, clamped to policy)", async () => {
+  const policy = {day_timeout_min: 30, night_timeout_min: 120, night_start_hour: 22, night_end_hour: 8};
+  const dayNow = Math.floor(Date.parse("2026-12-15T14:00:00+08:00") / 1000);
+  const nightNow = Math.floor(Date.parse("2026-12-15T23:00:00+08:00") / 1000);
+  expect(resolveEffectiveTimeoutLimitMin(policy, dayNow)).toBe(30);
+  expect(resolveEffectiveTimeoutLimitMin(policy, nightNow)).toBe(120);
+  expect(resolveEffectiveTimeoutLimitMin({...policy, night_start_hour: 8, night_end_hour: 8}, nightNow)).toBe(30);
+
+  await db.prepare(
+    "INSERT INTO pools_configs (revision, sha256, config_json, created_by, created_at) VALUES (2, 'sha-pol', ?, 'admin', ?)",
+  ).bind(
+    JSON.stringify({"a5-share-blue": {...DEFAULT_POOLS_CONFIG["a5-share-blue"], qrun_policy: policy}}),
+    dayNow,
+  ).run();
+
+  // Omitted timeout_minute defaults to 15m.
+  const defPayload = makePayload({task_id: "t-to-def"});
+  delete (defPayload as Record<string, unknown>).timeout_minute;
+  const defResp = await request("/tasks", {
+    method: "POST", headers: hostHeaders("u_to1"), data: defPayload, now: dayNow,
+  }, envConfig);
+  expect(defResp.status).toBe(201);
+  expect((await defResp.json<CliTaskView>()).timeout_minute).toBe(15);
+
+  // Daytime 90m request clamped to day_timeout_min=30.
+  const dayResp = await request("/tasks", {
+    method: "POST", headers: hostHeaders("u_to1"), data: makePayload({task_id: "t-to-day", timeout_minute: 90}), now: dayNow,
+  }, envConfig);
+  expect(dayResp.status).toBe(201);
+  expect((await dayResp.json<CliTaskView>()).timeout_minute).toBe(30);
+
+  // Nighttime 90m request honored (< night_timeout_min=120); 300m clamped to 120.
+  const nightResp = await request("/tasks", {
+    method: "POST", headers: hostHeaders("u_to2"), data: makePayload({task_id: "t-to-night", timeout_minute: 90}), now: nightNow,
+  }, envConfig);
+  expect(nightResp.status).toBe(201);
+  expect((await nightResp.json<CliTaskView>()).timeout_minute).toBe(90);
+
+  const nightClampResp = await request("/tasks", {
+    method: "POST", headers: hostHeaders("u_to2"), data: makePayload({task_id: "t-to-nclamp", timeout_minute: 300}), now: nightNow,
+  }, envConfig);
+  expect(nightClampResp.status).toBe(201);
+  expect((await nightClampResp.json<CliTaskView>()).timeout_minute).toBe(120);
+
+  // Resubmitting nighttime 90m task during daytime clamps to 30m.
+  const resubResp = await request("/tasks/t-to-night/resubmit", {
+    method: "POST", headers: hostHeaders("u_to2"), data: {task_id: "t-to-resub"}, now: dayNow,
+  }, envConfig);
+  expect(resubResp.status).toBe(201);
+  expect((await resubResp.json<CliTaskView>()).timeout_minute).toBe(30);
+
+  // Pool day_timeout_min < 15 also clamps omitted default (15m -> 10m), and /public/cluster exposes qrun_policy.
+  const tightPolicy = {day_timeout_min: 10, night_timeout_min: 60, night_start_hour: 22, night_end_hour: 8};
+  await db.prepare(
+    "INSERT INTO pools_configs (revision, sha256, config_json, created_by, created_at) VALUES (3, 'sha-pol3', ?, 'admin', ?)",
+  ).bind(
+    JSON.stringify({"a5-share-blue": {...DEFAULT_POOLS_CONFIG["a5-share-blue"], qrun_policy: tightPolicy}}),
+    dayNow + 1,
+  ).run();
+  const tightPayload = makePayload({task_id: "t-to-tight"});
+  delete (tightPayload as Record<string, unknown>).timeout_minute;
+  const tightResp = await request("/tasks", {
+    method: "POST", headers: hostHeaders("u_to3"), data: tightPayload, now: dayNow + 1,
+  }, envConfig);
+  expect(tightResp.status).toBe(201);
+  expect((await tightResp.json<CliTaskView>()).timeout_minute).toBe(10);
+
+  const pubResp = await request("/public/cluster", {headers: hostHeaders()}, envConfig);
+  expect(pubResp.status).toBe(200);
+  const pubBody = await pubResp.json<{config: Record<string, {qrun_policy?: unknown}>}>();
+  expect(pubBody.config["a5-share-blue"]?.qrun_policy).toEqual(tightPolicy);
 });

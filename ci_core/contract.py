@@ -113,7 +113,7 @@ CLI_TASK_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
 CLI_FORBIDDEN_ENV_KEYS = frozenset({"BASH_ENV", "ENV", "SHELLOPTS", "IFS"})
 CLI_MAX_NODES = 16
 CLI_MAX_GPUS_PER_NODE = 16
-CLI_MAX_TIMEOUT_MINUTES = 240
+CLI_MAX_TIMEOUT_MINUTES = 1440
 MAX_ENV_KEYS = 128
 CLI_MAX_CMD_LEN = 4096
 MAX_ENV_VAL_LEN = 4096
@@ -558,7 +558,8 @@ def normalize(test, defaults, order, *, run=None):
     timeout = test.timeout or (
         90 if kind == "worker_probe" or kind in LIFECYCLE_KINDS else 7200
     )
-    if type(timeout) is not int or not 1 <= timeout <= 14400:
+    max_timeout = CLI_MAX_TIMEOUT_MINUTES * 60 if kind == "cli" else 14400
+    if type(timeout) is not int or not 1 <= timeout <= max_timeout:
         raise ValueError("invalid execution timeout")
     case = dict(
         case_id=f"case_{order:03d}_{test.test_name}",

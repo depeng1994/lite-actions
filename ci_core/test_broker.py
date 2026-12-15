@@ -46,7 +46,7 @@ from ci_core.plan import verify_definition
 from ci_core.registry import approve_case_environment
 from ci_core.reporting import case_passed, post, progress, report
 from ci_core.resources import ResourceBusy
-from ci_core.scheduler import candidates
+from ci_core.scheduler import busy_resources_for_pool, candidates
 from ci_core.ssh_runner import (
     StageDiskLow,
     remote_lease_dir,
@@ -1331,7 +1331,33 @@ class TestBrokerServer:
                     case = {**case, "resolved_image_ref": default_ref}
 
             last_busy = "RESOURCE_BUSY"
-            for allocation in candidates(case, self.pools):
+            pool_cfg = self.pools[case["pool"]]
+
+            def broker_busy():
+                return busy_resources_for_pool(
+                    pool_cfg,
+                    [
+                        doc.get("allocation") or []
+                        for doc in self.coordinator.all_active_leases()
+                    ],
+                    extra_busy=self.coordinator.all_draining_resources(),
+                )
+
+            def iter_candidates():
+                attempt_busy = broker_busy()
+                for _ in range(4):
+                    options = candidates(
+                        case, self.pools, exclude_resources=attempt_busy, limit=32
+                    )
+                    if not options:
+                        return
+                    yield from options
+                    refreshed = broker_busy()
+                    if refreshed.issubset(attempt_busy):
+                        return
+                    attempt_busy |= refreshed
+
+            for allocation in iter_candidates():
                 if cancel.is_set():
                     return self._publish_result(
                         key,
