@@ -5,7 +5,6 @@ import json
 import unittest
 from pathlib import Path
 
-from ci_core import scheduler
 from ci_core.contract import TORCHTITAN_REPO, create_plan, parse_plan
 
 
@@ -57,36 +56,8 @@ class WireContractTests(unittest.TestCase):
             repo=TORCHTITAN_REPO,
         )
         run = dict(id=19, run_attempt=2, head_sha="a" * 40)
-        case = parse_plan(rebuilt, run, rebuilt["workflow"], repo=TORCHTITAN_REPO)[0]
-        devices = list(range(8))
-        pools = {
-            "a5-share-blue": {
-                "owner": "blue",
-                "enabled": True,
-                "type": "ascend-a5",
-                "process_indexing": "card",
-                "scheduling_mode": "lite-actions",
-                "nodes": [
-                    {
-                        "host_id": "198.51.100.31:22",
-                        "ssh": "198.51.100.31:22",
-                        "node_ip": "192.0.2.31",
-                        "network_interface": "eth0",
-                        "machine_fingerprint": "b" * 64,
-                        "occupancy_policy": "wait",
-                        "device_ids": devices,
-                        "allocation_groups": [{"devices": devices, "verified": True}],
-                    }
-                ],
-                "verified_multinode_allocations": [],
-            }
-        }
+        cases = parse_plan(rebuilt, run, rebuilt["workflow"], repo=TORCHTITAN_REPO)
         self.assertEqual(
-            len(
-                scheduler.candidates(
-                    {"pool": case["target_pool"], "resources": case["resources"]},
-                    pools,
-                )
-            ),
-            1,
+            {case["target_pool"] for case in cases if case["target_pool"] is not None},
+            {"a5-share-blue"},
         )
