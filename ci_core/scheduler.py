@@ -1,5 +1,6 @@
 """Discover complete, verified resource allocations for the scheduler."""
 
+from collections.abc import Iterable
 from ipaddress import ip_address
 from itertools import combinations, islice, product
 
@@ -32,17 +33,18 @@ def _eligible_groups(
     if pool.get("paused") and not include_paused:
         return None
     excluded = set(exclude_resources)
-    ordered_hosts = sorted(
-        pool["nodes"], key=lambda node: (node.get("priority", 0), node["host_id"])
-    )
+    active_hosts = [
+        host
+        for host in sorted(
+            pool["nodes"], key=lambda node: (node.get("priority", 0), node["host_id"])
+        )
+        if not host.get("probe_unavailable")
+        and (include_paused or node_scheduling_mode(pool, host) == "lite-actions")
+        and (include_paused or not host.get("paused"))
+    ]
     eligible = []
-    for host in ordered_hosts:
-        if host.get("probe_unavailable"):
-            continue
-        if not include_paused and node_scheduling_mode(pool, host) != "lite-actions":
-            continue
-        if host.get("paused") and not include_paused:
-            continue
+    for host in active_hosts:
+        host_id = host["host_id"]
         for group in host.get("allocation_groups", []):
             if group.get("probe_unavailable"):
                 continue
@@ -50,21 +52,11 @@ def _eligible_groups(
                 continue
             devices = group["devices"]
             if group.get("verified") and len(devices) == ngpu:
-                entry = {"host_id": host["host_id"], "devices": list(devices)}
-                if excluded and excluded.intersection(resource_keys([entry])):
+                if excluded and any((host_id, d) in excluded for d in devices):
                     continue
-                eligible.append(entry)
+                eligible.append({"host_id": host_id, "devices": list(devices)})
     if nodes == 1 and not eligible:
-        for host in ordered_hosts:
-            if host.get("probe_unavailable"):
-                continue
-            if (
-                not include_paused
-                and node_scheduling_mode(pool, host) != "lite-actions"
-            ):
-                continue
-            if host.get("paused") and not include_paused:
-                continue
+        for host in active_hosts:
             groups = host.get("allocation_groups", [])
             if len(groups) < 2 or not all(
                 group.get("verified")
@@ -75,34 +67,96 @@ def _eligible_groups(
                 continue
             combined = sorted({d for g in groups for d in g["devices"]})
             if len(combined) == ngpu and combined == sorted(host.get("device_ids", [])):
-                entry = {"host_id": host["host_id"], "devices": combined}
-                if excluded and excluded.intersection(resource_keys([entry])):
+                host_id = host["host_id"]
+                if excluded and any((host_id, d) in excluded for d in combined):
                     continue
-                eligible.append(entry)
+                eligible.append({"host_id": host_id, "devices": combined})
     return eligible
 
 
-def _iter_open_multinode(eligible: list[dict], hosts: dict, nodes: int):
-    by_host: dict[str, list[dict]] = {}
+def _open_multinode_buckets(eligible: list[dict], hosts: dict) -> list[list[dict]]:
+    # Group directly by parsed node_ip: since each host_id has one node_ip,
+    # picking `nodes` distinct buckets guarantees both distinct host_id and
+    # distinct node_ip without spinning through duplicate-IP combinations.
+    by_ip: dict[object, list[dict]] = {}
     for group in eligible:
-        by_host.setdefault(group["host_id"], []).append(group)
-    host_entries = []
-    for host_id, groups in by_host.items():
-        raw_ip = hosts[host_id].get("node_ip")
+        raw_ip = hosts[group["host_id"]].get("node_ip")
         if not isinstance(raw_ip, str):
             continue
         try:
             parsed_ip = ip_address(raw_ip)
         except ValueError:
             continue
-        host_entries.append((parsed_ip, groups))
-    for combo in combinations(host_entries, nodes):
-        if len({ip for ip, _ in combo}) != nodes:
-            continue
-        for bundle in product(*(groups for _, groups in combo)):
+        by_ip.setdefault(parsed_ip, []).append(group)
+    return list(by_ip.values())
+
+
+def _iter_open_multinode(eligible: list[dict], hosts: dict, nodes: int):
+    buckets = _open_multinode_buckets(eligible, hosts)
+    count = len(buckets)
+    if count < nodes:
+        return
+    # Yield disjoint slices first (e.g. [0..7], [8..15] on a 16-node pool), then
+    # cyclic rotated windows so bounded callers (claim, queue_telemetry) cover
+    # every host without prefix-locking even when count is not a multiple of nodes.
+    seen: set[tuple[int, ...]] = set()
+    seeds: list[tuple[int, ...]] = []
+    for start in range(0, count - nodes + 1, nodes):
+        idxs = tuple(range(start, start + nodes))
+        seen.add(idxs)
+        seeds.append(idxs)
+    for start in range(1, count):
+        idxs = tuple(sorted((start + offset) % count for offset in range(nodes)))
+        if idxs not in seen:
+            seen.add(idxs)
+            seeds.append(idxs)
+    for idxs in seeds:
+        for bundle in product(*(buckets[i] for i in idxs)):
             yield [
                 {"host_id": g["host_id"], "devices": list(g["devices"])} for g in bundle
             ]
+    for idxs in combinations(range(count), nodes):
+        if idxs in seen:
+            continue
+        for bundle in product(*(buckets[i] for i in idxs)):
+            yield [
+                {"host_id": g["host_id"], "devices": list(g["devices"])} for g in bundle
+            ]
+
+
+def busy_resources_for_pool(
+    pool: dict,
+    active_allocations: Iterable[list[dict]],
+    *,
+    extra_busy: Iterable[tuple[str, int]] = (),
+) -> set[tuple[str, int]]:
+    """Return all (host_id, device_id) keys unavailable due to leases or host budget."""
+    busy = set(extra_busy)
+    host_jobs: dict[str, int] = {}
+    for alloc in active_allocations:
+        if not alloc:
+            continue
+        seen_hosts = set()
+        for entry in alloc:
+            host_id = entry["host_id"]
+            seen_hosts.add(host_id)
+            for d in entry["devices"]:
+                busy.add((host_id, d))
+        for host_id in seen_hosts:
+            host_jobs[host_id] = host_jobs.get(host_id, 0) + 1
+    max_jobs = pool.get("max_jobs_per_host", 1)
+    if max_jobs >= 1 and host_jobs:
+        for host in pool.get("nodes", []):
+            host_id = host["host_id"]
+            if host_jobs.get(host_id, 0) >= max_jobs:
+                devices = host.get("device_ids") or [
+                    d
+                    for g in host.get("allocation_groups", [])
+                    for d in g.get("devices", [])
+                ]
+                for d in devices:
+                    busy.add((host_id, d))
+    return busy
 
 
 def candidates(
@@ -118,6 +172,8 @@ def candidates(
     if nodes < 1 or ngpu < 1:
         raise ValueError("invalid requested topology")
     pool = pools[case["pool"]]
+    if limit is not None and limit <= 0:
+        return []
     eligible = _eligible_groups(
         pool,
         nodes,
@@ -143,7 +199,7 @@ def candidates(
     # Explicit verified_multinode_allocations acts as an optional allowlist
     # (used by heterogeneous pools like A3). When empty/omitted, any combination
     # of distinct eligible hosts with distinct node_ips is allowed.
-    known = list(pool.get("verified_multinode_allocations", []))
+    known = list(pool.get("verified_multinode_allocations") or [])
     hosts = {host["host_id"]: host for host in pool["nodes"]}
     if not known:
         return list(islice(_iter_open_multinode(eligible, hosts, nodes), limit))
@@ -174,6 +230,48 @@ def candidates(
     return result
 
 
+def eligible_resource_keys(
+    case: dict,
+    pools: dict,
+    *,
+    include_paused: bool = False,
+    exclude_resources=(),
+) -> set[tuple[str, int]]:
+    """Return the full union of resource keys participating in valid topologies."""
+    spec = case["resources"]
+    nodes, ngpu = spec["nodes"], spec["devices_per_node"]
+    if nodes < 1 or ngpu < 1:
+        raise ValueError("invalid requested topology")
+    pool = pools[case["pool"]]
+    known = list(pool.get("verified_multinode_allocations") or [])
+    if nodes == 1 or known:
+        keys: set[tuple[str, int]] = set()
+        for alloc in candidates(
+            case,
+            pools,
+            include_paused=include_paused,
+            exclude_resources=exclude_resources,
+        ):
+            keys.update(resource_keys(alloc))
+        return keys
+    eligible = _eligible_groups(
+        pool,
+        nodes,
+        ngpu,
+        include_paused=include_paused,
+        exclude_resources=exclude_resources,
+    )
+    if not eligible:
+        return set()
+    hosts = {host["host_id"]: host for host in pool["nodes"]}
+    buckets = _open_multinode_buckets(eligible, hosts)
+    if len(buckets) < nodes:
+        return set()
+    return {
+        (g["host_id"], d) for bucket in buckets for g in bucket for d in g["devices"]
+    }
+
+
 def validate_allocation(
     case: dict, pools: dict, allocation: list[dict], *, include_paused: bool = False
 ) -> None:
@@ -185,7 +283,7 @@ def validate_allocation(
     if nodes < 1 or ngpu < 1:
         raise ValueError("invalid requested topology")
     pool = pools[case["pool"]]
-    known = list(pool.get("verified_multinode_allocations", []))
+    known = list(pool.get("verified_multinode_allocations") or [])
     if nodes == 1 or known:
         if not any(
             resource_keys(item) == expected
