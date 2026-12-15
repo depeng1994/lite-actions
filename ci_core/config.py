@@ -551,7 +551,7 @@ def resolve_pool_default_docker(pool, *, kind):
     return next(iter(bindings))
 
 
-def runtime_case(item, pools, worker):
+def runtime_case(item, pools, worker, image=None):
     identity = parse_worker_identity(worker)
     if "worker" in item and item["worker"] != worker:
         raise ValueError("CASE_WORKER_MISMATCH")
@@ -576,6 +576,8 @@ def runtime_case(item, pools, worker):
     )
     if item["kind"] == "cli":
         case["cli"] = item["cli"]
+    if image is not None:
+        case["image"] = image
     return case
 
 

@@ -142,6 +142,55 @@ CASE_KEYS = {
     "execution_timeout_seconds",
 }
 OPTIONAL_CASE_KEYS = {"env_vars", "lifecycle", "cli"}
+PLAN_KEYS = frozenset(
+    {
+        "schema",
+        "repo",
+        "workflow",
+        "run_id",
+        "attempt",
+        "sha",
+        "defaults",
+        "cases",
+        "plan_digest",
+    }
+)
+# The image that a plan asks the platform to build from the tested source before its cases
+# run in a container of it.
+IMAGE_KEYS = frozenset({"dockerfile", "context", "build_args", "reference", "mounts"})
+IMAGE_PATH = re.compile(r"(?!.*(?:\.\.|//))[A-Za-z0-9.][A-Za-z0-9._/-]{0,200}\Z")
+IMAGE_REFERENCE = re.compile(r"(?!.*(?:\.\.|//))[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}\Z")
+IMAGE_HOST_PATH = re.compile(r"(?!.*(?:\.\.|//))/[A-Za-z0-9_./-]{1,200}\Z")
+
+
+def parse_image(image):
+    """Check the image that a plan asks to build; the paths are inside the tested source."""
+    if not isinstance(image, dict) or not {"dockerfile"} <= set(image) <= IMAGE_KEYS:
+        raise ValueError("invalid plan image")
+    for key, default in (("dockerfile", None), ("context", ".")):
+        value = image.get(key, default)
+        if not isinstance(value, str) or not IMAGE_PATH.fullmatch(value):
+            raise ValueError("invalid plan image")
+    args = image.get("build_args", {})
+    if not isinstance(args, dict) or any(
+        not isinstance(key, str)
+        or not ENV_KEY_RE.fullmatch(key)
+        or not isinstance(value, str)
+        or "\n" in value
+        for key, value in args.items()
+    ):
+        raise ValueError("invalid plan image")
+    reference = image.get("reference")
+    if reference is not None and (
+        not isinstance(reference, str) or not IMAGE_REFERENCE.fullmatch(reference)
+    ):
+        raise ValueError("invalid plan image")
+    mounts = image.get("mounts", [])
+    if not isinstance(mounts, list) or any(
+        not isinstance(path, str) or not IMAGE_HOST_PATH.fullmatch(path)
+        for path in mounts
+    ):
+        raise ValueError("invalid plan image")
 
 
 def parse_worker_identity(worker_id: object) -> dict:
@@ -539,7 +588,16 @@ def normalize(test, defaults, order, *, run=None):
 
 
 def create_plan(
-    cases, *, run_id, attempt, sha, workflow, defaults, repo=REPO, provider="github"
+    cases,
+    *,
+    run_id,
+    attempt,
+    sha,
+    workflow,
+    defaults,
+    repo=REPO,
+    provider="github",
+    image=None,
 ):
     plan = dict(
         schema=3,
@@ -551,6 +609,8 @@ def create_plan(
         defaults=defaults,
         cases=cases,
     )
+    if image is not None:
+        plan["image"] = image
     plan["plan_digest"] = digest(plan)
     parse_plan(
         plan,
@@ -583,18 +643,15 @@ def parse_plan(plan, run, workflow, *, repo=REPO):
         trusted_gitcode_repositories() if gitcode else trusted_repositories()
     ):
         raise ValueError("unsupported plan repository")
-    if not isinstance(plan, dict) or set(plan) != {
-        "schema",
-        "repo",
-        "workflow",
-        "run_id",
-        "attempt",
-        "sha",
-        "defaults",
-        "cases",
-        "plan_digest",
-    }:
+    if (
+        not isinstance(plan, dict)
+        or not PLAN_KEYS <= set(plan)
+        or set(plan) - PLAN_KEYS - {"image"}
+    ):
         raise ValueError("invalid plan structure")
+    image = plan.get("image")
+    if image is not None:
+        parse_image(image)
     run_id = plan["run_id"]
     valid_run_id = (
         isinstance(run_id, str) and bool(CLI_TASK_ID.fullmatch(run_id))
@@ -639,6 +696,12 @@ def parse_plan(plan, run, workflow, *, repo=REPO):
             or set(c) - CASE_KEYS - OPTIONAL_CASE_KEYS
         ):
             raise ValueError("invalid case structure")
+        if (
+            image is not None
+            and c["docker"] is None
+            and c["kind"] not in {"worker_probe", *LIFECYCLE_KINDS}
+        ):
+            raise ValueError("image plan requires a docker name")
         if not isinstance(c["test_id"], str) or not TEST.fullmatch(c["test_id"]):
             raise ValueError("duplicate/invalid test")
         prior = seen.get(c["test_id"])

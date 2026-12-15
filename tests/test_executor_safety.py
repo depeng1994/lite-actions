@@ -561,6 +561,120 @@ class ExecutorSafetyTests(unittest.TestCase):
                 self.assertFalse(record["quarantined"])
                 mocks.launch.assert_called_once()
 
+    def test_plan_image_is_built_before_the_case_and_its_container_removed_after(self):
+        import json
+
+        from ci_core.config import load
+        from ci_core.executor import task_dir
+
+        binding = {
+            "container_id": "c" * 64,
+            "image_id": "sha256:" + "d" * 64,
+            "image_ref": "team/vllm-ascend:aaaaaaaaaaaa",
+        }
+        commands = []
+
+        def node_run(host, script, **kwargs):
+            commands.append((host, script))
+            if "docker create" in script:
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=f"IMAGE BUILT {binding['image_id']} {binding['container_id']}\n",
+                )
+            return SimpleNamespace(returncode=0, stdout="")
+
+        def launch(*args, **kwargs):
+            kwargs["stdout"].write("CASE_RESULT smoke PASS 0\n")
+            return Mock(poll=Mock(return_value=0), returncode=0)
+
+        case = {
+            **self.case,
+            "image": {
+                "dockerfile": "Dockerfile.model",
+                "reference": "team/vllm-ascend",
+                "build_args": {"SOC_VERSION": "ascend950dt_9582"},
+                "mounts": ["/models"],
+            },
+            "_ci_stage_archive": "/tmp/source.tar.gz",
+        }
+        stack, mocks = self.boundaries()
+        with (
+            stack,
+            patch(
+                "ci_core.ssh_runner.stage",
+                return_value="/var/lib/lite-actions/runs/task/node0",
+            ),
+            patch("ci_core.image_build.ssh_run", side_effect=node_run),
+        ):
+            mocks.launch.side_effect = launch
+            result = execute(case, self.run, root=self.root)
+
+        self.assertEqual(result.exit_code, 0)
+        self.assertIn("IMAGE_BUILT host=192.0.2.10:22", result.log.read_text())
+        # The source of the case is the build context; the workspace and the lease directory
+        # of the platform are mounted into the container that the case launches in.
+        build = commands[0][1]
+        self.assertIn(
+            "-f /var/lib/lite-actions/runs/task/node0/repo/Dockerfile.model", build
+        )
+        self.assertIn("--build-arg SOC_VERSION=ascend950dt_9582", build)
+        self.assertIn("team/vllm-ascend:aaaaaaaaaaaa", build)
+        self.assertIn(
+            "--mount type=bind,src=/var/lib/lite-actions/runs,"
+            "target=/var/lib/lite-actions/runs",
+            build,
+        )
+        self.assertIn("target=/run/lite-actions-leases", build)
+        # The cards of the node and the read-only host paths of the plan reach the container.
+        _, node_pools = load(self.root, "blue")
+        cards = node_pools["pool_blue"]["nodes"][0]["device_ids"]
+        self.assertIn(f"for card in {' '.join(map(str, cards))}; do", build)
+        self.assertIn('if [ -e "/dev/davinci$card" ]', build)
+        self.assertIn(" /models", build)
+        self.assertEqual(
+            [script for _, script in commands if script.startswith("docker rm -f")],
+            ["docker rm -f " + "c" * 64 + " >/dev/null"],
+        )
+        # The launch works with the container as with any container registered on the node.
+        runtime = json.loads(
+            (task_dir(self.run, self.root) / "runtime-case.json").read_text()
+        )
+        self.assertEqual(
+            runtime["pools_snapshot"]["pool_blue"]["nodes"][0]["environments"][
+                "training"
+            ],
+            binding,
+        )
+
+    def test_failed_plan_image_build_ends_the_case_before_the_launch(self):
+        commands = []
+
+        def node_run(host, script, **kwargs):
+            commands.append(script)
+            return SimpleNamespace(returncode=1, stdout="", stderr="Step 2 : RUN pip\n")
+
+        case = {
+            **self.case,
+            "image": {"dockerfile": "Dockerfile.model"},
+            "_ci_stage_archive": "/tmp/source.tar.gz",
+        }
+        stack, mocks = self.boundaries()
+        with (
+            stack,
+            patch(
+                "ci_core.ssh_runner.stage",
+                return_value="/var/lib/lite-actions/runs/task/node0",
+            ),
+            patch("ci_core.image_build.ssh_run", side_effect=node_run),
+        ):
+            result = execute(case, self.run, root=self.root)
+
+        self.assertEqual(result.exit_code, 125)
+        self.assertIn("IMAGE_BUILD_FAILED host=192.0.2.10:22", result.log.read_text())
+        self.assertIn("Step 2 : RUN pip", result.log.read_text())
+        mocks.launch.assert_not_called()
+        self.assertFalse(any(script.startswith("docker rm -f") for script in commands))
+
 
 class TestTransientSshRetry(unittest.TestCase):
     def test_transport_command_uses_30s_connect_timeout(self):

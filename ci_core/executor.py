@@ -1471,6 +1471,54 @@ def execute_cli(case: dict, run: dict, *, root: Path = BASE) -> Execution:
     )
 
 
+def build_plan_image(case: dict, pools: dict, run: dict, *, evidence=None) -> list:
+    """Build the image of the plan on the nodes of the case and register its container there.
+
+    The source archive of the case is the build context. The container that the image starts
+    replaces the container that the node would otherwise hold under the docker name of the
+    case. The list of the started containers is returned for their removal at the end.
+    """
+    from ci_core.image_build import image_reference, start, stop
+    from ci_core.ssh_runner import remote_lease_dir, stage
+
+    archive = case.get("_ci_stage_archive")
+    if not archive:
+        raise ValueError("IMAGE_SOURCE_MISSING")
+    archive = Path(archive)
+    sha = run.get("_ci_execution_sha", run["head_sha"])
+    reference = image_reference(case["image"], sha)
+    pool = pools[case["pool"]]
+    lookup = {node["host_id"]: node for node in pool["nodes"]}
+    started = []
+    try:
+        for position, allocated in enumerate(case["allocation"]):
+            node = lookup[allocated["host_id"]]
+            stage_root = stage_root_for(pool, node)
+            workspace = {**node, "position": position}
+            base = f"{stage_root}/{remote_task_name(run)}"
+            source = stage(workspace, base, archive, sha) + "/repo"
+            binding = start(
+                workspace,
+                case["image"],
+                source,
+                reference,
+                devices=list(node["device_ids"]),
+                mounts={stage_root: "rw", remote_lease_dir(): "rw"},
+                extra_mounts=tuple(case["image"].get("mounts", ())),
+                evidence=evidence,
+            )
+            node.setdefault("environments", {})[case["docker"]] = binding
+            started.append((node, binding))
+    except Exception:
+        for node, binding in started:
+            try:
+                stop(node, binding)
+            except (RuntimeError, OSError, subprocess.SubprocessError):
+                pass
+        raise
+    return started
+
+
 def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
     if not case.get("enabled"):
         raise ValueError("disabled case")
@@ -1537,11 +1585,17 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
     prelaunch_busy = False
     stream = logfile.open("w", encoding="utf-8")
     os.chmod(logfile, DIAGNOSTIC_FILE_MODE)
+    built = []
     with stream:
         rc = 125
         try:
             if cancel is not None and cancel.is_set():
                 raise InterruptedError("cancelled before launch")
+            if case.get("image"):
+                built = build_plan_image(case, pools, run, evidence=stream)
+                # The launch reads the nodes from this file, so it has to see the containers.
+                case["pools_snapshot"] = pools
+                runtime_file.write_text(json.dumps(case) + "\n")
             check_a5_multinode_rootinfo(case, pools, evidence=stream)
             reclaim_started = True
             remote_preflight(
@@ -1860,6 +1914,16 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
         rc = 130
     if locator is None and "_ci_worker_address" in run:
         locator = {"host": run["_ci_worker_address"], "path": str(logfile)}
+    # The log of a case is read from its container, so the container goes last.
+    from ci_core.image_build import stop as stop_plan_image
+
+    for node, binding in built:
+        try:
+            stop_plan_image(node, binding)
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            logging.exception(
+                "container of the plan image left on %s", node.get("host_id")
+            )
     return Execution(
         rc,
         excerpt[:20],

@@ -113,7 +113,7 @@ def eligible_topologies(case, pools, *, include_paused=False):
     ]
     if not options:
         raise ValueError("NO_CAPABLE_TOPOLOGY")
-    if case.get("docker"):
+    if case.get("docker") and not case.get("image"):
         options = [
             a
             for a in options
@@ -156,7 +156,7 @@ def queue_telemetry(worker, pools, records, quarantine):
             continue
         queue = rows.setdefault((pool, kind), [])
         try:
-            case = runtime_case(item, pools, worker)
+            case = runtime_case(item, pools, worker, image=record.get("image"))
             options = eligible_topologies(case, pools)
         except ValueError:
             options = []
@@ -561,12 +561,16 @@ class Router:
                 }:
                     continue
                 try:
-                    old_case = runtime_case(item, self.pools, self.worker)
+                    old_case = runtime_case(
+                        item, self.pools, self.worker, image=record.get("image")
+                    )
                     eligible_topologies(old_case, self.pools, include_paused=True)
                 except ValueError:
                     continue
                 try:
-                    new_case = runtime_case(item, next_pools, self.worker)
+                    new_case = runtime_case(
+                        item, next_pools, self.worker, image=record.get("image")
+                    )
                     eligible_topologies(new_case, next_pools, include_paused=True)
                 except ValueError:
                     cancelled.append(key)
@@ -580,7 +584,9 @@ class Router:
                 if item.get("kind") in {"worker_probe", *LIFECYCLE_KINDS}:
                     continue
                 try:
-                    new_case = runtime_case(item, next_pools, self.worker)
+                    new_case = runtime_case(
+                        item, next_pools, self.worker, image=record.get("image")
+                    )
                     eligible_topologies(new_case, next_pools, include_paused=False)
                 except ValueError:
                     cancelled.append(key)
@@ -857,6 +863,7 @@ class Router:
                 item=item,
                 digest=plan["plan_digest"],
                 defaults=plan["defaults"],
+                image=plan.get("image"),
                 queued_at=time.time(),
                 use_instance_id=counts[item["test_id"]] > 1,
             )
@@ -1619,7 +1626,9 @@ class Router:
             try:
                 case = None
                 if not light:
-                    case = runtime_case(item, self.pools, self.worker)
+                    case = runtime_case(
+                        item, self.pools, self.worker, image=r.get("image")
+                    )
                     case["_temporarily_unavailable"] = [
                         x for x in r.get("unavailable", []) if x["until"] > time.time()
                     ]

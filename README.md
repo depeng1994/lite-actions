@@ -177,6 +177,22 @@ digest, executes its own cases, and posts results as
 result identities. Legacy source-profile callers still need the fixed commit's
 declarative `.ci/lite-actions.json`; the Worker does not run model code on its host.
 
+#### Plans that build their image
+
+A schema-3 plan may carry an optional top-level `image` object, for example
+`{"dockerfile": "Dockerfile.model", "context": ".", "reference": "REGISTRY/REPOSITORY",
+"mounts": ["/models"]}`. Only `dockerfile` is required; `dockerfile` and `context`
+are relative to the root of the tested source, and `build_args` holds build
+arguments. Before the first case runs, every node of the case stages the source
+archive, builds the image with `docker build`, or pulls `reference:<source SHA>`
+when the image registry holds it, and pushes the image after a build. It then
+starts a container of the image under the `docker` name of the cases. The
+container gets the cards of the node, the NPU devices and driver files that the
+registered containers of the nodes hold, the stage root and the lease directory
+read-write, `/mnt/share`, and the host paths of `mounts` read-only where the node
+has them. The container is removed after the last case of the plan. Such a plan
+does not need a registered container on its nodes.
+
 #### Worker site defaults for GitHub and GitCode
 
 NPU cases in GitHub and GitCode schema-3 requests can send `"docker": null` and
