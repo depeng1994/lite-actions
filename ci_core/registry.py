@@ -74,14 +74,19 @@ def validate_case_environment(
     return env.copy()
 
 
-def approve_case_environment(raw_env, case_environments, docker, *, kind):
+def approve_case_environment(
+    raw_env, case_environments, docker, *, kind, pool_name=None
+):
     """Return the environment of a case under the rules of the deployment for its container.
 
     The model selects the values. The deployment authorizes the toolkit setup of a listed
     container and any key it constrains there; a container that it does not list accepts the
     default toolkit setups. Anything else is MODEL_ENV_NOT_APPROVED.
     """
-    rules = (case_environments or {}).get(docker)
+    env_map = case_environments or {}
+    rules = env_map.get(docker) if docker is not None else None
+    if rules is None and docker is None:
+        rules = env_map.get(pool_name) or env_map.get("default")
     if rules is None:
         rules = {"ASCEND_SET_ENV_PATH": list(DEFAULT_ASCEND_SETUPS)}
     environment = dict(raw_env)

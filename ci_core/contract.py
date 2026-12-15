@@ -100,6 +100,13 @@ def is_valid_cli_repo(repo) -> bool:
 CLI_IMAGE_REF = re.compile(
     r"^(?!.*(?:\.\.|//))[A-Za-z0-9][A-Za-z0-9._:/-]{0,440}@sha256:[0-9a-f]{64}\Z"
 )
+PLAN_IMAGE_REFERENCE = re.compile(
+    r"^(?!.*(?:\.\.|//))[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}\Z"
+)
+PLAN_IMAGE_KEYS = frozenset(
+    {"dockerfile", "context", "build_args", "cache_files", "reference"}
+)
+MAX_PLAN_CACHE_FILES = 256
 CLI_GIT_REF = re.compile(r"^refs/runs/[A-Za-z0-9_-]{1,128}\Z")
 CLI_VERSION_ID = re.compile(r"^[0-9a-f]{12,64}\Z")
 ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
@@ -281,6 +288,59 @@ def validate_env_map(
         ):
             raise ValueError(f"invalid {context} entry: {key}")
         cleaned[key] = value
+    return cleaned
+
+
+def _validate_plan_relpath(raw, label: str, *, allow_dot: bool = False) -> str:
+    if (
+        not isinstance(raw, str)
+        or not raw
+        or len(raw) > 256
+        or "\\" in raw
+        or raw.startswith("/")
+        or any(ord(c) < 32 or ord(c) == 127 for c in raw)
+    ):
+        raise ValueError(f"invalid {label}")
+    parts = [seg for seg in raw.split("/") if seg and seg != "."]
+    if any(seg == ".." for seg in raw.split("/")):
+        raise ValueError(f"invalid {label}")
+    if not parts:
+        if allow_dot and raw in (".", "./"):
+            return "."
+        raise ValueError(f"invalid {label}")
+    return "/".join(parts)
+
+
+def validate_plan_image(raw) -> dict:
+    """Validate optional top-level schema-3 `plan.image` descriptor."""
+    if not isinstance(raw, dict) or not raw or set(raw) - PLAN_IMAGE_KEYS:
+        raise ValueError("invalid plan image")
+    if "dockerfile" not in raw:
+        raise ValueError("plan image missing dockerfile")
+    cleaned: dict = {
+        "dockerfile": _validate_plan_relpath(raw["dockerfile"], "plan image dockerfile")
+    }
+    if "context" in raw:
+        cleaned["context"] = _validate_plan_relpath(
+            raw["context"], "plan image context", allow_dot=True
+        )
+    if "build_args" in raw:
+        cleaned["build_args"] = validate_env_map(
+            raw["build_args"], context="plan image build_args"
+        )
+    if "cache_files" in raw:
+        files = raw["cache_files"]
+        if not isinstance(files, list) or len(files) > MAX_PLAN_CACHE_FILES:
+            raise ValueError("invalid plan image cache_files")
+        cleaned["cache_files"] = [
+            _validate_plan_relpath(item, "plan image cache_files entry")
+            for item in files
+        ]
+    if "reference" in raw and raw["reference"] is not None:
+        ref = raw["reference"]
+        if not isinstance(ref, str) or not PLAN_IMAGE_REFERENCE.fullmatch(ref):
+            raise ValueError("invalid plan image reference")
+        cleaned["reference"] = ref
     return cleaned
 
 
@@ -475,7 +535,9 @@ def normalize(test, defaults, order, *, run=None):
             raise ValueError("invalid topology")
     else:
         pool, docker = config.get("target_pool"), config.get("docker")
-        if not isinstance(pool, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", pool):
+        if not isinstance(pool, str) or not re.fullmatch(
+            r"[a-z][a-z0-9_-]{0,63}", pool
+        ):
             raise ValueError("invalid pool")
         if docker is not None and (
             not isinstance(docker, str)
@@ -539,7 +601,16 @@ def normalize(test, defaults, order, *, run=None):
 
 
 def create_plan(
-    cases, *, run_id, attempt, sha, workflow, defaults, repo=REPO, provider="github"
+    cases,
+    *,
+    run_id,
+    attempt,
+    sha,
+    workflow,
+    defaults,
+    repo=REPO,
+    provider="github",
+    image=None,
 ):
     plan = dict(
         schema=3,
@@ -551,6 +622,8 @@ def create_plan(
         defaults=defaults,
         cases=cases,
     )
+    if image is not None:
+        plan["image"] = validate_plan_image(image)
     plan["plan_digest"] = digest(plan)
     parse_plan(
         plan,
@@ -583,7 +656,7 @@ def parse_plan(plan, run, workflow, *, repo=REPO):
         trusted_gitcode_repositories() if gitcode else trusted_repositories()
     ):
         raise ValueError("unsupported plan repository")
-    if not isinstance(plan, dict) or set(plan) != {
+    required_plan_keys = {
         "schema",
         "repo",
         "workflow",
@@ -593,8 +666,17 @@ def parse_plan(plan, run, workflow, *, repo=REPO):
         "defaults",
         "cases",
         "plan_digest",
-    }:
+    }
+    optional_plan_keys = {"image"}
+    if (
+        not isinstance(plan, dict)
+        or not required_plan_keys <= set(plan)
+        or set(plan) - required_plan_keys - optional_plan_keys
+    ):
         raise ValueError("invalid plan structure")
+    if "image" in plan:
+        if validate_plan_image(plan["image"]) != plan["image"]:
+            raise ValueError("noncanonical plan image")
     run_id = plan["run_id"]
     valid_run_id = (
         isinstance(run_id, str) and bool(CLI_TASK_ID.fullmatch(run_id))

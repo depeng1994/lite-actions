@@ -16,7 +16,7 @@ import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -1471,11 +1471,467 @@ def execute_cli(case: dict, run: dict, *, root: Path = BASE) -> Execution:
     )
 
 
+def execute_ci_via_agent(case: dict, run: dict, *, root: Path = BASE) -> Execution:
+    """Execute a CI case (`train`/`npu_smoke`) via host `lite-actions-agent` with staged source and cached CI image."""
+    import tempfile
+    from ci_core.scheduler import validate_allocation
+    from ci_core.ssh_runner import (
+        agent_cancel_all,
+        agent_ci_run_payload,
+        agent_ensure_ci_image,
+        agent_finalize_all,
+        agent_invoke,
+        agent_prepare_all,
+        allocations,
+        logical_repo_key,
+        model_archive,
+        stage_agent_repo,
+        stage_root_for,
+    )
+
+    cancel = run.get("_ci_cancel_event")
+    log_dir = run.get("_ci_pipeline_folder") or task_dir(run, root)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(log_dir, DIAGNOSTIC_DIR_MODE)
+    logfile = log_dir / "pipeline.log"
+    locator = (
+        {"host": run["_ci_worker_address"], "path": str(logfile)}
+        if "_ci_worker_address" in run
+        else None
+    )
+    if cancel is not None and cancel.is_set():
+        logfile.write_text("Cancelled before launch\n", encoding="utf-8")
+        os.chmod(logfile, DIAGNOSTIC_FILE_MODE)
+        return Execution(130, ["Cancelled before launch"], logfile, True, locator=locator)
+
+    agent_rt = case.get("agent_runtime") or {}
+    agent_user = str(agent_rt.get("user") or "").strip()
+    if not agent_user:
+        logfile.write_text("ERROR: missing agent_runtime.user\n", encoding="utf-8")
+        os.chmod(logfile, DIAGNOSTIC_FILE_MODE)
+        return Execution(
+            125,
+            ["ERROR: missing agent_runtime.user"],
+            logfile,
+            True,
+            locator=locator,
+            infra_error=True,
+        )
+
+    sha = run.get("_ci_execution_sha", run["head_sha"])
+    test_case = run["_ci_test_id"]
+    raw_task_id = remote_task_name(run)
+    task_id = (
+        f"{raw_task_id[:79]}-{hashlib.sha256(raw_task_id.encode()).hexdigest()[:16]}"
+        if len(raw_task_id) > 96
+        else raw_task_id
+    )
+    version_id = sha[:12]
+    lease_obj = run.get("_ci_lease")
+    if lease_obj is not None and not case.get("lease_id"):
+        case = {**case, "lease_id": lease_obj.lease_id}
+    lease_id = case.get("lease_id") or (
+        f"ci-{hashlib.sha256(f'{task_id}:{log_dir.name}'.encode()).hexdigest()[:16]}"
+    )
+    case = {**case, "lease_id": lease_id}
+    pools = execution_pools(root, case)
+    validate_allocation(case, pools, case["allocation"], include_paused=True)
+    pool = pools[case["pool"]]
+    nodes = allocations(case, pools)
+    run.get("_ci_runtime_callback", lambda value: None)(case)
+    callback = run.get("_ci_phase_callback", lambda phase: None)
+
+    indexing = case.get("indexing", pool.get("process_indexing", "card"))
+    remote_nodes_meta = [
+        {
+            "host_id": n["host_id"],
+            "ssh": n["ssh"],
+            "devices": list(n.get("devices") or ()),
+            "indexing": indexing,
+        }
+        for n in nodes
+    ]
+
+    expected_ssh = {n["ssh"] for n in nodes}
+    all_revoked: set[str] = set()
+    run_results: dict[str, dict] = {}
+    exit_codes: dict[str, int] = {}
+    stage = "image"
+    launched_agent = False
+
+    def _release(
+        reason: str,
+        *,
+        targets: list[dict] | None = None,
+        stream=None,
+        tag="CANCEL_ERROR",
+    ) -> tuple[bool, dict[str, str]]:
+        pending = (
+            targets
+            if targets is not None
+            else [n for n in nodes if n["ssh"] not in all_revoked]
+        )
+        errors: dict[str, str] = {}
+        if pending:
+            revoked, errors = agent_cancel_all(
+                pending, task_id, lease_id, reason=reason, keep_image=True
+            )
+            all_revoked.update(revoked)
+            if stream is not None:
+                for host_id, err in sorted(errors.items()):
+                    stream.write(f"{tag} host={host_id} detail={err}\n")
+                stream.flush()
+        if lease_obj is not None:
+            lease_obj.set_remote_revoked_hosts(all_revoked)
+        return expected_ssh.issubset(all_revoked), errors
+
+    def _fill_missing_codes(default_rc: int) -> None:
+        for n in nodes:
+            rank_key = str(n["position"])
+            if rank_key not in exit_codes:
+                exit_codes[rank_key] = default_rc
+
+    try:
+        stream = logfile.open("w", encoding="utf-8")
+        os.chmod(logfile, DIAGNOSTIC_FILE_MODE)
+        with stream, tempfile.TemporaryDirectory(prefix="lite-ci-agent-") as tmp:
+            stage_archive = (
+                case.get("_ci_stage_archive")
+                or run.get("_ci_stage_archive")
+                or os.environ.get("LITE_ACTIONS_STAGE_ARCHIVE_PATH", "").strip()
+            )
+            if stage_archive:
+                archive = Path(stage_archive)
+                if not archive.is_file():
+                    raise ValueError("missing staged source archive")
+            else:
+                provider = run.get("_ci_provider", "github")
+                source_repo = run.get("_ci_repo", TORCHTITAN_REPO)
+                archive = model_archive(
+                    sha,
+                    Path(tmp),
+                    source_repo=source_repo,
+                    provider=provider,
+                    fallback_repo=run.get("_ci_source_repo") or None,
+                    source_pr=(
+                        case["native_source"]["pr_number"]
+                        if case.get("native_source", {}).get("mode") == "merge_result"
+                        else None
+                    ),
+                )
+
+            resolved_image_ref = str(case.get("resolved_image_ref") or "").strip()
+            if not resolved_image_ref:
+                plan_image = case.get("plan_image")
+                if isinstance(plan_image, dict):
+                    builder_ssh = str(
+                        agent_rt.get("builder_ssh") or nodes[0]["ssh"]
+                    ).strip()
+                    repo_key = logical_repo_key(
+                        run.get("_ci_repo", TORCHTITAN_REPO), plan_image=plan_image
+                    )
+                    ensured = agent_ensure_ci_image(
+                        builder_ssh,
+                        repo_key=repo_key,
+                        archive=archive,
+                        plan_image=plan_image,
+                        site_build_args=agent_rt.get("build_args"),
+                    )
+                    resolved_image_ref = ensured["image_ref"]
+                    stream.write(
+                        f"CI_IMAGE status={ensured.get('status')} tag={ensured.get('cache_tag')} ref={resolved_image_ref}\n"
+                    )
+                    stream.flush()
+                elif agent_rt.get("default_image_ref"):
+                    resolved_image_ref = str(agent_rt["default_image_ref"]).strip()
+            if not resolved_image_ref:
+                stream.write(
+                    "ERROR: no plan.image or agent_runtime.default_image_ref configured\n"
+                )
+                stream.flush()
+                return Execution(
+                    125,
+                    ["ERROR: no plan.image or agent_runtime.default_image_ref configured"],
+                    logfile,
+                    True,
+                    locator=locator,
+                    infra_error=True,
+                )
+
+            if cancel is not None and cancel.is_set():
+                stream.write("Cancelled before staging\n")
+                stream.flush()
+                return Execution(
+                    130, ["Cancelled before staging"], logfile, True, locator=locator
+                )
+
+            if lease_obj is not None:
+                lease_obj.mark_launching(remote_nodes=remote_nodes_meta)
+            callback("LAUNCHING")
+            launched_agent = True
+
+            # 1. Stream source archive into `<stage_root>/<task_id>/node<rank>/repo` on every node.
+            stage = "stage"
+            dirs: dict[str, str] = {}
+            stage_errors: dict[str, str] = {}
+            with ThreadPoolExecutor(max_workers=len(nodes)) as pool_exec:
+                futs = {
+                    pool_exec.submit(
+                        stage_agent_repo,
+                        node,
+                        f"{stage_root_for(pool, node)}/{task_id}",
+                        archive,
+                        sha,
+                    ): node
+                    for node in nodes
+                }
+                for fut in as_completed(futs):
+                    node = futs[fut]
+                    try:
+                        dirs[node["host_id"]] = fut.result()
+                    except Exception as exc:
+                        stage_errors[node["host_id"]] = f"{type(exc).__name__}: {exc}"
+            if stage_errors or (cancel is not None and cancel.is_set()):
+                for host_id, err in sorted(stage_errors.items()):
+                    stream.write(f"STAGING_ERROR host={host_id} detail={err}\n")
+                stream.flush()
+                if stage_errors:
+                    tail = [
+                        f"STAGING_ERROR host={h}: {e}"
+                        for h, e in sorted(stage_errors.items())
+                    ]
+                    return Execution(
+                        125, tail[:20], logfile, True, locator=locator, infra_error=True
+                    )
+                return Execution(
+                    130, ["Cancelled during staging"], logfile, True, locator=locator
+                )
+
+            # 2. Agent prepare (source_mode="staged", keep_image=True).
+            stage = "prepare"
+            ci_meta = {
+                "user": agent_user,
+                "version_id": version_id,
+                "image_ref": resolved_image_ref,
+                "git_commit": sha,
+            }
+            prep_results, prep_errors = agent_prepare_all(
+                nodes,
+                case,
+                task_id,
+                lease_id,
+                pool=pool,
+                timeout=600,
+                source_mode="staged",
+                keep_image=True,
+                ci_meta=ci_meta,
+            )
+            for node in nodes:
+                host_id = node["host_id"]
+                if host_id in prep_errors:
+                    stream.write(
+                        f"PREPARE_FAILED host={host_id} detail={prep_errors[host_id]}\n"
+                    )
+                else:
+                    run_dir = (prep_results.get(host_id, {}).get("data") or {}).get(
+                        "run_dir"
+                    )
+                    if isinstance(run_dir, str) and run_dir:
+                        dirs[host_id] = run_dir
+                    stream.write(
+                        f"STAGED host={host_id} task={task_id} image={resolved_image_ref}\n"
+                    )
+            stream.flush()
+            if prep_errors or (cancel is not None and cancel.is_set()):
+                reason = "prepare_rollback" if prep_errors else "cancelled"
+                release_verified, _ = _release(
+                    reason, targets=nodes, stream=stream, tag="ROLLBACK_CANCEL_ERROR"
+                )
+                if prep_errors:
+                    tail = [
+                        f"PREPARE_FAILED host={h}: {d}"
+                        for h, d in sorted(prep_errors.items())
+                    ]
+                    if not release_verified:
+                        tail.append("ROLLBACK_UNVERIFIED")
+                    return Execution(
+                        125,
+                        tail[:20],
+                        logfile,
+                        release_verified,
+                        locator=locator,
+                        infra_error=True,
+                    )
+                return Execution(
+                    130,
+                    ["Cancelled during prepare"],
+                    logfile,
+                    release_verified,
+                    locator=locator,
+                )
+
+            # 3. Run CI entrypoint inside agent-managed container.
+            stage = "run"
+            if lease_obj is not None:
+                lease_obj.mark_active()
+            callback("RUNNING")
+            exec_timeout = int(case["execution_timeout_seconds"])
+            first_error: tuple[str, int] | None = None
+            cancel_dispatched = False
+            cancelled_by_control = False
+            with ThreadPoolExecutor(max_workers=len(nodes)) as run_exec:
+                pending = {
+                    run_exec.submit(
+                        agent_invoke,
+                        node,
+                        "run",
+                        agent_ci_run_payload(
+                            node,
+                            nodes,
+                            case,
+                            task_id,
+                            lease_id,
+                            dest_dir=dirs[node["host_id"]],
+                            test_case=test_case,
+                            stamp=log_dir.name,
+                            user=agent_user,
+                            version_id=version_id,
+                            pool=pool,
+                        ),
+                        timeout=exec_timeout + 60,
+                    ): node
+                    for node in nodes
+                }
+                while pending:
+                    done, _ = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        node = pending.pop(future)
+                        host_id = node["host_id"]
+                        try:
+                            node_rc, data, out, err = future.result()
+                        except Exception as exc:
+                            node_rc, data, out, err = (
+                                125,
+                                {},
+                                "",
+                                f"{type(exc).__name__}: {exc}",
+                            )
+                        run_results[host_id] = {
+                            "rc": node_rc,
+                            "data": data,
+                            "stdout": out,
+                            "stderr": err,
+                        }
+                        rank_key = str(node["position"])
+                        exit_codes[rank_key] = int(node_rc)
+                        stream.write(
+                            f"NODE_EXIT host={host_id} rank={rank_key} rc={node_rc}\n"
+                        )
+                        for tail_line in data.get("tail") or ():
+                            stream.write(f"{tail_line}\n")
+                        stream.flush()
+                        if node_rc != 0 and first_error is None:
+                            first_error = (host_id, int(node_rc))
+                    if not pending:
+                        break
+                    reason_now = None
+                    if cancel is not None and cancel.is_set():
+                        cancelled_by_control = True
+                        reason_now = "cancelled"
+                    elif first_error is not None:
+                        reason_now = "sibling_failed"
+                    if reason_now and not cancel_dispatched:
+                        cancel_dispatched = True
+                        stream.write(
+                            f"PROPAGATE_CANCEL reason={reason_now} task={task_id}\n"
+                        )
+                        stream.flush()
+                        _release(reason_now, targets=nodes, stream=stream)
+
+            _fill_missing_codes(130 if cancelled_by_control else 125)
+            if cancelled_by_control or (cancel is not None and cancel.is_set()):
+                rc, status = 130, "CANCELLED"
+            elif any(code == 124 for code in exit_codes.values()):
+                rc, status = 124, "TIMED_OUT"
+            elif all(code == 0 for code in exit_codes.values()):
+                rc, status = 0, "PASS"
+            else:
+                rc, status = (first_error[1] if first_error is not None else 1), "FAIL"
+
+            # 4. Finalize (preserve shared CI image via keep_image=True) and verify release.
+            stage = "finalize"
+            callback("CLEANING")
+            _, fin_revoked, fin_errors = agent_finalize_all(
+                nodes,
+                case,
+                task_id,
+                lease_id,
+                exit_codes=exit_codes,
+                status=status,
+                keep_image=True,
+                ci_meta=ci_meta,
+            )
+            all_revoked.update(fin_revoked)
+            for host_id, err in sorted(fin_errors.items()):
+                stream.write(f"FINALIZE_ERROR host={host_id} detail={err}\n")
+            release_verified, _ = _release(
+                "cleanup", stream=stream, tag="CLEANUP_CANCEL_ERROR"
+            )
+            if not release_verified:
+                stream.write("ERROR: remote resource release unverified\n")
+                if rc == 0:
+                    rc = 125
+            stream.flush()
+    except Exception as exc:
+        logging.exception(
+            "unexpected agent CI execution failure task=%s stage=%s", task_id, stage
+        )
+        if launched_agent:
+            rollback_reason = (
+                "prepare_rollback" if stage == "prepare" else "error_rollback"
+            )
+            release_verified, cancel_errors = _release(rollback_reason, targets=nodes)
+        else:
+            release_verified, cancel_errors = True, {}
+        tail = [f"CI {stage} error: {type(exc).__name__}: {str(exc)[:200]}"]
+        for host_id, err in sorted(cancel_errors.items()):
+            tail.append(f"ROLLBACK_CANCEL_ERROR host={host_id}: {err}")
+        if not release_verified:
+            tail.append("ROLLBACK_UNVERIFIED")
+        try:
+            with logfile.open("a", encoding="utf-8") as err_stream:
+                for line in tail:
+                    err_stream.write(line + "\n")
+            os.chmod(logfile, DIAGNOSTIC_FILE_MODE)
+        except OSError:
+            pass
+        return Execution(
+            125,
+            tail[:20],
+            logfile,
+            release_verified,
+            locator=locator,
+            infra_error=True,
+        )
+
+    tail = summarize(logfile, rc)
+    return Execution(
+        rc,
+        tail,
+        logfile,
+        release_verified,
+        locator=locator,
+        infra_error=not release_verified and status == "PASS",
+    )
+
+
 def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
     if not case.get("enabled"):
         raise ValueError("disabled case")
     if case.get("kind") == "cli":
         return execute_cli(case, run, root=root)
+    if case.get("agent_runtime") and case.get("docker") is None:
+        return execute_ci_via_agent(case, run, root=root)
     cancel = run.get("_ci_cancel_event")
     log_dir = run.get("_ci_pipeline_folder") or task_dir(run, root)
     log_dir.mkdir(parents=True, exist_ok=True)

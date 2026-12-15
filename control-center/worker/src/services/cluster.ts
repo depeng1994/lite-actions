@@ -18,6 +18,10 @@ const ALIAS = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,100}$/;
 const HEX = /^[a-f0-9]{64}$/;
 const STAGE_ROOT = /^\/[A-Za-z0-9_./-]{1,200}$/;
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const AGENT_USER = /^[A-Za-z0-9_-]{1,64}$/;
+const AGENT_BUILDER_SSH = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/;
+const AGENT_IMAGE_REF = /^(?!.*(?:\.\.|\/\/))[A-Za-z0-9][A-Za-z0-9._:/-]{0,440}@sha256:[0-9a-f]{64}$/;
+const FORBIDDEN_BUILD_ARG_KEYS = new Set(["BASH_ENV", "ENV", "SHELLOPTS", "IFS"]);
 const RESERVED_RUNTIME_ENV_KEYS = new Set([
   "ASCEND_RT_VISIBLE_DEVICES", "ASCEND_SET_ENV_PATH", "CKPT_SAVE_LOAD_PATH",
   "GLOO_SOCKET_IFNAME", "HCCL_IF_IP", "HCCL_SOCKET_IFNAME",
@@ -115,6 +119,27 @@ function validateCommonFields(target: Record<string, unknown>, context: string, 
   if (target.assets_group !== undefined) string(target.assets_group, `${context} assets_group`, 64, ASSETS_GROUP);
 }
 
+function validateAgentRuntime(raw: unknown, context: string) {
+  const cfg = object(raw, "agent_runtime");
+  const allowed = ["user", "builder_ssh", "default_image_ref", "build_args"];
+  if (Object.keys(cfg).some(key => !allowed.includes(key))) invalid(`${context} agent_runtime fields`);
+  string(cfg.user, `${context} agent_runtime user`, 64, AGENT_USER);
+  if (cfg.builder_ssh != null) string(cfg.builder_ssh, `${context} agent_runtime builder_ssh`, 128, AGENT_BUILDER_SSH);
+  if (cfg.default_image_ref != null) string(cfg.default_image_ref, `${context} agent_runtime default_image_ref`, 512, AGENT_IMAGE_REF);
+  if (cfg.build_args !== undefined) {
+    const args = object(cfg.build_args, "agent_runtime build_args");
+    const entries = Object.entries(args);
+    if (entries.length > 128) invalid(`${context} agent_runtime build_args`);
+    for (const [key, val] of entries) {
+      if (!ENV_KEY.test(key) || key.startsWith("BASH_FUNC_") || FORBIDDEN_BUILD_ARG_KEYS.has(key)
+        || typeof val !== "string" || val.length > 4096 || /[\x00-\x1f\x7f]/.test(val)
+        || val.includes("$(") || val.includes("`")) {
+        invalid(`${context} agent_runtime build_args entry: ${key}`);
+      }
+    }
+  }
+}
+
 function validatePoolExtras(pool: Record<string, unknown>) {
   validateCommonFields(pool, "pool", Boolean(pool.observe_only), true);
   if (pool.stage_root !== undefined) {
@@ -128,6 +153,7 @@ function validatePoolExtras(pool: Record<string, unknown>) {
   if (pool.stage_min_free_gb !== undefined) integer(pool.stage_min_free_gb, "pool stage_min_free_gb", 0, 1000000);
   if (pool.stage_retention_days !== undefined) integer(pool.stage_retention_days, "pool stage_retention_days", 1, 3650);
   if (pool.runtime_env !== undefined) validateRuntimeEnv(pool.runtime_env, "pool");
+  if (pool.agent_runtime !== undefined) validateAgentRuntime(pool.agent_runtime, "pool");
 }
 
 function validateGroup(raw: unknown, inventory: number[]): PoolGroup {
@@ -202,7 +228,7 @@ function validatePools(pools: Pools) {
     if (pool.visibility !== undefined) member(pool.visibility, "visibility", ["public", "authenticated"] as const);
     validatePoolExtras(pool);
     const allowed = ["type","owner","enabled","paused","observe_only","visibility","qrun_policy","qrun_only","scheduling_mode",
-      "stage_root","stage_min_free_gb","stage_retention_days","runtime_env","assets_group","force_reclaim",
+      "stage_root","stage_min_free_gb","stage_retention_days","runtime_env","agent_runtime","assets_group","force_reclaim",
       "process_indexing","nodes","max_jobs_per_host","notes","verified_multinode_allocations","default_docker"];
     if (Object.keys(pool).some(key => !allowed.includes(key))) invalid("pool fields");
     if (pool.max_jobs_per_host != null) integer(pool.max_jobs_per_host, "max_jobs_per_host", 1, 64);

@@ -10,6 +10,8 @@ from pathlib import Path
 
 from ci_core.contract import (
     CLI_FORBIDDEN_ENV_KEYS,
+    CLI_IMAGE_REF,
+    CLI_USER,
     parse_worker_identity,
     validate_env_map,
 )
@@ -130,6 +132,8 @@ def _validate_scope_fields(obj, context, *, observe_only=False, is_pool=False):
                 context=f"{context} runtime_env",
                 reserved=_RESERVED_RUNTIME_ENV_KEYS,
             )
+        if "agent_runtime" in obj:
+            _validate_agent_runtime(obj["agent_runtime"], context)
 
 
 def remote_lease_dir(explicit: str | None = None) -> str:
@@ -205,6 +209,39 @@ def load(root, worker):
         raise ValueError("unknown/disabled worker")
     validate_pools(pools, workers)
     return workers, pools
+
+
+AGENT_BUILDER_SSH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}\Z")
+AGENT_RUNTIME_KEYS = frozenset(
+    {"user", "builder_ssh", "default_image_ref", "build_args"}
+)
+
+
+def _validate_agent_runtime(raw, context):
+    if not isinstance(raw, dict) or not raw or set(raw) - AGENT_RUNTIME_KEYS:
+        raise ValueError(f"invalid {context} agent_runtime")
+    user = raw.get("user")
+    if not isinstance(user, str) or not CLI_USER.fullmatch(user):
+        raise ValueError(f"invalid {context} agent_runtime user")
+    if "builder_ssh" in raw and raw["builder_ssh"] is not None:
+        builder_ssh = raw["builder_ssh"]
+        if not isinstance(builder_ssh, str) or not AGENT_BUILDER_SSH_RE.fullmatch(
+            builder_ssh
+        ):
+            raise ValueError(f"invalid {context} agent_runtime builder_ssh")
+    if "default_image_ref" in raw and raw["default_image_ref"] is not None:
+        ref = raw["default_image_ref"]
+        if (
+            not isinstance(ref, str)
+            or len(ref) > 512
+            or not CLI_IMAGE_REF.fullmatch(ref)
+        ):
+            raise ValueError(f"invalid {context} agent_runtime default_image_ref")
+    if "build_args" in raw:
+        validate_env_map(
+            raw["build_args"],
+            context=f"{context} agent_runtime build_args",
+        )
 
 
 def _validate_qrun_policy(policy, context):
@@ -561,7 +598,17 @@ def runtime_case(item, pools, worker):
     if pool["owner"] != identity["zone"]:
         raise ValueError("POOL_OWNER_MISMATCH")
     docker = item["docker"]
-    if docker is None and item["kind"] not in {"worker_probe", "cli"}:
+    agent_runtime = pool.get("agent_runtime")
+    use_agent_runtime = (
+        docker is None
+        and item["kind"] not in {"worker_probe", "cli"}
+        and isinstance(agent_runtime, dict)
+    )
+    if (
+        docker is None
+        and item["kind"] not in {"worker_probe", "cli"}
+        and not use_agent_runtime
+    ):
         docker = resolve_pool_default_docker(pool, kind=item["kind"])
     case = dict(
         name=item["case_id"],
@@ -574,6 +621,8 @@ def runtime_case(item, pools, worker):
         execution_timeout_seconds=item["execution_timeout_seconds"],
         force_reclaim=pool.get("force_reclaim", False),
     )
+    if use_agent_runtime:
+        case["agent_runtime"] = dict(agent_runtime)
     if item["kind"] == "cli":
         case["cli"] = item["cli"]
     return case
