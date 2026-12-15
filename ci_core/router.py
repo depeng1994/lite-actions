@@ -95,36 +95,36 @@ def run_key(run):
     )
 
 
-def eligible_topologies(case, pools, *, include_paused=False):
-    options = candidates(case, pools, include_paused=include_paused)
-    if not options:
+def eligible_topologies(
+    case, pools, *, include_paused=False, exclude_resources=(), limit=None
+):
+    if not candidates(case, pools, include_paused=include_paused, limit=1):
         raise ValueError("NO_VERIFIED_TOPOLOGY")
-    inventory = {n["host_id"]: n for n in pools[case["pool"]]["nodes"]}
-    options = [
-        allocation
-        for allocation in options
-        if all(
-            case.get("kind", "train")
-            in inventory[n["host_id"]].get(
-                "capabilities", list(DEFAULT_NODE_CAPABILITIES)
-            )
-            for n in allocation
-        )
+    pool_name = case["pool"]
+    pool = pools[pool_name]
+    kind = case.get("kind", "train")
+    capable_nodes = [
+        n
+        for n in pool["nodes"]
+        if kind in n.get("capabilities", list(DEFAULT_NODE_CAPABILITIES))
     ]
-    if not options:
+    target_pools = {pool_name: {**pool, "nodes": capable_nodes}}
+    if not candidates(case, target_pools, include_paused=include_paused, limit=1):
         raise ValueError("NO_CAPABLE_TOPOLOGY")
     if case.get("docker"):
-        options = [
-            a
-            for a in options
-            if all(
-                inventory[n["host_id"]].get("environments", {}).get(case["docker"])
-                for n in a
-            )
+        env_nodes = [
+            n for n in capable_nodes if n.get("environments", {}).get(case["docker"])
         ]
-        if not options:
+        target_pools = {pool_name: {**pool, "nodes": env_nodes}}
+        if not candidates(case, target_pools, include_paused=include_paused, limit=1):
             raise ValueError("CONTAINER_BINDING_MISSING")
-    return options
+    return candidates(
+        case,
+        target_pools,
+        include_paused=include_paused,
+        exclude_resources=exclude_resources,
+        limit=limit,
+    )
 
 
 def queue_telemetry(worker, pools, records, quarantine):
@@ -157,7 +157,7 @@ def queue_telemetry(worker, pools, records, quarantine):
         queue = rows.setdefault((pool, kind), [])
         try:
             case = runtime_case(item, pools, worker)
-            options = eligible_topologies(case, pools)
+            options = eligible_topologies(case, pools, limit=64)
         except ValueError:
             options = []
         indices = [
@@ -562,12 +562,16 @@ class Router:
                     continue
                 try:
                     old_case = runtime_case(item, self.pools, self.worker)
-                    eligible_topologies(old_case, self.pools, include_paused=True)
+                    eligible_topologies(
+                        old_case, self.pools, include_paused=True, limit=1
+                    )
                 except ValueError:
                     continue
                 try:
                     new_case = runtime_case(item, next_pools, self.worker)
-                    eligible_topologies(new_case, next_pools, include_paused=True)
+                    eligible_topologies(
+                        new_case, next_pools, include_paused=True, limit=1
+                    )
                 except ValueError:
                     cancelled.append(key)
             for key in payload.get("drain_cancel_keys") or []:
@@ -581,7 +585,9 @@ class Router:
                     continue
                 try:
                     new_case = runtime_case(item, next_pools, self.worker)
-                    eligible_topologies(new_case, next_pools, include_paused=False)
+                    eligible_topologies(
+                        new_case, next_pools, include_paused=False, limit=1
+                    )
                 except ValueError:
                     cancelled.append(key)
             doc.update(applied_at=int(time.time()), drain_pending=cancelled)
@@ -978,30 +984,35 @@ class Router:
             self._admit_plan({**run, "_ci_plan_stage": "cleanup"}, cleanup_plan)
 
     def claim(self, case, *, key=None):
-        all_options = eligible_topologies(case, self.pools, include_paused=True)
-        allowed = candidates(case, self.pools)
-        active = {resource_keys(option) for option in allowed}
-        options = [
-            option
-            for option in all_options
-            if resource_keys(option) in active
-            and not self.draining.intersection(resource_keys(option))
-        ]
+        eligible_topologies(case, self.pools, include_paused=True, limit=1)
+        records = self.state.read()
         blocked = set()
-        for r in self.state.read().values():
+        busy = set(self.draining)
+        for r in records.values():
+            alloc = r.get("allocation") or []
             if self.quarantine_enabled and r.get("quarantined"):
-                blocked.update(resource_keys(r.get("allocation", [])))
-        candidate_wait_resources = set()
+                blocked.update(resource_keys(alloc))
+            if r.get("phase") in {"RESERVED", "RUNNING"}:
+                busy.update(resource_keys(alloc))
+        busy.update(blocked)
+        if getattr(self, "_coordinator_active", False) is True:
+            for doc in self.coordinator.all_active_leases():
+                busy.update(resource_keys(doc.get("allocation") or []))
+        try:
+            options = eligible_topologies(
+                case, self.pools, exclude_resources=busy, limit=32
+            )
+        except ValueError:
+            options = []
+        now = time.time()
+        temp_unavailable = [
+            resource_keys(x["allocation"])
+            for x in case.get("_temporarily_unavailable", [])
+            if x["until"] > now
+        ]
         for allocation in options:
-            if any(
-                resource_keys(x["allocation"]) == resource_keys(allocation)
-                and x["until"] > time.time()
-                for x in case.get("_temporarily_unavailable", [])
-            ):
+            if resource_keys(allocation) in temp_unavailable:
                 continue
-            if blocked.intersection(resource_keys(allocation)):
-                continue
-            candidate_wait_resources.update(resource_keys(allocation))
             if getattr(self, "_coordinator_active", False) is True:
                 try:
                     lease = self.coordinator.acquire(
@@ -1056,14 +1067,27 @@ class Router:
             getattr(self, "_coordinator_active", False) is True
             and getattr(self, "is_test", False) is not True
             and key
-            and candidate_wait_resources
         ):
-            self.coordinator.register_production_waiter(
-                key,
-                owner_worker=self.worker,
-                pool=case["pool"],
-                resources=candidate_wait_resources,
-            )
+            try:
+                wait_options = eligible_topologies(
+                    case,
+                    self.pools,
+                    exclude_resources=self.draining | blocked,
+                    limit=32,
+                )
+            except ValueError:
+                wait_options = []
+            candidate_wait_resources = set()
+            for allocation in wait_options:
+                if resource_keys(allocation) not in temp_unavailable:
+                    candidate_wait_resources.update(resource_keys(allocation))
+            if candidate_wait_resources:
+                self.coordinator.register_production_waiter(
+                    key,
+                    owner_worker=self.worker,
+                    pool=case["pool"],
+                    resources=candidate_wait_resources,
+                )
         return None
 
     def case_folder(self, key):
