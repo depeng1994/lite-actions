@@ -9,7 +9,13 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ci_core.config import execution_node, format_pools, load, resolve_stage_root
+from ci_core.config import (
+    DEFAULT_NODE_CAPABILITIES,
+    execution_node,
+    format_pools,
+    load,
+    resolve_stage_root,
+)
 from ci_core.transport import run
 
 ENVIRONMENT = "cann_master_torchtitan_master_xyj"
@@ -103,7 +109,7 @@ def node_snippet(args):
         "network_interface": args.nic,
         "device_ids": devices,
         "allocation_groups": [{"devices": group, "verified": True} for group in groups],
-        "capabilities": ["train", "npu_smoke"],
+        "capabilities": list(DEFAULT_NODE_CAPABILITIES),
         "occupancy_policy": "wait",
     }
     result = probe_node(node, args.environment, container_ref=args.container)
