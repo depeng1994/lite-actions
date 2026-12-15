@@ -475,7 +475,9 @@ def normalize(test, defaults, order, *, run=None):
             raise ValueError("invalid topology")
     else:
         pool, docker = config.get("target_pool"), config.get("docker")
-        if not isinstance(pool, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", pool):
+        if not isinstance(pool, str) or not re.fullmatch(
+            r"[a-z][a-z0-9_-]{0,63}", pool
+        ):
             raise ValueError("invalid pool")
         if docker is not None and (
             not isinstance(docker, str)
