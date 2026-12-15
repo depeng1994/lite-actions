@@ -2,6 +2,7 @@ import argparse
 import unittest
 from unittest.mock import patch
 
+from ci_core.config import DEFAULT_NODE_CAPABILITIES
 from scripts.preflight import device_list, node_snippet
 
 
@@ -33,6 +34,7 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(value["allocation_groups"][1]["devices"], list(range(8, 16)))
         self.assertEqual(value["environments"]["fixture"], binding)
         self.assertEqual(value["broadcast_ssh"], ["fixture-host"])
+        self.assertEqual(value["capabilities"], list(DEFAULT_NODE_CAPABILITIES))
         self.assertEqual(probe.call_args.kwargs["container_ref"], "test")
 
     def test_rejects_outside_inventory_without_ssh(self):
