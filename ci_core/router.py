@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 import urllib.error
-from collections import Counter
+from collections import Counter, OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import ExitStack
@@ -330,7 +330,8 @@ class Router:
         self.preflight = {}
         self.plans = {}
         self._image_builds = {}
-        self._resolved_images = {}
+        self._resolved_images = OrderedDict()
+        self._image_build_failures = {}
         self.unavailable_runs = set()
         clear = [
             key
@@ -1284,64 +1285,36 @@ class Router:
             pool_name=case["pool"],
         )
 
-    def _resolve_plan_image(self, build_key, record, pool_cfg):
-        """Resolve or build plan.image off-card (no NPU lease held) and cache per-plan."""
-        from ci_core.ssh_runner import agent_ensure_ci_image, logical_repo_key
+    _RESOLVED_IMAGES_MAX = 256
 
-        run = record["run"]
-        plan_image = record["plan_image"]
-        agent_rt = pool_cfg.get("agent_runtime") or {}
-        builder_ssh = agent_rt.get("builder_ssh")
-        if not builder_ssh:
-            candidates_nodes = [
-                n for n in pool_cfg.get("nodes", []) if not n.get("paused") and n.get("ssh")
-            ]
-            if not candidates_nodes:
-                raise RuntimeError("CI_IMAGE_ENSURE_FAILED no available builder or pool node")
-            builder_ssh = candidates_nodes[0]["ssh"]
-        sha = run.get("_ci_execution_sha", run["head_sha"])
-        source_repo = run.get("_ci_repo", REPO)
-        provider = run.get("_ci_provider", "github")
-        with tempfile.TemporaryDirectory(prefix="lite-plan-image-") as tmp:
-            stage_archive = run.get("_ci_stage_archive") or os.environ.get(
-                "LITE_ACTIONS_STAGE_ARCHIVE_PATH", ""
-            ).strip()
-            if stage_archive and Path(stage_archive).is_file():
-                archive = Path(stage_archive)
-            else:
-                archive = model_archive(
-                    sha,
-                    Path(tmp),
-                    source_repo=source_repo,
-                    provider=provider,
-                    fallback_repo=run.get("_ci_source_repo"),
-                    source_pr=(
-                        run["_ci_pr_number"]
-                        if run.get("_ci_source", {}).get("mode") == "merge_result"
-                        else None
-                    ),
-                )
-            repo_key = logical_repo_key(source_repo, plan_image=plan_image)
-            return agent_ensure_ci_image(
-                builder_ssh,
-                repo_key=repo_key,
-                archive=archive,
-                plan_image=plan_image,
-                site_build_args=agent_rt.get("build_args"),
-            )
+    def _resolve_plan_image(self, record, pool_cfg):
+        """Resolve or build plan.image off-card (no NPU lease held) on a healthy pool node."""
+        from ci_core.ssh_runner import resolve_ci_image_off_card
+
+        return resolve_ci_image_off_card(
+            record["run"],
+            pool_cfg,
+            record["plan_image"],
+            default_repo=REPO,
+        )
 
     def _reap_image_builds(self):
-        for bkey, fut in list(self._image_builds.items()):
+        for build_slot, fut in list(self._image_builds.items()):
             if not fut.done():
                 continue
-            self._image_builds.pop(bkey, None)
+            self._image_builds.pop(build_slot, None)
+            bkey, _ident = build_slot
             try:
-                self._resolved_images[bkey] = {"ok": True, "data": fut.result()}
+                data = fut.result()
+                self._resolved_images[bkey] = data
+                self._resolved_images.move_to_end(bkey)
+                while len(self._resolved_images) > self._RESOLVED_IMAGES_MAX:
+                    self._resolved_images.popitem(last=False)
+                self._image_build_failures.pop(build_slot, None)
             except Exception as exc:
-                self._resolved_images[bkey] = {
-                    "ok": False,
-                    "error": f"{type(exc).__name__}: {str(exc)[:240]}",
-                }
+                self._image_build_failures[build_slot] = (
+                    f"{type(exc).__name__}: {str(exc)[:240]}"
+                )
 
     def work(self, key, case, lease, cancel, preflight):
         r = self.state.read()[key]
@@ -1369,6 +1342,7 @@ class Router:
                     item=item,
                     digest=r["digest"],
                     defaults=r["defaults"],
+                    plan_image=r.get("plan_image"),
                     use_instance_id=bool(
                         r.get("use_instance_id") or run.get("_ci_dispatch_id")
                     ),
@@ -1538,7 +1512,7 @@ class Router:
                 else "TIMED_OUT"
                 if execution.exit_code == 124
                 else "INFRA_ERROR"
-                if (is_cli and execution.infra_error) or not execution.release_verified
+                if execution.infra_error or not execution.release_verified
                 else "PASS"
                 if execution.exit_code == 0 and valid
                 else "FAIL"
@@ -1646,6 +1620,11 @@ class Router:
             ):
                 blocked_pools.add((item["target_pool"], True))
         queued = ordered_queued(records)
+        self._reap_image_builds()
+        queued_idents = {run_key(r["run"]) for _, r in queued}
+        for build_slot in list(self._image_build_failures):
+            if build_slot[1] not in queued_idents:
+                self._image_build_failures.pop(build_slot, None)
         for key, r in queued:
             item = r["item"]
             pool = item["target_pool"]
@@ -1692,38 +1671,55 @@ class Router:
                     if (
                         case.get("agent_runtime")
                         and case.get("docker") is None
-                        and r.get("plan_image")
                         and getattr(self, "_broker_active", False) is not True
                     ):
-                        self._reap_image_builds()
-                        bkey = (
-                            r["repo"],
-                            r["digest"],
-                            case["pool"],
-                            r["run"].get("_ci_execution_sha", r["run"]["head_sha"]),
-                        )
-                        resolved = self._resolved_images.get(bkey)
-                        if resolved is None:
-                            if bkey not in self._image_builds:
-                                self._image_builds[bkey] = (
-                                    self.image_builds_pool.submit(
-                                        self._resolve_plan_image,
-                                        bkey,
-                                        r,
-                                        deepcopy(self.pools[case["pool"]]),
-                                    )
-                                )
-                            continue
-                        if not resolved["ok"]:
-                            self.finish(
-                                key,
-                                "INFRA_ERROR",
-                                125,
-                                [resolved["error"]],
-                                True,
+                        if r.get("plan_image"):
+                            bkey = (
+                                r["repo"],
+                                r["digest"],
+                                case["pool"],
+                                r["run"].get("_ci_execution_sha", r["run"]["head_sha"]),
                             )
-                            continue
-                        case["resolved_image_ref"] = resolved["data"]["image_ref"]
+                            build_slot = (bkey, ident)
+                            resolved = self._resolved_images.get(bkey)
+                            if resolved is not None:
+                                self._resolved_images.move_to_end(bkey)
+                                case["resolved_image_ref"] = resolved["image_ref"]
+                            elif build_slot in self._image_build_failures:
+                                self.finish(
+                                    key,
+                                    "INFRA_ERROR",
+                                    125,
+                                    [self._image_build_failures[build_slot]],
+                                    True,
+                                )
+                                continue
+                            else:
+                                if build_slot not in self._image_builds:
+                                    self._image_builds[build_slot] = (
+                                        self.image_builds_pool.submit(
+                                            self._resolve_plan_image,
+                                            r,
+                                            deepcopy(self.pools[case["pool"]]),
+                                        )
+                                    )
+                                continue
+                        else:
+                            default_ref = str(
+                                case["agent_runtime"].get("default_image_ref") or ""
+                            ).strip()
+                            if not default_ref:
+                                self.finish(
+                                    key,
+                                    "INFRA_ERROR",
+                                    125,
+                                    [
+                                        "ERROR: no plan.image or agent_runtime.default_image_ref configured"
+                                    ],
+                                    True,
+                                )
+                                continue
+                            case["resolved_image_ref"] = default_ref
                     case["_temporarily_unavailable"] = [
                         x for x in r.get("unavailable", []) if x["until"] > time.time()
                     ]
@@ -2004,6 +2000,6 @@ class Router:
                 event.set()
         self.training.shutdown(wait=True)
         self.light.shutdown(wait=True)
-        self.image_builds_pool.shutdown(wait=True)
+        self.image_builds_pool.shutdown(wait=False, cancel_futures=True)
         self._complete_active()
         self.flush()

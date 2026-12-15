@@ -84,9 +84,12 @@ def approve_case_environment(
     default toolkit setups. Anything else is MODEL_ENV_NOT_APPROVED.
     """
     env_map = case_environments or {}
-    rules = env_map.get(docker) if docker is not None else None
-    if rules is None and docker is None:
-        rules = env_map.get(pool_name) or env_map.get("default")
+    if docker is not None:
+        rules = env_map[docker] if docker in env_map else None
+    elif isinstance(pool_name, str) and pool_name in env_map:
+        rules = env_map[pool_name]
+    else:
+        rules = None
     if rules is None:
         rules = {"ASCEND_SET_ENV_PATH": list(DEFAULT_ASCEND_SETUPS)}
     environment = dict(raw_env)

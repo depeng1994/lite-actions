@@ -80,7 +80,6 @@ export interface PoolNode {
 }
 export interface AgentRuntimeConfig {
   user: string;
-  builder_ssh?: string;
   default_image_ref?: string;
   build_args?: Record<string, string>;
 }

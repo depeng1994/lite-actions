@@ -32,14 +32,14 @@ def command(host, script):
     ]
 
 
-def run(host, script, *, timeout=90, check=True, stdin=None):
-    result = subprocess.run(
-        command(host, script),
-        stdin=stdin,
-        capture_output=True,
-        text=stdin is None,
-        timeout=timeout,
-    )
+def run(host, script, *, timeout=90, check=True, stdin=None, input=None):
+    is_text = (stdin is None and input is None) or isinstance(input, str)
+    kwargs = {"capture_output": True, "text": is_text, "timeout": timeout}
+    if stdin is not None:
+        kwargs["stdin"] = stdin
+    if input is not None:
+        kwargs["input"] = input
+    result = subprocess.run(command(host, script), **kwargs)
     if check and result.returncode:
         raise RuntimeError(f"SSH operation failed on {host}: exit={result.returncode}")
     return result

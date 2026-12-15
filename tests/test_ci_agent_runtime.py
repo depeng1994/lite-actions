@@ -1,29 +1,31 @@
-"""End-to-end failure-mode tests for CI Dockerfile caching & agent_runtime execution."""
+"""End-to-end failure-mode ST suite for CI Dockerfile caching & agent_runtime execution."""
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
+import shlex
 import tarfile
 import tempfile
 import threading
 import time
 import unittest
-from concurrent.futures import wait as futures_wait
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from ci_core.config import PoolDefaultError, runtime_case, validate_pools
-from ci_core.contract import create_plan, normalize, parse_plan
-from ci_core.executor import execute
+from ci_core.contract import create_plan, digest as plan_digest, normalize, parse_plan
 from ci_core.registry import approve_case_environment
+from ci_core.resources import PhysicalResourceCoordinator
 from ci_core.router import Router
-from ci_core.ssh_runner import agent_ensure_ci_image, logical_repo_key
+from ci_core.test_broker import TestBrokerServer
 
 
 SHA = "a" * 40
 DIGEST = "sha256:" + "b" * 64
-IMAGE_REF = f"registry.internal:5000/ci/torchtitan-npu@{DIGEST}"
+IMAGE_REF = f"registry.internal:5000/ci/model-x@{DIGEST}"
 
 
 def _sample_workers() -> dict:
@@ -31,10 +33,14 @@ def _sample_workers() -> dict:
         "blue": {
             "enabled": True,
             "case_environments": {
-                "a5-share-blue": {
+                "pool-agent": {
                     "ASCEND_SET_ENV_PATH": ["/usr/local/Ascend/cann/set_env.sh"],
                     "HF_ASSETS_PATH": ["/mnt/share/assets/hf"],
-                }
+                },
+                "pool-empty": {},
+                "default": {
+                    "ASCEND_SET_ENV_PATH": ["/usr/local/Ascend/legacy/set_env.sh"],
+                },
             },
         }
     }
@@ -46,27 +52,62 @@ def _sample_pools(*, with_agent_runtime: bool = True) -> dict:
         "owner": "blue",
         "enabled": True,
         "process_indexing": "card",
-        "stage_root": "/var/lib/lite-actions/runs",
+        "scheduling_mode": "lite-actions",
+        "stage_root": "/var/lib/lite-actions/custom-runs",
+        "stage_min_free_gb": 50,
         "runtime_env": {"HCCL_WHITELIST_DISABLE": "1"},
         "nodes": [
             {
-                "host_id": "10.0.0.10:22",
-                "ssh": "exec-node-0",
-                "node_ip": "10.0.0.10",
+                "host_id": "192.0.2.10:22",
+                "ssh": "node-qrun",
+                "node_ip": "192.0.2.10",
+                "network_interface": "eth0",
+                "scheduling_mode": "qrun",
+                "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+                "allocation_groups": [{"devices": [0, 1, 2, 3, 4, 5, 6, 7], "verified": True}],
+                "capabilities": ["train", "npu_smoke", "cli"],
+            },
+            {
+                "host_id": "192.0.2.11:22",
+                "ssh": "node-down",
+                "node_ip": "192.0.2.11",
+                "network_interface": "eth0",
+                "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+                "allocation_groups": [{"devices": [0, 1, 2, 3, 4, 5, 6, 7], "verified": False}],
+                "capabilities": ["train", "npu_smoke", "cli"],
+            },
+            {
+                "host_id": "192.0.2.12:22",
+                "ssh": "node-a",
+                "node_ip": "192.0.2.12",
                 "network_interface": "eth0",
                 "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
                 "allocation_groups": [{"devices": [0, 1, 2, 3, 4, 5, 6, 7], "verified": True}],
                 "capabilities": ["train", "npu_smoke", "cli"],
-            }
+            },
+            {
+                "host_id": "192.0.2.13:22",
+                "ssh": "node-b",
+                "node_ip": "192.0.2.13",
+                "network_interface": "eth0",
+                "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+                "allocation_groups": [{"devices": [0, 1, 2, 3, 4, 5, 6, 7], "verified": True}],
+                "capabilities": ["train", "npu_smoke", "cli"],
+            },
+        ],
+        "verified_multinode_allocations": [
+            [
+                {"host_id": "192.0.2.12:22", "devices": [0, 1, 2, 3, 4, 5, 6, 7]},
+                {"host_id": "192.0.2.13:22", "devices": [0, 1, 2, 3, 4, 5, 6, 7]},
+            ]
         ],
     }
     if with_agent_runtime:
         pool["agent_runtime"] = {
             "user": "liteci",
-            "builder_ssh": "builder-node-0",
             "build_args": {"BASE_IMAGE": "registry.internal:5000/base/cann:9.3.0"},
         }
-    return {"a5-share-blue": pool}
+    return {"pool-agent": pool}
 
 
 def _make_source_archive(path: Path) -> Path:
@@ -74,376 +115,473 @@ def _make_source_archive(path: Path) -> Path:
         with tempfile.TemporaryDirectory() as src:
             sp = Path(src)
             (sp / ".ci").mkdir()
+            (sp / "src").mkdir()
             (sp / ".ci" / "a5.dockerfile").write_text("FROM alpine:3.19\n", encoding="utf-8")
             (sp / "requirements.txt").write_text("pytest==8.3.2\n", encoding="utf-8")
+            (sp / "src" / "app.py").write_text("print('business code')\n", encoding="utf-8")
             for item in sp.rglob("*"):
                 if item.is_file():
                     tf.add(item, arcname=item.relative_to(sp).as_posix())
     return path
 
 
-class TestCiAgentRuntime(unittest.TestCase):
-    def test_contract_config_and_env_approval_for_agent_runtime_pool(self) -> None:
-        defaults = {"worker": "blue", "target_pool": "a5-share-blue", "docker": ""}
-        test_obj = SimpleNamespace(
-            test_name="dsv4_a5_case",
-            test_descr="A5 training case",
-            nnodes=1,
-            ngpu=8,
-            timeout=1800,
-            ci_kind="train",
-            ci_overrides={"worker": "blue", "target_pool": "a5-share-blue", "docker": None},
-            env_vars={"ASCEND_SET_ENV_PATH": "/usr/local/Ascend/cann/set_env.sh"},
-        )
-        case_item = normalize(test_obj, defaults, 0)
-        self.assertEqual(case_item["target_pool"], "a5-share-blue")
-        self.assertIsNone(case_item["docker"])
+class _FakePlatformClient:
+    def __init__(self, plans_by_run: dict[tuple[str, int], dict]):
+        self.plans_by_run = plans_by_run
+        self.results: list[dict] = []
+        self.repo = "cann/torchtitan-npu"
+        self._comment_seq = 0
 
-        plan = create_plan(
-            [case_item],
-            run_id="run-100",
-            attempt=1,
-            sha=SHA,
-            workflow="per_pr_alltest.yml",
-            defaults=defaults,
-            repo="depeng1994/torchtitan-npu",
-            provider="gitcode",
-            image={
-                "dockerfile": ".ci/a5.dockerfile",
-                "context": ".",
-                "build_args": {"BASE_IMAGE": "public.registry/cann:9.3.0"},
-                "cache_files": ["requirements.txt"],
-            },
+    def for_run(self, _run):
+        return self
+
+    def for_repo(self, _repo):
+        return self
+
+    def validate_current(self, _run):
+        return None
+
+    def ci_request(self, run):
+        return self.plans_by_run.get((str(run["id"]), int(run.get("run_attempt", 1))))
+
+    def commit_comments(self, _sha, *, category="lookup"):
+        return []
+
+    def request(self, _method, _path, _body=None):
+        return {}
+
+    def send_result(self, _sha, body, *, category="terminal"):
+        self._comment_seq += 1
+        if category in ("terminal", "terminal_retry") and isinstance(body, str):
+            lines = body.splitlines()
+            if len(lines) >= 2 and lines[1].startswith("{"):
+                self.results.append(json.loads(lines[1]))
+        return {"id": self._comment_seq}
+
+    def check_run_status(self, _run):
+        return {"status": "in_progress"}
+
+
+def _make_run(run_id: str, archive: Path, *, attempt: int = 1) -> dict:
+    return {
+        "id": run_id,
+        "run_number": 42,
+        "name": "lite-ci-per-pr-alltest",
+        "run_attempt": attempt,
+        "head_sha": SHA,
+        "path": ".gitcode/workflows/per_pr_alltest.yml",
+        "status": "in_progress",
+        "event": "workflow_dispatch",
+        "created_at": "2026-12-15T00:00:00Z",
+        "_ci_repo": "cann/torchtitan-npu",
+        "_ci_provider": "gitcode",
+        "_ci_stage_archive": str(archive),
+    }
+
+
+def _make_case_item(test_name: str, *, nnodes: int = 1, worker: str = "blue", index: int = 0) -> dict:
+    defaults = {"worker": worker, "target_pool": "pool-agent", "docker": ""}
+    obj = SimpleNamespace(
+        test_name=test_name,
+        test_descr=f"{test_name} descr",
+        nnodes=nnodes,
+        ngpu=8,
+        timeout=1200,
+        ci_kind="train",
+        ci_overrides={"worker": worker, "target_pool": "pool-agent", "docker": None},
+        env_vars={"ASCEND_SET_ENV_PATH": "/usr/local/Ascend/cann/set_env.sh"},
+    )
+    return normalize(obj, defaults, index)
+
+
+def _make_plan(items: list[dict], *, run_id: str, attempt: int = 1, worker: str = "blue") -> dict:
+    return create_plan(
+        items,
+        run_id=run_id,
+        attempt=attempt,
+        sha=SHA,
+        workflow="per_pr_alltest.yml",
+        defaults={"worker": worker, "target_pool": "pool-agent", "docker": ""},
+        repo="cann/torchtitan-npu",
+        provider="gitcode",
+        image={
+            "dockerfile": ".ci/a5.dockerfile",
+            "context": ".",
+            "build_args": {"BASE_IMAGE": "public.registry/cann:9.3.0"},
+            "dependencies": ["requirements.txt"],
+            "repo_key": "model-x",
+        },
+    )
+
+
+def _extract_tar_members(raw: bytes) -> list[str]:
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as tf:
+        return sorted(m.name for m in tf.getmembers() if m.isfile())
+
+
+def _parse_agent_cmd(command: str) -> tuple[str | None, dict | None]:
+    tokens = shlex.split(command)
+    if len(tokens) >= 4 and tokens[0] == "lite-actions-agent" and tokens[2] == "--payload":
+        return tokens[1], (None if tokens[3] == "-" else json.loads(tokens[3]))
+    return None, None
+
+
+class _FakeClusterTransport:
+    """Minimal SSH/transport boundary stub driving real Router/Executor/Broker code end-to-end."""
+
+    def __init__(
+        self,
+        *,
+        down_hosts: set[str] | None = None,
+        fail_ensure_hosts: set[str] | None = None,
+        fail_prepare_hosts: set[str] | None = None,
+        run_started: threading.Event | None = None,
+        release_run: threading.Event | None = None,
+    ):
+        self.down_hosts = set(down_hosts or ())
+        self.fail_ensure_hosts = set(fail_ensure_hosts or ())
+        self.fail_prepare_hosts = set(fail_prepare_hosts or ())
+        self.run_started = run_started
+        self.release_run = release_run
+        self.ensure_calls: list[tuple[str, dict]] = []
+        self.context_tar_members: list[list[str]] = []
+        self.agent_calls: list[tuple[str, str, dict]] = []
+        self.disk_checks: list[tuple[str, str]] = []
+        self._lock = threading.Lock()
+
+    def transport_run(self, host: str, command: str, *, input=None, stdin=None, check=True, **_kw):
+        if host in self.down_hosts:
+            if check:
+                raise RuntimeError(f"SSH operation failed on {host}: exit=255")
+            return SimpleNamespace(returncode=255, stdout="", stderr="ssh unreachable")
+        if "tar -xzf - -C" in command and isinstance(input, (bytes, bytearray)):
+            with self._lock:
+                self.context_tar_members.append(_extract_tar_members(bytes(input)))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "cat >" in command and stdin is not None:
+            _ = stdin.read()
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        action, payload = _parse_agent_cmd(command)
+        if action == "ensure-ci-image" and isinstance(input, str):
+            parsed = json.loads(input)
+            with self._lock:
+                self.ensure_calls.append((host, parsed))
+            if host in self.fail_ensure_hosts:
+                out = json.dumps({"ok": False, "error": "E_IMAGE_BUILD_FAILED", "message": "build boom"})
+                return SimpleNamespace(returncode=1, stdout=out, stderr="")
+            out = json.dumps({
+                "ok": True,
+                "status": "HIT",
+                "cache_tag": "ci-aarch64-1111111111111111",
+                "image_ref": IMAGE_REF,
+                "digest": DIGEST,
+            })
+            return SimpleNamespace(returncode=0, stdout=out, stderr="")
+        return self.ssh(host, command, check=check)
+
+    def ssh(self, host: str, command: str, *, check=True, **_kw):
+        if host in self.down_hosts:
+            if check:
+                raise RuntimeError(f"SSH operation failed on {host}: exit=255")
+            return SimpleNamespace(returncode=255, stdout="", stderr="ssh unreachable")
+        if "df -B1" in command:
+            with self._lock:
+                self.disk_checks.append((host, command))
+            return SimpleNamespace(returncode=0, stdout=f"{120 * 1024**3}\n", stderr="")
+        action, payload = _parse_agent_cmd(command)
+        if action is not None and payload is not None:
+            with self._lock:
+                self.agent_calls.append((host, action, payload))
+            if action == "prepare":
+                if host in self.fail_prepare_hosts:
+                    out = json.dumps({"ok": False, "error": "E_DOCKER_PULL_FAILED", "message": "pull boom"})
+                    return SimpleNamespace(returncode=1, stdout=out, stderr="")
+                stage_root = payload.get("stage_root", "/var/lib/lite-actions/runs")
+                run_dir = f"{stage_root}/{payload['task_id']}/node{payload['rank']}"
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True, "run_dir": run_dir}), stderr="")
+            if action == "run":
+                if self.run_started is not None:
+                    self.run_started.set()
+                if self.release_run is not None:
+                    self.release_run.wait(timeout=5.0)
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True, "exit_code": 0, "tail": ["step 1 loss=1.2"]}), stderr="")
+            if action in ("cancel", "finalize"):
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True, "lease_released": True}), stderr="")
+        # Handle archive cache check / sha256sum / extract commands from stage()
+        if "test -f " in command and ".archive-cache" in command:
+            if check:
+                raise RuntimeError("cache miss")
+            return SimpleNamespace(returncode=1, stdout="", stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+
+class TestCiAgentRuntime(unittest.TestCase):
+    def _make_router(
+        self,
+        tmp: Path,
+        plans_by_run: dict[tuple[str, int], dict],
+        *,
+        pools: dict | None = None,
+    ) -> tuple[Router, _FakePlatformClient, PhysicalResourceCoordinator, Path]:
+        cfg = tmp / "config"
+        cfg.mkdir(exist_ok=True)
+        (cfg / "workers.json").write_text(json.dumps(_sample_workers()), encoding="utf-8")
+        (cfg / "pools.json").write_text(
+            json.dumps(pools if pools is not None else _sample_pools()), encoding="utf-8"
         )
+        archive = _make_source_archive(tmp / "src.tar.gz")
+        client = _FakePlatformClient(plans_by_run)
+        router = Router(tmp, "blue", client, "reporter")
+        self.addCleanup(router.close)
+        return router, client, router.coordinator, archive
+
+    def _drive_router(self, router: Router, *, expect_results: int, client: _FakePlatformClient, timeout: float = 8.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            router.pump()
+            router.flush()
+            if len(client.results) >= expect_results and not router.active:
+                return
+            time.sleep(0.03)
+        self.fail(f"timed out waiting for {expect_results} results; got {client.results!r}")
+
+    def test_contract_and_config_validation_boundaries(self) -> None:
+        item = _make_case_item("smoke_a5")
+        plan = _make_plan([item], run_id="r-1")
         parsed = parse_plan(
             plan,
-            {"id": "run-100", "run_attempt": 1, "head_sha": SHA, "_ci_provider": "gitcode"},
+            {"id": "r-1", "run_attempt": 1, "head_sha": SHA, "_ci_provider": "gitcode"},
             "per_pr_alltest.yml",
-            repo="depeng1994/torchtitan-npu",
+            repo="cann/torchtitan-npu",
         )
         self.assertEqual(len(parsed), 1)
-        self.assertEqual(plan["image"]["dockerfile"], ".ci/a5.dockerfile")
+        for bad_image in (
+            {"dockerfile": ".ci/a5.dockerfile", "cache_files": ["requirements.txt"]},
+            {"dockerfile": ".ci/a5.dockerfile", "reference": "reg/ns/app:1"},
+            {"dockerfile": "../escape.dockerfile"},
+            {"dockerfile": ".ci/a5.dockerfile", "repo_key": "BAD/KEY"},
+        ):
+            with self.subTest(bad_image=bad_image):
+                with self.assertRaises(ValueError):
+                    create_plan(
+                        [item], run_id="r-1", attempt=1, sha=SHA, workflow="per_pr_alltest.yml",
+                        defaults={"worker": "blue", "target_pool": "pool-agent", "docker": ""},
+                        repo="cann/torchtitan-npu", provider="gitcode", image=bad_image,
+                    )
 
         workers = _sample_workers()
-        pools_with_rt = _sample_pools(with_agent_runtime=True)
-        validate_pools(pools_with_rt, workers)
-        rt_case = runtime_case(case_item, pools_with_rt, "blue")
-        self.assertIsNone(rt_case["docker"])
-        self.assertEqual(rt_case["agent_runtime"]["builder_ssh"], "builder-node-0")
+        for bad_rt in (
+            {"user": "liteci", "builder_ssh": "node-a"},
+            {"user": "liteci", "default_image_ref": None},
+            {"user": "liteci", "build_args": None},
+        ):
+            pools = _sample_pools()
+            pools["pool-agent"]["agent_runtime"] = bad_rt
+            with self.subTest(bad_rt=bad_rt):
+                with self.assertRaises(ValueError):
+                    validate_pools(pools, workers)
 
-        # Without agent_runtime, a pool with no bound containers still fails with CONTAINER_BINDING_MISSING.
-        pools_no_rt = _sample_pools(with_agent_runtime=False)
+        # Without agent_runtime, docker=None still fails closed when no permanent container exists.
         with self.assertRaises(PoolDefaultError):
-            runtime_case(case_item, pools_no_rt, "blue")
+            runtime_case(item, _sample_pools(with_agent_runtime=False), "blue")
 
-        # Pool-scoped case_environments approval injects site assets when docker=None.
-        approved = approve_case_environment(
-            {"ASCEND_SET_ENV_PATH": "/usr/local/Ascend/cann/set_env.sh"},
-            workers["blue"]["case_environments"],
-            None,
-            kind="train",
-            pool_name="a5-share-blue",
-        )
-        self.assertEqual(approved["HF_ASSETS_PATH"], "/mnt/share/assets/hf")
-        self.assertEqual(logical_repo_key("depeng1994/torchtitan-npu"), "torchtitan-npu")
-        self.assertEqual(logical_repo_key("cann/torchtitan-npu"), "torchtitan-npu")
-
-    def test_agent_ensure_ci_image_streams_merges_build_args_and_cleans_remote(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            archive = _make_source_archive(Path(tmp) / "src.tar.gz")
-            transport_cmds: list[tuple[str, str]] = []
-            ssh_cmds: list[tuple[str, str]] = []
-            invoked: list[tuple[str, str, dict]] = []
-
-            def fake_transport_run(host, command, **_kw):
-                transport_cmds.append((host, command))
-                return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-            def fake_ssh(host, command, **_kw):
-                ssh_cmds.append((host, command))
-                return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-            def fake_invoke(node, action, payload, **_kw):
-                invoked.append((node["ssh"], action, payload))
-                return (
-                    0,
-                    {
-                        "ok": True,
-                        "status": "HIT",
-                        "cache_tag": "ci-aarch64-0123456789abcdef",
-                        "image_ref": IMAGE_REF,
-                        "digest": DIGEST,
-                        "build_ms": 5,
-                    },
-                    "",
-                    "",
-                )
-
-            with (
-                mock.patch("ci_core.transport.run", side_effect=fake_transport_run),
-                mock.patch("ci_core.ssh_runner.ssh", side_effect=fake_ssh),
-                mock.patch("ci_core.ssh_runner.agent_invoke", side_effect=fake_invoke),
-            ):
-                res = agent_ensure_ci_image(
-                    "builder-node-0",
-                    repo_key="torchtitan-npu",
-                    archive=archive,
-                    plan_image={
-                        "dockerfile": ".ci/a5.dockerfile",
-                        "context": ".",
-                        "build_args": {"BASE_IMAGE": "public/cann:1", "PYBIND11_VERSION": "3.0.1"},
-                        "cache_files": ["requirements.txt"],
-                    },
-                    site_build_args={"BASE_IMAGE": "registry.internal:5000/base/cann:9.3.0"},
-                )
-
-            self.assertEqual(res["status"], "HIT")
-            self.assertEqual(res["image_ref"], IMAGE_REF)
-            self.assertEqual(len(invoked), 1)
-            host, action, payload = invoked[0]
-            self.assertEqual((host, action), ("builder-node-0", "ensure-ci-image"))
-            self.assertEqual(payload["build_args"]["BASE_IMAGE"], "registry.internal:5000/base/cann:9.3.0")
-            self.assertEqual(payload["build_args"]["PYBIND11_VERSION"], "3.0.1")
-            self.assertEqual(payload["cache_files"], ["requirements.txt"])
-            # Remote staging dir cleaned in finally
-            self.assertTrue(any("rm -rf --" in cmd for _, cmd in ssh_cmds))
-
-    def test_execute_ci_via_agent_happy_path_and_cancel_preserves_image(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            archive = _make_source_archive(root / "src.tar.gz")
-            pools = _sample_pools(with_agent_runtime=True)
-            base_case = {
-                "name": "case_000_dsv4_a5_case",
-                "pool": "a5-share-blue",
-                "resources": {"nodes": 1, "devices_per_node": 8},
-                "enabled": True,
-                "docker": None,
-                "kind": "train",
-                "timeout_seconds": 900,
-                "execution_timeout_seconds": 120,
-                "agent_runtime": pools["a5-share-blue"]["agent_runtime"],
-                "resolved_image_ref": IMAGE_REF,
-                "allocation": [{"host_id": "10.0.0.10:22", "devices": [0, 1, 2, 3, 4, 5, 6, 7]}],
-                "pools_snapshot": pools,
-                "verified_env": {
-                    "ASCEND_SET_ENV_PATH": "/usr/local/Ascend/cann/set_env.sh",
-                    "HF_ASSETS_PATH": "/mnt/share/assets/hf",
-                },
-                "master_port": 16000,
-                "hccl_if_base_port": 20000,
-                "hccl_host_port_range": "24000-24063",
-                "hccl_npu_port_range": "28000-28063",
-                "_ci_stage_archive": str(archive),
-            }
-            run = {
-                "id": "run-200",
-                "name": "lite-ci-per-pr-alltest",
-                "path": ".gitcode/workflows/per_pr_alltest.yml",
-                "run_number": 24,
-                "run_attempt": 1,
-                "created_at": "2026-12-15T08:00:00Z",
-                "head_sha": SHA,
-                "_ci_repo": "depeng1994/torchtitan-npu",
-                "_ci_provider": "gitcode",
-                "_ci_test_id": "dsv4_a5_case",
-                "_ci_pipeline_folder": root / "logs_ok",
-            }
-
-            prep_calls: list[dict] = []
-            run_calls: list[dict] = []
-            fin_calls: list[dict] = []
-
-            def fake_prepare(nodes, case, task_id, lease_id, **kw):
-                prep_calls.append(kw)
-                return {n["host_id"]: {"rc": 0, "data": {"ok": True, "run_dir": f"/var/lib/lite-actions/runs/{task_id}/node0"}} for n in nodes}, {}
-
-            def fake_invoke(node, action, payload, **_kw):
-                run_calls.append(payload)
-                return 0, {"ok": True, "exit_code": 0, "tail": ["step 10 loss: 1.2345"]}, "", ""
-
-            def fake_finalize(nodes, case, task_id, lease_id, **kw):
-                fin_calls.append(kw)
-                return {n["host_id"]: {"rc": 0, "data": {"ok": True, "lease_released": True}} for n in nodes}, {n["ssh"] for n in nodes}, {}
-
-            with (
-                mock.patch("ci_core.ssh_runner.stage_agent_repo", return_value="/var/lib/lite-actions/runs/t/node0"),
-                mock.patch("ci_core.ssh_runner.agent_prepare_all", side_effect=fake_prepare),
-                mock.patch("ci_core.ssh_runner.agent_invoke", side_effect=fake_invoke),
-                mock.patch("ci_core.ssh_runner.agent_finalize_all", side_effect=fake_finalize),
-            ):
-                res = execute(base_case, run, root=root)
-
-            self.assertEqual(res.exit_code, 0)
-            self.assertTrue(res.release_verified)
-            self.assertEqual(prep_calls[0]["source_mode"], "staged")
-            self.assertTrue(prep_calls[0]["keep_image"])
-            self.assertEqual(prep_calls[0]["ci_meta"]["image_ref"], IMAGE_REF)
-            self.assertTrue(fin_calls[0]["keep_image"])
-            self.assertIn("entrypoint launch --test-id dsv4_a5_case", run_calls[0]["command"])
-            self.assertIn("step 10 loss: 1.2345", res.log.read_text(encoding="utf-8"))
-
-            # Cancellation during run propagates agent_cancel_all with keep_image=True
-            cancel_event = threading.Event()
-            unblock_run = threading.Event()
-            cancel_calls: list[dict] = []
-
-            def fake_blocking_run(node, action, payload, **_kw):
-                cancel_event.set()
-                unblock_run.wait(timeout=3.0)
-                return 130, {"ok": True, "exit_code": 130, "tail": ["terminated"]}, "", ""
-
-            def fake_cancel(nodes, task_id, lease_id, **kw):
-                cancel_calls.append(kw)
-                unblock_run.set()
-                return {n["ssh"] for n in nodes}, {}
-
-            run_cancel = {**run, "_ci_pipeline_folder": root / "logs_cancel", "_ci_cancel_event": cancel_event}
-            with (
-                mock.patch("ci_core.ssh_runner.stage_agent_repo", return_value="/var/lib/lite-actions/runs/t/node0"),
-                mock.patch("ci_core.ssh_runner.agent_prepare_all", side_effect=fake_prepare),
-                mock.patch("ci_core.ssh_runner.agent_invoke", side_effect=fake_blocking_run),
-                mock.patch("ci_core.ssh_runner.agent_cancel_all", side_effect=fake_cancel),
-                mock.patch("ci_core.ssh_runner.agent_finalize_all", side_effect=fake_finalize),
-            ):
-                res_cancel = execute(base_case, run_cancel, root=root)
-
-            self.assertEqual(res_cancel.exit_code, 130)
-            self.assertTrue(res_cancel.release_verified)
-            self.assertTrue(any(c.get("keep_image") is True for c in cancel_calls))
-
-    def test_router_dedups_plan_image_build_off_card_and_fails_without_claiming_npu(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "config").mkdir()
-            (root / "state").mkdir()
-            workers = _sample_workers()
-            pools = _sample_pools(with_agent_runtime=True)
-            (root / "config" / "workers.json").write_text(json.dumps(workers), encoding="utf-8")
-            (root / "config" / "pools.json").write_text(json.dumps(pools), encoding="utf-8")
-
-            archive = _make_source_archive(root / "src.tar.gz")
-            defaults = {"worker": "blue", "target_pool": "a5-share-blue", "docker": ""}
-            items = [
-                normalize(
-                    SimpleNamespace(
-                        test_name=f"case_a5_{idx}",
-                        test_descr=f"Case {idx}",
-                        nnodes=1,
-                        ngpu=8,
-                        timeout=1800,
-                        ci_kind="train",
-                        ci_overrides={"worker": "blue", "target_pool": "a5-share-blue", "docker": None},
-                        env_vars={"ASCEND_SET_ENV_PATH": "/usr/local/Ascend/cann/set_env.sh"},
-                    ),
-                    defaults,
-                    idx,
-                )
-                for idx in range(2)
-            ]
-            plan = create_plan(
-                items,
-                run_id="run-300",
-                attempt=1,
-                sha=SHA,
-                workflow="per_pr_alltest.yml",
-                defaults=defaults,
-                repo="depeng1994/torchtitan-npu",
-                provider="gitcode",
-                image={"dockerfile": ".ci/a5.dockerfile", "cache_files": ["requirements.txt"]},
+        # Empty pool rule {} must NOT fall through to a legacy "default" entry.
+        with self.assertRaises(ValueError):
+            approve_case_environment(
+                {"ASCEND_SET_ENV_PATH": "/usr/local/Ascend/legacy/set_env.sh"},
+                workers["blue"]["case_environments"],
+                None,
+                kind="train",
+                pool_name="pool-empty",
             )
-            run = {
-                "id": "run-300",
-                "name": "lite-ci-per-pr-alltest",
-                "path": ".gitcode/workflows/per_pr_alltest.yml",
-                "run_number": 24,
-                "run_attempt": 1,
-                "created_at": "2026-12-15T08:00:00Z",
-                "head_sha": SHA,
-                "_ci_repo": "depeng1994/torchtitan-npu",
-                "_ci_provider": "gitcode",
-                "_ci_stage_archive": str(archive),
+
+    def test_router_e2e_off_card_failover_multicase_pass_and_task_id_uniqueness(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            c1 = _make_case_item("case_single_train_very_long_identifier_a", nnodes=1, index=0)
+            c2 = _make_case_item("case_multinode_train_very_long_identifier_b", nnodes=2, index=1)
+            run_id = "21a3c679f67c484eb5dedaeaf9ffe631"
+            plan = _make_plan([c1, c2], run_id=run_id)
+            router, client, coord, archive = self._make_router(tmp, {(run_id, 1): plan})
+            fake = _FakeClusterTransport(down_hosts={"node-down"})
+
+            run = _make_run(run_id, archive, attempt=1)
+            with (
+                mock.patch("ci_core.transport.run", side_effect=fake.transport_run),
+                mock.patch("ci_core.ssh_runner.ssh", side_effect=fake.ssh),
+                mock.patch("ci_core.executor.select_remote", return_value=["step 1 loss=1.23"]),
+            ):
+                router.receive([run])
+                self._drive_router(router, expect_results=2, client=client)
+
+            self.assertEqual([r["status"] for r in client.results], ["PASS", "PASS"])
+            self.assertEqual(coord.all_active_leases(), [])
+            # Off-card image resolution skipped node-qrun, failed over from node-down -> node-a, and ran ONCE for both cases.
+            self.assertEqual(len(fake.ensure_calls), 1)
+            self.assertEqual(fake.ensure_calls[0][0], "node-a")
+            self.assertEqual(fake.ensure_calls[0][1]["dependencies"], ["requirements.txt"])
+            # Minimal KB-sized context tar contains ONLY dockerfile + declared dependencies (no src/app.py).
+            self.assertEqual(fake.context_tar_members, [[".ci/a5.dockerfile", "requirements.txt"]])
+            # check_stage_disk ran and prepare received pool's custom stage_root.
+            self.assertTrue(fake.disk_checks)
+            prep_payloads = [p for _, act, p in fake.agent_calls if act == "prepare"]
+            self.assertTrue(all(p["stage_root"] == "/var/lib/lite-actions/custom-runs" for p in prep_payloads))
+            self.assertTrue(all(p.get("keep_image") is True for p in prep_payloads))
+            # Multi-node case ran `entrypoint verify` on rank 0 after launch.
+            run_cmds = [p["command"] for _, act, p in fake.agent_calls if act == "run"]
+            self.assertTrue(any("entrypoint verify" in cmd for cmd in run_cmds))
+            # Same-run task_ids sent to agent are <= 48 chars and distinct so container names never collide.
+            task_ids = {p["task_id"] for p in prep_payloads}
+            self.assertEqual(len(task_ids), 2)
+            self.assertTrue(all(len(tid) <= 48 for tid in task_ids))
+
+    def test_router_e2e_image_failure_no_negative_cache_and_prepare_infra_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            c1 = _make_case_item("case_alpha", nnodes=1, index=0)
+            c2 = _make_case_item("case_beta", nnodes=1, index=1)
+            run_id = "run-img-fail"
+            plan_a1 = _make_plan([c1, c2], run_id=run_id, attempt=1)
+            plan_a2 = _make_plan([c1], run_id=run_id, attempt=2)
+            router, client, coord, archive = self._make_router(
+                tmp, {(run_id, 1): plan_a1, (run_id, 2): plan_a2}
+            )
+            fake = _FakeClusterTransport(down_hosts={"node-down"}, fail_ensure_hosts={"node-a"})
+
+            # 1. Attempt 1: off-card image build fails -> 0 NPU leases acquired, both cases finish INFRA_ERROR.
+            run1 = _make_run(run_id, archive, attempt=1)
+            with (
+                mock.patch("ci_core.transport.run", side_effect=fake.transport_run),
+                mock.patch("ci_core.ssh_runner.ssh", side_effect=fake.ssh),
+                mock.patch.object(coord, "acquire", wraps=coord.acquire) as m_acquire,
+            ):
+                router.receive([run1])
+                self._drive_router(router, expect_results=2, client=client)
+            self.assertEqual(m_acquire.call_count, 0)
+            self.assertEqual([r["status"] for r in client.results], ["INFRA_ERROR", "INFRA_ERROR"])
+
+            # 2. Attempt 2 (Re-run on same commit after transient fix): MUST NOT hit negative cache;
+            #    here prepare fails -> must rollback all nodes and map non-cli infra_error to INFRA_ERROR.
+            fake.fail_ensure_hosts.clear()
+            fake.fail_prepare_hosts.add("node-a")
+            fake.fail_prepare_hosts.add("node-b")
+            run2 = {**run1, "run_attempt": 2}
+            with (
+                mock.patch("ci_core.transport.run", side_effect=fake.transport_run),
+                mock.patch("ci_core.ssh_runner.ssh", side_effect=fake.ssh),
+            ):
+                router.receive([run2])
+                self._drive_router(router, expect_results=3, client=client)
+            self.assertEqual(client.results[-1]["status"], "INFRA_ERROR")
+            self.assertEqual(coord.all_active_leases(), [])
+            # cancel never passes redundant keep_image (prepare lease is sole source of truth).
+            cancel_payloads = [p for _, act, p in fake.agent_calls if act == "cancel"]
+            self.assertTrue(cancel_payloads)
+            self.assertTrue(all("keep_image" not in p for p in cancel_payloads))
+
+    def test_router_e2e_cancel_mid_run_releases_lease_without_redundant_keep_image(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            c1 = _make_case_item("case_cancel", nnodes=1, index=0)
+            run_id = "run-cancel-1"
+            plan = _make_plan([c1], run_id=run_id)
+            router, client, coord, archive = self._make_router(tmp, {(run_id, 1): plan})
+            run_started = threading.Event()
+            release_run = threading.Event()
+            fake = _FakeClusterTransport(
+                down_hosts={"node-down"}, run_started=run_started, release_run=release_run
+            )
+
+            run = _make_run(run_id, archive, attempt=1)
+            with (
+                mock.patch("ci_core.transport.run", side_effect=fake.transport_run),
+                mock.patch("ci_core.ssh_runner.ssh", side_effect=fake.ssh),
+                mock.patch("ci_core.executor.select_remote", return_value=["step 1 loss=1.0"]),
+            ):
+                router.receive([run])
+                deadline = time.monotonic() + 5.0
+                while not run_started.is_set() and time.monotonic() < deadline:
+                    router.pump()
+                    time.sleep(0.02)
+                self.assertTrue(run_started.is_set())
+                for _fut, ev, _rid in list(router.active.values()):
+                    ev.set()
+                release_run.set()
+                self._drive_router(router, expect_results=1, client=client)
+
+            self.assertEqual(client.results[0]["status"], "CANCELLED")
+            self.assertTrue(client.results[0]["cleanup_verified"])
+            self.assertEqual(coord.all_active_leases(), [])
+            for _, act, payload in fake.agent_calls:
+                if act in ("cancel", "finalize"):
+                    self.assertNotIn("keep_image", payload)
+
+    def test_broker_e2e_pool_env_off_card_image_pass_and_infra_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            pools = _sample_pools()
+            workers = _sample_workers()
+            (tmp / "config").mkdir()
+            (tmp / "config/pools.json").write_text(json.dumps(pools), encoding="utf-8")
+            (tmp / "config/workers.json").write_text(json.dumps(workers), encoding="utf-8")
+            archive = _make_source_archive(tmp / "src.tar.gz")
+            item = _make_case_item("case_broker_ci", nnodes=1, worker="blue-test-id77a1")
+            plan = _make_plan([item], run_id="run-broker-1", worker="blue-test-id77a1")
+            client = _FakePlatformClient({("run-broker-1", 1): plan})
+            coord = PhysicalResourceCoordinator(tmp / "broker-locks")
+            broker = TestBrokerServer(
+                socket_path=tmp / "broker.sock",
+                worker_id="blue-test-id77a1",
+                main_root=tmp,
+                state_dir=tmp / "broker-state",
+                pools_path=tmp / "config/pools.json",
+                pools=pools,
+                pools_revision=1,
+                workers=workers,
+                author="reporter",
+                address="192.0.2.1",
+                release_sha=SHA,
+                client=client,
+                coordinator=coord,
+                repos=("cann/torchtitan-npu",),
+                gitcode_repos=("cann/torchtitan-npu",),
+                scope={
+                    "gitcode_repo": "cann/torchtitan-npu",
+                    "allow_gitcode_test_worker": True,
+                },
+                enforce_peercred=False,
+            )
+            fake = _FakeClusterTransport(down_hosts={"node-down"})
+            run = _make_run("run-broker-1", archive, attempt=1)
+            payload = {
+                "key": "k-broker-pass",
+                "run": run,
+                "item": item,
+                "digest": plan_digest(plan),
+                "defaults": plan["defaults"],
+                "plan_image": plan["image"],
             }
-
-            client = SimpleNamespace(repo="depeng1994/torchtitan-npu")
-            router = Router(root, "blue", client, "test-author")
-            self.addCleanup(router.close)
-            router._admit_plan(run, plan)
-
-            claim_count = 0
-
-            def spy_claim(*_a, **_kw):
-                nonlocal claim_count
-                claim_count += 1
-                return None
-
-            ensure_calls = 0
-
-            def failing_ensure(*_a, **_kw):
-                nonlocal ensure_calls
-                ensure_calls += 1
-                raise RuntimeError("CI_IMAGE_ENSURE_FAILED host=builder-node-0 detail=E_BUILD_UNSUPPORTED_ON_OVERLAYBD")
-
             with (
-                mock.patch.object(router, "claim", side_effect=spy_claim),
-                mock.patch("ci_core.ssh_runner.agent_ensure_ci_image", side_effect=failing_ensure),
+                mock.patch("ci_core.transport.run", side_effect=fake.transport_run),
+                mock.patch("ci_core.ssh_runner.ssh", side_effect=fake.ssh),
+                mock.patch("ci_core.executor.select_remote", return_value=["step 1 loss=0.9"]),
             ):
-                router.pump()
-                # Wait for background plan-image resolution future to finish without re-raising.
-                futures_wait(list(router._image_builds.values()), timeout=5)
-                router.pump()
+                res_pass = broker._handle_request_run(payload)
+            self.assertEqual(res_pass["status"], "PASS")
+            self.assertEqual(coord.all_active_leases(), [])
+            # Verified pool-scoped case_environments injected HF_ASSETS_PATH for docker=None under Broker.
+            run_env = next(p["env"] for _, act, p in fake.agent_calls if act == "run")
+            self.assertEqual(run_env["HF_ASSETS_PATH"], "/mnt/share/assets/hf")
 
-            # Build ran only ONCE for both cases in the plan, and ZERO NPU leases were claimed.
-            self.assertEqual(ensure_calls, 1)
-            self.assertEqual(claim_count, 0)
-            records = router.state.read()
-            self.assertEqual(len(records), 2)
-            for rec in records.values():
-                self.assertEqual(rec["phase"], "PENDING_REPORT")
-                self.assertEqual(rec["report"]["status"], "INFRA_ERROR")
-                self.assertIn("E_BUILD_UNSUPPORTED_ON_OVERLAYBD", "\n".join(rec["report"]["last_20_lines"]))
-
-            # Also verify happy path: one plan-level build feeds resolved_image_ref into claim() for both cases.
-            (root / "r2" / "config").mkdir(parents=True)
-            (root / "r2" / "state").mkdir(parents=True)
-            (root / "r2" / "config" / "workers.json").write_text(json.dumps(workers), encoding="utf-8")
-            (root / "r2" / "config" / "pools.json").write_text(json.dumps(pools), encoding="utf-8")
-            router2 = Router(root / "r2", "blue", client, "test-author")
-            self.addCleanup(router2.close)
-            router2._admit_plan({**run, "id": "run-301"}, create_plan(
-                items,
-                run_id="run-301",
-                attempt=1,
-                sha=SHA,
-                workflow="per_pr_alltest.yml",
-                defaults=defaults,
-                repo="depeng1994/torchtitan-npu",
-                provider="gitcode",
-                image={"dockerfile": ".ci/a5.dockerfile", "cache_files": ["requirements.txt"]},
-            ))
-            claimed_refs: list[str] = []
-            ensure_ok_calls = 0
-
-            def ok_ensure(*_a, **_kw):
-                nonlocal ensure_ok_calls
-                ensure_ok_calls += 1
-                return {"ok": True, "status": "BUILT", "image_ref": IMAGE_REF, "cache_tag": "ci-aarch64-1234567890abcdef"}
-
-            def capture_claim(case, **_kw):
-                claimed_refs.append(case.get("resolved_image_ref", ""))
-                return None
-
+            # Prepare failure under Broker maps infra_error=True -> INFRA_ERROR with zero lease leak.
+            fake.fail_prepare_hosts.update({"node-a", "node-b"})
             with (
-                mock.patch.object(router2, "claim", side_effect=capture_claim),
-                mock.patch("ci_core.ssh_runner.agent_ensure_ci_image", side_effect=ok_ensure),
+                mock.patch("ci_core.transport.run", side_effect=fake.transport_run),
+                mock.patch("ci_core.ssh_runner.ssh", side_effect=fake.ssh),
             ):
-                router2.pump()
-                self.assertEqual(claimed_refs, [])
-                futures_wait(list(router2._image_builds.values()), timeout=5)
-                router2.pump()
-
-            self.assertEqual(ensure_ok_calls, 1)
-            self.assertEqual(claimed_refs, [IMAGE_REF])
+                res_err = broker._handle_request_run({**payload, "key": "k-broker-infra"})
+            self.assertEqual(res_err["status"], "INFRA_ERROR")
+            self.assertEqual(coord.all_active_leases(), [])
 
 
 if __name__ == "__main__":

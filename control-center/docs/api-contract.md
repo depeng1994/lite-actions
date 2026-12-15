@@ -45,7 +45,7 @@
 | `GET /admin/workflow-priority-ops/:opId` | **v1.5 新增 (`REQ-17`)** | 分 Worker、Pool、任务类型返回 `SWAP_WORKFLOW` 受理/已应用/无变化/冲突/失败回执及受影响子用例新旧顺位。 |
 | `POST /admin/tasks/:taskUid/move-up` | 已移除 | 原 v1.1 case 级插队接口及 `MOVE_UP` 命令，已由 `/admin/workflows/move-up`（`SWAP_WORKFLOW`）替代并下线移除。 |
 | `GET /admin/commands/:cmdId` | 已落地 | 查询单条 Worker 命令状态及回执。 |
-| `POST /admin/cluster/preview` | v1.5 增强 (`REQ-18`) | `{base_revision, operation}` → `ClusterPreview`（差异、受影响组/跨机组合、排空取消用例、活动租约、`blocking_reasons[]`、`preview_hash`）。`operation.op` 支持 `PAUSE`、`RESUME`（同时支持退出排空态）、`DRAIN`（两步删除第一步：置暂停调度 + 标排空中 + 可选取消唯一依赖排队用例）、`ADD_POOL`/`ADD_NODE`/`ADD_DEVICE_GROUP`、`DELETE_POOL`/`DELETE_NODE`/`DELETE_DEVICE_GROUP`（两步删除第二步：强校验已排空且活动租约=0、排队引用=0、隔离=0，否则返回 `409 RESOURCE_NOT_DRAINED` / `NODE_QUARANTINED`）。 |
+| `POST /admin/cluster/preview` | v1.5 增强 (`REQ-18`) | `{base_revision, operation}` → `ClusterPreview`（差异、受影响组/跨机组合、排空取消用例、活动租约、`blocking_reasons[]`、`preview_hash`）。`operation.op` 支持 `PAUSE`、`RESUME`（同时支持退出排空态）、`DRAIN`（两步删除第一步：置暂停调度 + 标排空中 + 可选取消唯一依赖排队用例）、`ADD_POOL`/`ADD_NODE`/`ADD_DEVICE_GROUP`、`DELETE_POOL`/`DELETE_NODE`/`DELETE_DEVICE_GROUP`（两步删除第二步：强校验已排空且活动租约=0、排队引用=0、隔离=0，否则返回 `409 RESOURCE_NOT_DRAINED` / `NODE_QUARANTINED`）、`SET_OCCUPANCY_POLICY`/`SET_QRUN_POLICY`/`SET_QRUN_ONLY`/`SET_SCHEDULING_MODE`，以及 **`SET_AGENT_RUNTIME`**（在存量资源池设置/更新 `{user, default_image_ref?, build_args?}` 或传 `value: null` 在线移除回滚）。 |
 | `POST /admin/cluster/publish` | v1.5 增强 (`REQ-18`) | `{base_revision, operation, preview_hash}` → `ClusterSync`（递增版本并向涉及 Worker 下发 `SYNC_CONFIG`；Pool 暂停/恢复统一写 `enabled: false/true`）。 |
 | `POST /admin/cluster/rollback` | 已落地 | `{base_revision, target_revision}` → `ClusterSync`（基于历史版本发布新 `revision`）。 |
 

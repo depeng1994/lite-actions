@@ -211,10 +211,7 @@ def load(root, worker):
     return workers, pools
 
 
-AGENT_BUILDER_SSH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}\Z")
-AGENT_RUNTIME_KEYS = frozenset(
-    {"user", "builder_ssh", "default_image_ref", "build_args"}
-)
+AGENT_RUNTIME_KEYS = frozenset({"user", "default_image_ref", "build_args"})
 
 
 def _validate_agent_runtime(raw, context):
@@ -223,13 +220,7 @@ def _validate_agent_runtime(raw, context):
     user = raw.get("user")
     if not isinstance(user, str) or not CLI_USER.fullmatch(user):
         raise ValueError(f"invalid {context} agent_runtime user")
-    if "builder_ssh" in raw and raw["builder_ssh"] is not None:
-        builder_ssh = raw["builder_ssh"]
-        if not isinstance(builder_ssh, str) or not AGENT_BUILDER_SSH_RE.fullmatch(
-            builder_ssh
-        ):
-            raise ValueError(f"invalid {context} agent_runtime builder_ssh")
-    if "default_image_ref" in raw and raw["default_image_ref"] is not None:
+    if "default_image_ref" in raw:
         ref = raw["default_image_ref"]
         if (
             not isinstance(ref, str)

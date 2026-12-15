@@ -100,13 +100,11 @@ def is_valid_cli_repo(repo) -> bool:
 CLI_IMAGE_REF = re.compile(
     r"^(?!.*(?:\.\.|//))[A-Za-z0-9][A-Za-z0-9._:/-]{0,440}@sha256:[0-9a-f]{64}\Z"
 )
-PLAN_IMAGE_REFERENCE = re.compile(
-    r"^(?!.*(?:\.\.|//))[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}\Z"
-)
+PLAN_IMAGE_REPO_KEY = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")
 PLAN_IMAGE_KEYS = frozenset(
-    {"dockerfile", "context", "build_args", "cache_files", "reference"}
+    {"dockerfile", "context", "build_args", "dependencies", "repo_key"}
 )
-MAX_PLAN_CACHE_FILES = 256
+MAX_PLAN_DEPENDENCIES = 256
 CLI_GIT_REF = re.compile(r"^refs/runs/[A-Za-z0-9_-]{1,128}\Z")
 CLI_VERSION_ID = re.compile(r"^[0-9a-f]{12,64}\Z")
 ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
@@ -328,19 +326,19 @@ def validate_plan_image(raw) -> dict:
         cleaned["build_args"] = validate_env_map(
             raw["build_args"], context="plan image build_args"
         )
-    if "cache_files" in raw:
-        files = raw["cache_files"]
-        if not isinstance(files, list) or len(files) > MAX_PLAN_CACHE_FILES:
-            raise ValueError("invalid plan image cache_files")
-        cleaned["cache_files"] = [
-            _validate_plan_relpath(item, "plan image cache_files entry")
+    if "dependencies" in raw:
+        files = raw["dependencies"]
+        if not isinstance(files, list) or len(files) > MAX_PLAN_DEPENDENCIES:
+            raise ValueError("invalid plan image dependencies")
+        cleaned["dependencies"] = [
+            _validate_plan_relpath(item, "plan image dependencies entry")
             for item in files
         ]
-    if "reference" in raw and raw["reference"] is not None:
-        ref = raw["reference"]
-        if not isinstance(ref, str) or not PLAN_IMAGE_REFERENCE.fullmatch(ref):
-            raise ValueError("invalid plan image reference")
-        cleaned["reference"] = ref
+    if "repo_key" in raw:
+        key = raw["repo_key"]
+        if not isinstance(key, str) or not PLAN_IMAGE_REPO_KEY.fullmatch(key):
+            raise ValueError("invalid plan image repo_key")
+        cleaned["repo_key"] = key
     return cleaned
 
 
