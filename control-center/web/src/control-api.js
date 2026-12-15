@@ -184,6 +184,7 @@ function clusterViewConfig(cluster) {
       visibility: pool.visibility || "public",
       qrunPolicy: pool.qrun_policy || null,
       qrunOnly: pool.qrun_only ?? true,
+      schedulingMode: pool.scheduling_mode || null,
     };
     const poolFlag = pool.draining ? "排空中" : ((!observeOnly && pool.enabled === false) || pool.paused ? "暂停" : null);
     if (poolFlag) flags[poolKey] = poolFlag;
