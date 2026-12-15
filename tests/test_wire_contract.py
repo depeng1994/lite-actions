@@ -35,3 +35,29 @@ class WireContractTests(unittest.TestCase):
         changed["cases"][1]["execution_timeout_seconds"] += 1
         with self.assertRaisesRegex(ValueError, "digest"):
             parse_plan(changed, run, plan["workflow"], repo=TORCHTITAN_REPO)
+
+    def test_case_can_name_the_share_pool_paired_with_a_private_pool(self):
+        plan = json.loads(
+            (
+                Path(__file__).parent / "fixtures/lite_actions/schema3-plan.json"
+            ).read_text()
+        )
+        plan["defaults"]["target_pool"] = "a5-share-blue"
+        for case in plan["cases"]:
+            if case["target_pool"] is not None:
+                case["target_pool"] = "a5-share-blue"
+        rebuilt = create_plan(
+            plan["cases"],
+            run_id=19,
+            attempt=2,
+            sha="a" * 40,
+            workflow=plan["workflow"],
+            defaults=plan["defaults"],
+            repo=TORCHTITAN_REPO,
+        )
+        run = dict(id=19, run_attempt=2, head_sha="a" * 40)
+        cases = parse_plan(rebuilt, run, rebuilt["workflow"], repo=TORCHTITAN_REPO)
+        self.assertEqual(
+            {case["target_pool"] for case in cases if case["target_pool"] is not None},
+            {"a5-share-blue"},
+        )
