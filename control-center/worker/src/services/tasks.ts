@@ -441,7 +441,6 @@ export async function submitCliTask(context: Context, input: Record<string, unkn
   const ngpusPerNode = integer(input.ngpus_per_node ?? 8, "ngpus_per_node", 1, MAX_NGPUS_PER_NODE);
   const requestedTimeout = integer(input.timeout_minute ?? DEFAULT_TIMEOUT_MINUTE, "timeout_minute", 1, MAX_TIMEOUT_MINUTE);
   const imageRef = string(input.image_ref, "image_ref", 512, CLI_IMAGE_REF);
-  if (imageRef.includes("..") || imageRef.includes("//")) invalid("image_ref");
   const imageDigest = string(input.image_digest, "image_digest", 128, IMAGE_DIGEST);
   const giteaRepo = string(input.gitea_repo, "gitea_repo", 256, REPO);
   if (giteaRepo.includes("..")) invalid("gitea_repo");

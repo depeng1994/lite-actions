@@ -223,7 +223,8 @@ export type ClusterOperation =
   | { op: "SET_OCCUPANCY_POLICY"; pool: string; host_id: string; occupancy_policy?: "wait" | "preempt"; value?: unknown }
   | { op: "SET_QRUN_POLICY"; scope: "pool" | "node"; pool: string; host_id?: string; qrun_policy?: QrunPolicy; value?: unknown }
   | { op: "SET_QRUN_ONLY"; scope: "pool" | "node"; pool: string; host_id?: string; qrun_only?: boolean; clear_node_overrides?: boolean; value?: unknown }
-  | { op: "SET_SCHEDULING_MODE"; scope?: "node"; pool: string; host_id: string; mode: TargetSchedulingMode };
+  | { op: "SET_SCHEDULING_MODE"; scope?: "node"; pool: string; host_id: string; mode: TargetSchedulingMode }
+  | { op: "SET_AGENT_RUNTIME"; pool: string; agent_runtime?: {user: string; default_image_ref?: string; build_args?: Record<string, string>} | null; value?: {user: string; default_image_ref?: string; build_args?: Record<string, string>} | null };
 export interface ClusterPreview {
   base_revision: number;
   preview_hash: string;

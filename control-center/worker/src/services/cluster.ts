@@ -4,13 +4,15 @@ import type {ClusterPreview, HostQrunRuntime, QrunPolicy, SchedulingMode, Target
 import {auditStatement} from "./audit";
 import {pepper} from "./auth";
 import {
-  aggregateHealth, type GroupRow, groups, hostRuntimeEnabled, isPoolVisible, OBSERVE_ONLY_NODE_MODES,
+  aggregateHealth, type AgentRuntimeConfig, type GroupRow, groups, hostRuntimeEnabled, isPoolVisible, OBSERVE_ONLY_NODE_MODES,
   offline, overlaps, peerPoolName, type Pool, type PoolGroup, type PoolNode, type Pools, projectDevice, type RawAllocation,
   resolveNodeSchedulingMode, resolvePairedPoolName, SCHEDULING_MODES, type WorkerRow,
 } from "./deviceState";
 import {hmac, safeHashEqual, sha256} from "../utils/crypto";
 import {nodeIdentity} from "../utils/mask";
-import {array, ASSETS_GROUP, devices, hostId, integer, invalid, member, object, POOL, string} from "../utils/validate";
+import {
+  array, ASSETS_GROUP, CLI_IMAGE_REF, CLI_USER_ID, devices, hostId, integer, invalid, member, object, POOL, string,
+} from "../utils/validate";
 
 const ZONES = ["blue", "yellow"] as const;
 const ACTIVE = ["RESERVED", "STAGING", "RUNNING", "CLEANING"];
@@ -18,6 +20,7 @@ const ALIAS = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,100}$/;
 const HEX = /^[a-f0-9]{64}$/;
 const STAGE_ROOT = /^\/[A-Za-z0-9_./-]{1,200}$/;
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const FORBIDDEN_BUILD_ARG_KEYS = new Set(["BASH_ENV", "ENV", "SHELLOPTS", "IFS"]);
 const RESERVED_RUNTIME_ENV_KEYS = new Set([
   "ASCEND_RT_VISIBLE_DEVICES", "ASCEND_SET_ENV_PATH", "CKPT_SAVE_LOAD_PATH",
   "GLOO_SOCKET_IFNAME", "HCCL_IF_IP", "HCCL_SOCKET_IFNAME",
@@ -76,16 +79,44 @@ function paused(value: Record<string, unknown>) {
   if ("paused" in value && value.paused !== true) invalid("paused must be true when present");
 }
 
-function validateRuntimeEnv(raw: unknown, context: string) {
-  const env = object(raw, "runtime_env");
+function validateEnvMap(
+  raw: unknown,
+  context: string,
+  opts: {
+    field: string;
+    maxEntries: number;
+    maxValLen: number;
+    forbiddenKeys: ReadonlySet<string>;
+    rejectShellSub?: boolean;
+  },
+) {
+  const env = object(raw, opts.field);
   const entries = Object.entries(env);
-  if (entries.length > 64) invalid(`${context} runtime_env`);
+  if (entries.length > opts.maxEntries) invalid(`${context} ${opts.field}`);
   for (const [key, val] of entries) {
-    if (!ENV_KEY.test(key) || RESERVED_RUNTIME_ENV_KEYS.has(key)
-      || typeof val !== "string" || val.length > 1024 || /[\0\n\r]/.test(val)) {
-      invalid(`${context} runtime_env entry: ${key}`);
+    const badCtrl = opts.rejectShellSub
+      ? /[\x00-\x1f\x7f]/.test(String(val)) || String(val).includes("$(") || String(val).includes("`")
+      : /[\0\n\r]/.test(String(val));
+    if (
+      !ENV_KEY.test(key)
+      || (opts.rejectShellSub && key.startsWith("BASH_FUNC_"))
+      || opts.forbiddenKeys.has(key)
+      || typeof val !== "string"
+      || val.length > opts.maxValLen
+      || badCtrl
+    ) {
+      invalid(`${context} ${opts.field} entry: ${key}`);
     }
   }
+}
+
+function validateRuntimeEnv(raw: unknown, context: string) {
+  validateEnvMap(raw, context, {
+    field: "runtime_env",
+    maxEntries: 64,
+    maxValLen: 1024,
+    forbiddenKeys: RESERVED_RUNTIME_ENV_KEYS,
+  });
 }
 
 export function validateQrunPolicy(raw: unknown): QrunPolicy {
@@ -115,6 +146,26 @@ function validateCommonFields(target: Record<string, unknown>, context: string, 
   if (target.assets_group !== undefined) string(target.assets_group, `${context} assets_group`, 64, ASSETS_GROUP);
 }
 
+function validateAgentRuntime(raw: unknown, context: string): AgentRuntimeConfig {
+  const cfg = object(raw, "agent_runtime");
+  const allowed = ["user", "default_image_ref", "build_args"];
+  if (Object.keys(cfg).some(key => !allowed.includes(key))) invalid(`${context} agent_runtime fields`);
+  string(cfg.user, `${context} agent_runtime user`, 64, CLI_USER_ID);
+  if (cfg.default_image_ref !== undefined) {
+    string(cfg.default_image_ref, `${context} agent_runtime default_image_ref`, 512, CLI_IMAGE_REF);
+  }
+  if (cfg.build_args !== undefined) {
+    validateEnvMap(cfg.build_args, context, {
+      field: "agent_runtime build_args",
+      maxEntries: 128,
+      maxValLen: 4096,
+      forbiddenKeys: FORBIDDEN_BUILD_ARG_KEYS,
+      rejectShellSub: true,
+    });
+  }
+  return cfg as unknown as AgentRuntimeConfig;
+}
+
 function validatePoolExtras(pool: Record<string, unknown>) {
   validateCommonFields(pool, "pool", Boolean(pool.observe_only), true);
   if (pool.stage_root !== undefined) {
@@ -128,6 +179,10 @@ function validatePoolExtras(pool: Record<string, unknown>) {
   if (pool.stage_min_free_gb !== undefined) integer(pool.stage_min_free_gb, "pool stage_min_free_gb", 0, 1000000);
   if (pool.stage_retention_days !== undefined) integer(pool.stage_retention_days, "pool stage_retention_days", 1, 3650);
   if (pool.runtime_env !== undefined) validateRuntimeEnv(pool.runtime_env, "pool");
+  if (pool.agent_runtime !== undefined) {
+    if (pool.observe_only) invalid("observe_only pool cannot enable agent_runtime");
+    validateAgentRuntime(pool.agent_runtime, "pool");
+  }
 }
 
 function validateGroup(raw: unknown, inventory: number[]): PoolGroup {
@@ -202,7 +257,7 @@ function validatePools(pools: Pools) {
     if (pool.visibility !== undefined) member(pool.visibility, "visibility", ["public", "authenticated"] as const);
     validatePoolExtras(pool);
     const allowed = ["type","owner","enabled","paused","observe_only","visibility","qrun_policy","qrun_only","scheduling_mode",
-      "stage_root","stage_min_free_gb","stage_retention_days","runtime_env","assets_group","force_reclaim",
+      "stage_root","stage_min_free_gb","stage_retention_days","runtime_env","agent_runtime","assets_group","force_reclaim",
       "process_indexing","nodes","max_jobs_per_host","notes","verified_multinode_allocations","default_docker"];
     if (Object.keys(pool).some(key => !allowed.includes(key))) invalid("pool fields");
     if (pool.max_jobs_per_host != null) integer(pool.max_jobs_per_host, "max_jobs_per_host", 1, 64);
@@ -236,7 +291,7 @@ function validatePools(pools: Pools) {
 
 type ClusterOp = "PAUSE" | "RESUME" | "DRAIN" | "ADD_POOL" | "ADD_NODE" | "ADD_DEVICE_GROUP" |
   "DELETE_POOL" | "DELETE_NODE" | "DELETE_DEVICE_GROUP" | "SET_OCCUPANCY_POLICY" | "SET_QRUN_POLICY" | "SET_QRUN_ONLY" |
-  "SET_SCHEDULING_MODE";
+  "SET_SCHEDULING_MODE" | "SET_AGENT_RUNTIME";
 
 function resolveQrunOnlyFlag(input: Record<string, unknown>): boolean {
   const raw = input.qrun_only !== undefined
@@ -297,7 +352,7 @@ function operate(
   const pools = structuredClone(old);
   const op = member(input.op, "operation", ["PAUSE","RESUME","DRAIN","ADD_POOL","ADD_NODE","ADD_DEVICE_GROUP",
     "DELETE_POOL","DELETE_NODE","DELETE_DEVICE_GROUP","SET_OCCUPANCY_POLICY","SET_QRUN_POLICY","SET_QRUN_ONLY",
-    "SET_SCHEDULING_MODE"] as const) as ClusterOp;
+    "SET_SCHEDULING_MODE","SET_AGENT_RUNTIME"] as const) as ClusterOp;
   const name = string(input.pool, "pool", 64, POOL);
   if (!name || ["__proto__","constructor","prototype"].includes(name)) invalid("pool");
   const pool = Object.hasOwn(pools, name) ? pools[name] : undefined;
@@ -318,6 +373,17 @@ function operate(
   if (op === "DELETE_POOL") {
     delete pools[name];
     return {pools, operationSummary: {op, pool: name}};
+  }
+  if (op === "SET_AGENT_RUNTIME") {
+    const raw = input.agent_runtime !== undefined ? input.agent_runtime : input.value;
+    if (raw === null) {
+      delete pool.agent_runtime;
+      return {pools, operationSummary: {op, pool: name, agent_runtime: null}};
+    }
+    if (pool.observe_only) throw new HttpError(409, "OBSERVE_ONLY_POOL");
+    const validated = validateAgentRuntime(raw, "pool");
+    pool.agent_runtime = validated;
+    return {pools, operationSummary: {op, pool: name, agent_runtime: validated}};
   }
   if (op === "SET_SCHEDULING_MODE") {
     if (input.scope !== undefined && input.scope !== "node") invalid("scope");

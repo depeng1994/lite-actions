@@ -42,7 +42,7 @@ export const CLI_VERSION_ID = /^[a-f0-9]{12,64}$/;
 export const CLI_USER_ID = /^[A-Za-z0-9_-]{1,64}$/;
 export const ASSETS_GROUP = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export const IMAGE_DIGEST = /^sha256:[a-f0-9]{64}$/;
-export const CLI_IMAGE_REF = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,440}@sha256:[a-f0-9]{64}$/;
+export const CLI_IMAGE_REF = /^(?!.*(?:\.\.|\/\/))[A-Za-z0-9][A-Za-z0-9._:/-]{0,440}@sha256:[a-f0-9]{64}$/;
 export const CLI_GIT_REF = /^refs\/runs\/[A-Za-z0-9_-]{1,128}$/;
 export const CLI_TASK_STATUSES = [
   "queued", "staging", "running", "cancelling", "passed", "failed", "timed_out", "cancelled",

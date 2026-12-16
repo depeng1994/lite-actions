@@ -62,7 +62,12 @@ from ci_core.scheduler import (
     candidates,
     eligible_resource_keys,
 )
-from ci_core.ssh_runner import StageDiskLow, model_archive
+from ci_core.ssh_runner import (
+    OffCardImageResolver,
+    StageDiskLow,
+    model_archive,
+    resolve_run_archive,
+)
 from ci_core.worker_probe import probe as probe_worker
 
 
@@ -350,9 +355,13 @@ class Router:
             )
         self.training = ThreadPoolExecutor(max_workers=4)
         self.light = ThreadPoolExecutor(max_workers=1)
+        self.image_builds_pool = ThreadPoolExecutor(max_workers=2)
         self.active = {}
         self.preflight = {}
         self.plans = {}
+        self._image_builds = {}
+        self._image_resolver = OffCardImageResolver()
+        self._image_build_failures = {}
         self.unavailable_runs = set()
         clear = [
             key
@@ -891,6 +900,8 @@ class Router:
                 queued_at=time.time(),
                 use_instance_id=counts[item["test_id"]] > 1,
             )
+            if "image" in plan:
+                entry_record["plan_image"] = plan["image"]
             if item.get("kind") == "cli":
                 raw_prio = (run.get("_ci_task") or {}).get("queue_priority")
                 if type(raw_prio) is int:
@@ -1333,17 +1344,8 @@ class Router:
         else:
             with tempfile.TemporaryDirectory(prefix="lite-definition-") as tmp:
                 source_repo = run.get("_ci_repo", REPO)
-                archive = model_archive(
-                    run.get("_ci_execution_sha", run["head_sha"]),
-                    Path(tmp),
-                    source_repo=source_repo,
-                    provider=run.get("_ci_provider", "github"),
-                    fallback_repo=run.get("_ci_source_repo"),
-                    source_pr=(
-                        run["_ci_pr_number"]
-                        if run.get("_ci_source", {}).get("mode") == "merge_result"
-                        else None
-                    ),
+                archive = resolve_run_archive(
+                    run, Path(tmp), default_repo=REPO, archive_fn=model_archive
                 )
                 definition = verify_definition(
                     archive, item, r["defaults"], repo=source_repo
@@ -1359,7 +1361,21 @@ class Router:
             self.workers[getattr(self, "zone", self.worker)].get("case_environments"),
             case["docker"],
             kind=item["kind"],
+            pool_name=case["pool"],
         )
+
+    def _reap_image_builds(self):
+        for build_slot, fut in list(self._image_builds.items()):
+            if not fut.done():
+                continue
+            self._image_builds.pop(build_slot, None)
+            try:
+                fut.result()
+                self._image_build_failures.pop(build_slot, None)
+            except Exception as exc:
+                self._image_build_failures[build_slot] = (
+                    f"{type(exc).__name__}: {str(exc)[:240]}"
+                )
 
     def work(self, key, case, lease, cancel, preflight):
         r = self.state.read()[key]
@@ -1387,6 +1403,7 @@ class Router:
                     item=item,
                     digest=r["digest"],
                     defaults=r["defaults"],
+                    plan_image=r.get("plan_image"),
                     use_instance_id=bool(
                         r.get("use_instance_id") or run.get("_ci_dispatch_id")
                     ),
@@ -1504,6 +1521,8 @@ class Router:
                 return
             if item["kind"] != "cli":
                 case = {**case, "verified_env": self._approved_env(run, item, r, case)}
+            if r.get("plan_image") and "plan_image" not in case:
+                case = {**case, "plan_image": r["plan_image"]}
             if run.get("_ci_source"):
                 case = {**case, "native_source": run["_ci_source"]}
             subrun = {
@@ -1554,7 +1573,7 @@ class Router:
                 else "TIMED_OUT"
                 if execution.exit_code == 124
                 else "INFRA_ERROR"
-                if (is_cli and execution.infra_error) or not execution.release_verified
+                if execution.infra_error or not execution.release_verified
                 else "PASS"
                 if execution.exit_code == 0 and valid
                 else "FAIL"
@@ -1662,6 +1681,11 @@ class Router:
             ):
                 blocked_pools.add((item["target_pool"], True))
         queued = ordered_queued(records)
+        self._reap_image_builds()
+        queued_idents = {run_key(r["run"]) for _, r in queued}
+        for build_slot in list(self._image_build_failures):
+            if build_slot[1] not in queued_idents:
+                self._image_build_failures.pop(build_slot, None)
         for key, r in queued:
             item = r["item"]
             pool = item["target_pool"]
@@ -1703,6 +1727,55 @@ class Router:
                 case = None
                 if not light:
                     case = runtime_case(item, self.pools, self.worker)
+                    if r.get("plan_image"):
+                        case["plan_image"] = r["plan_image"]
+                    if (
+                        case.get("agent_runtime")
+                        and case.get("docker") is None
+                        and getattr(self, "_broker_active", False) is not True
+                    ):
+                        bkey = (
+                            r["repo"],
+                            r["digest"],
+                            case["pool"],
+                            r["run"].get("_ci_execution_sha", r["run"]["head_sha"]),
+                        )
+                        if not r.get("plan_image"):
+                            try:
+                                case["resolved_image_ref"] = (
+                                    self._image_resolver.resolve(
+                                        bkey, r["run"], self.pools[case["pool"]], None
+                                    )["image_ref"]
+                                )
+                            except Exception as exc:
+                                self.finish(key, "INFRA_ERROR", 125, [str(exc)], True)
+                                continue
+                        elif (resolved := self._image_resolver.peek(bkey)) is not None:
+                            case["resolved_image_ref"] = resolved["image_ref"]
+                        elif (
+                            build_slot := (bkey, ident)
+                        ) in self._image_build_failures:
+                            self.finish(
+                                key,
+                                "INFRA_ERROR",
+                                125,
+                                [self._image_build_failures[build_slot]],
+                                True,
+                            )
+                            continue
+                        else:
+                            if build_slot not in self._image_builds:
+                                self._image_builds[build_slot] = (
+                                    self.image_builds_pool.submit(
+                                        self._image_resolver.resolve,
+                                        bkey,
+                                        r["run"],
+                                        deepcopy(self.pools[case["pool"]]),
+                                        r["plan_image"],
+                                        default_repo=REPO,
+                                    )
+                                )
+                            continue
                     case["_temporarily_unavailable"] = [
                         x for x in r.get("unavailable", []) if x["until"] > time.time()
                     ]
@@ -1983,5 +2056,6 @@ class Router:
                 event.set()
         self.training.shutdown(wait=True)
         self.light.shutdown(wait=True)
+        self.image_builds_pool.shutdown(wait=False, cancel_futures=True)
         self._complete_active()
         self.flush()

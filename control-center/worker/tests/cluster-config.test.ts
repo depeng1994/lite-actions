@@ -246,3 +246,64 @@ test("admins can set and clear a resource note; public API never exposes notes",
   expect(await put({note: ""})).toBe(200);
   expect((await notes())[key]).toBeUndefined();
 });
+
+test("SET_AGENT_RUNTIME configures, updates, and removes agent_runtime on an existing pool", async () => {
+  const cookie = sessionCookie(await signIn());
+  const rev0 = await db.prepare("SELECT MAX(revision) AS r FROM pools_configs").first<number>("r");
+  const digestRef = "registry.internal:5000/ci/demo@sha256:" + "a".repeat(64);
+
+  // Reject deprecated builder_ssh and null optional fields
+  for (const bad of [
+    {user: "ci-bot", builder_ssh: "node-a"},
+    {user: "ci-bot", default_image_ref: null},
+    {user: "ci-bot", build_args: null},
+  ]) {
+    const res = await request("/admin/cluster/preview", {
+      cookie,
+      data: {base_revision: rev0, operation: {op: "SET_AGENT_RUNTIME", pool: "alpha", value: bad}},
+    });
+    expect(res.status).toBe(400);
+  }
+
+  // Enable agent_runtime on existing pool `alpha`
+  const setOp = {
+    base_revision: rev0,
+    operation: {
+      op: "SET_AGENT_RUNTIME",
+      pool: "alpha",
+      value: {user: "ci-bot", default_image_ref: digestRef, build_args: {BASE_IMAGE: "registry.internal:5000/base:1"}},
+    },
+  };
+  const p1 = await (await request("/admin/cluster/preview", {cookie, data: setOp})).json<ClusterPreview>();
+  expect(p1.blocking_reasons ?? []).toEqual([]);
+  const r1 = await (await request("/admin/cluster/publish", {cookie, data: {...setOp, preview_hash: p1.preview_hash}})).json<ClusterSync>();
+  expect(r1.command_ids).toHaveLength(1);
+  const stored1 = JSON.parse((await db.prepare("SELECT config_json FROM pools_configs WHERE revision=?").bind(r1.revision).first<string>("config_json"))!);
+  expect(stored1.alpha.agent_runtime).toEqual(setOp.operation.value);
+
+  // Online rollback: pass value: null to remove agent_runtime and fall back to legacy path
+  const clearOp = {base_revision: r1.revision, operation: {op: "SET_AGENT_RUNTIME", pool: "alpha", value: null}};
+  const p2 = await (await request("/admin/cluster/preview", {cookie, data: clearOp})).json<ClusterPreview>();
+  expect(p2.blocking_reasons ?? []).toEqual([]);
+  const r2 = await (await request("/admin/cluster/publish", {cookie, data: {...clearOp, preview_hash: p2.preview_hash}})).json<ClusterSync>();
+  expect(r2.command_ids).toHaveLength(1);
+  const stored2 = JSON.parse((await db.prepare("SELECT config_json FROM pools_configs WHERE revision=?").bind(r2.revision).first<string>("config_json"))!);
+  expect(stored2.alpha.agent_runtime).toBeUndefined();
+
+  // Reject enabling agent_runtime on an observe_only pool
+  const addObs = {
+    base_revision: r2.revision,
+    operation: {
+      op: "ADD_POOL",
+      pool: "obs_pool",
+      value: {type: "ascend-a5", owner: "blue", enabled: false, observe_only: true, process_indexing: "card", nodes: []},
+    },
+  };
+  const po = await (await request("/admin/cluster/preview", {cookie, data: addObs})).json<ClusterPreview>();
+  const ro = await (await request("/admin/cluster/publish", {cookie, data: {...addObs, preview_hash: po.preview_hash}})).json<ClusterSync>();
+  const obsRes = await request("/admin/cluster/preview", {
+    cookie,
+    data: {base_revision: ro.revision, operation: {op: "SET_AGENT_RUNTIME", pool: "obs_pool", value: {user: "ci-bot"}}},
+  });
+  expect(obsRes.status).toBe(409);
+});

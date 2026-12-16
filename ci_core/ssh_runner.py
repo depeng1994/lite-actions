@@ -10,6 +10,8 @@ import argparse
 import base64
 import fcntl
 import gzip
+import hashlib
+import io
 import json
 import os
 import posixpath
@@ -17,9 +19,14 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
+import threading
+import time
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -27,11 +34,12 @@ from ci_core.config import (
     DEFAULT_STAGE_RETENTION_DAYS,
     DEFAULT_STAGE_ROOT,
     execution_pools,
+    node_scheduling_mode,
     remote_lease_dir,
     resolve_stage_root,
     validate_stage_root,
 )
-from ci_core.contract import PRELAUNCH_BUSY_EXIT, RANK_DISPATCH_MARKER
+from ci_core.contract import CLI_IMAGE_REF, PRELAUNCH_BUSY_EXIT, RANK_DISPATCH_MARKER
 from ci_core.contract import REPO as MODEL_REPO
 from ci_core.logs import sanitized_lines
 from ci_core.registry import SELECTOR
@@ -122,7 +130,24 @@ def ssh(
 
 
 AGENT_BIN = "lite-actions-agent"
-AGENT_ACTIONS = frozenset({"prepare", "run", "finalize", "cancel"})
+AGENT_ACTIONS = frozenset({"prepare", "run", "finalize", "cancel", "ensure-ci-image"})
+_CI_REPO_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")
+_NO_FAILOVER_IMG = frozenset(
+    "E_INVALID_PARAM E_UNSAFE_PATH E_UNDECLARED_BUILD_FILE "
+    "E_IMAGE_BUILD_FAILED E_REGISTRY_AUTH_FAILED".split()
+)
+
+
+def logical_repo_key(repo: str, *, plan_image: dict | None = None) -> str:
+    raw = (plan_image or {}).get("repo_key")
+    if isinstance(raw, str):
+        key = raw.strip()
+    else:
+        tail = str(repo or "").strip().rsplit("/", 1)[-1].lower()
+        key = re.sub(r"[^a-z0-9._-]+", "-", tail).strip("._-")[:64]
+    if not key or not _CI_REPO_KEY_RE.fullmatch(key):
+        raise ValueError(f"invalid CI logical repo key: {key or repo!r}")
+    return key
 
 
 def agent_command(action: str, payload: dict) -> str:
@@ -151,7 +176,12 @@ def parse_agent_json(output: str) -> dict:
 def _agent_error_detail(rc: int, stdout: str, stderr: str) -> str:
     data = parse_agent_json(stdout)
     if isinstance(data.get("error"), str) and data["error"].strip():
-        return data["error"].strip()[:200]
+        code, msg = data["error"].strip(), data.get("message")
+        return (
+            f"{code}: {msg.strip()}"[:240]
+            if isinstance(msg, str) and msg.strip()
+            else code[:200]
+        )
     lines = [
         line.strip()
         for line in sanitized_lines([(stderr or "") + "\n" + (stdout or "")])
@@ -177,55 +207,294 @@ def agent_invoke(
     return rc, parse_agent_json(out), out, err
 
 
+def _norm_rel(raw: str) -> str:
+    parts = raw.replace("\\", "/").lstrip("/").split("/")
+    return "/".join(p for p in parts if p and p != ".")
+
+
+def _build_ci_image_context_archive(
+    archive: Path,
+    dockerfile: str,
+    deps: list[str],
+    payload_bytes: bytes | None = None,
+    *,
+    context: str = ".",
+) -> bytes:
+    """Build a minimal deterministic tar.gz (`src/...` + optional `payload.json`)."""
+    buf = io.BytesIO()
+    with tarfile.open(archive, "r:*") as src:
+        members = src.getmembers()
+        ctx = _norm_rel(context)
+        if (
+            str(context).startswith("/")
+            or "\\" in str(context)
+            or ".." in ctx.split("/")
+        ):
+            raise ValueError(f"E_INVALID_PARAM invalid build context: {context!r}")
+        if ctx and not any(
+            (r == ctx and m.isdir()) or r.startswith(ctx + "/")
+            for m in members
+            if (r := _norm_rel(m.name))
+        ):
+            raise ValueError(f"E_INVALID_PARAM missing build context dir: {ctx!r}")
+        by_path = {
+            r: m
+            for m in members
+            if not m.isdir()
+            and (r := _norm_rel(m.name))
+            and not ({"..", ".git"} & set(r.split("/")))
+        }
+        selected, queue, seen = {}, deque(), set()
+
+        def _add(p: str, err: str) -> None:
+            hits = (
+                [p]
+                if p in by_path
+                else [c for c in sorted(by_path) if c.startswith(p + "/")]
+            )
+            if not hits:
+                raise ValueError(err)
+            for h in hits:
+                if h not in seen:
+                    seen.add(h)
+                    queue.append(h)
+
+        for req in sorted({_norm_rel(p) for p in [dockerfile, *deps] if p}):
+            _add(req, f"E_INVALID_PARAM missing build context path: {req!r}")
+        while queue:
+            rel = queue.popleft()
+            m = by_path[rel]
+            if m.issym() or m.islnk():
+                link = m.linkname.replace("\\", "/")
+                base = posixpath.dirname(rel)
+                tgt = (
+                    posixpath.normpath(posixpath.join(base, link))
+                    if m.issym()
+                    else _norm_rel(link)
+                )
+                if link.startswith("/") or tgt in ("", ".") or tgt.startswith(".."):
+                    raise ValueError(f"E_UNSAFE_PATH {rel!r}->{link!r}")
+                _add(tgt, f"E_INVALID_PARAM missing symlink target: {rel!r}->{tgt!r}")
+                selected[rel] = m if m.issym() else by_path.get(tgt, m)
+            elif m.isfile():
+                selected[rel] = m
+
+        pfx = "src/" if payload_bytes is not None else ""
+        with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz:
+            with tarfile.open(fileobj=gz, mode="w") as dst:
+                if payload_bytes is not None:
+                    pi = tarfile.TarInfo("payload.json")
+                    pi.size = len(payload_bytes)
+                    dst.addfile(pi, io.BytesIO(payload_bytes))
+                for rel, sm in sorted(selected.items()):
+                    ti = tarfile.TarInfo(f"{pfx}{rel}")
+                    ti.mtime = 0
+                    if sm.issym():
+                        ti.type, ti.linkname = tarfile.SYMTYPE, sm.linkname
+                        dst.addfile(ti)
+                    elif (ef := src.extractfile(sm)) is not None:
+                        raw = ef.read()
+                        ti.size, ti.mode = len(raw), stat.S_IMODE(sm.mode)
+                        dst.addfile(ti, io.BytesIO(raw))
+    return buf.getvalue()
+
+
+def agent_ensure_ci_image(
+    host, repo_key, archive, plan_image, build_args=None, *, timeout=3600
+) -> dict:
+    """Resolve content-addressed CI image via a single SSH round-trip."""
+    from ci_core.transport import run as transport_run
+
+    if not _CI_REPO_KEY_RE.fullmatch(repo_key):
+        raise ValueError(f"invalid repo_key: {repo_key!r}")
+    deps = list(plan_image.get("dependencies") or ())
+    nonce = hashlib.sha256(f"{time.time_ns()}:{repo_key}".encode()).hexdigest()[:12]
+    rdir = f"/var/lib/lite-actions/ci-build/{repo_key}-{os.getpid()}-{nonce}"
+    pl = {
+        "repo_key": repo_key,
+        "source_dir": f"{rdir}/src",
+        "dockerfile": plan_image["dockerfile"],
+        "context": plan_image.get("context", "."),
+        "build_args": {**(plan_image.get("build_args") or {}), **(build_args or {})},
+        "dependencies": deps,
+        "force_rebuild": False,
+    }
+    raw_pl = json.dumps(pl, ensure_ascii=False, separators=(",", ":")).encode()
+    df, ctx = plan_image["dockerfile"], pl["context"]
+    bundle = _build_ci_image_context_archive(archive, df, deps, raw_pl, context=ctx)
+    ctx_dir = posixpath.normpath(f"{rdir}/src/{ctx}")
+    cmd = (
+        f"trap 'rm -rf -- {q(rdir)}' EXIT; mkdir -p -- {q(ctx_dir)} && "
+        f"tar -xzf - -C {q(rdir)} && "
+        f"{AGENT_BIN} ensure-ci-image --payload - < {q(rdir + '/payload.json')}"
+    )
+    try:
+        p = transport_run(host, cmd, input=bundle, timeout=timeout, check=False)
+        rc, out, err = getattr(p, "returncode", 1), p.stdout or "", p.stderr or ""
+    except subprocess.TimeoutExpired:
+        rc, out, err = 124, "", f"agent ensure-ci-image timed out after {timeout}s"
+    except (OSError, RuntimeError) as exc:
+        rc, out, err = 125, "", f"{type(exc).__name__}: {exc}"
+    data = parse_agent_json(out)
+    ref = str(data.get("image_ref") or "").strip()
+    bad = rc != 0 or data.get("ok") is not True
+    if bad or not CLI_IMAGE_REF.fullmatch(ref):
+        d = _agent_error_detail(rc, out, err) if bad else f"invalid image_ref {ref!r}"
+        raise RuntimeError(f"CI_IMAGE_ENSURE_FAILED host={host} detail={d}")
+    return data
+
+
+def resolve_run_archive(
+    run, work: Path, *, case=None, default_repo: str = MODEL_REPO, archive_fn=None
+) -> Path:
+    env, c = os.environ, case or {}
+    sa = c.get("_ci_stage_archive") or run.get("_ci_stage_archive")
+    sa = sa or env.get("LITE_ACTIONS_STAGE_ARCHIVE_PATH", "").strip()
+    if sa:
+        if not Path(sa).is_file():
+            raise ValueError("missing staged source archive")
+        return Path(sa)
+    src = c.get("native_source") or run.get("_ci_source") or {}
+    is_mr = isinstance(src, dict) and src.get("mode") == "merge_result"
+    pr = (src.get("pr_number") or run.get("_ci_pr_number")) if is_mr else None
+    repo = run.get("_ci_repo") or env.get("LITE_ACTIONS_SOURCE_REPO", default_repo)
+    prov = run.get("_ci_provider") or env.get("LITE_ACTIONS_SOURCE_PROVIDER", "github")
+    fb = run.get("_ci_source_repo") or env.get("LITE_ACTIONS_SOURCE_FALLBACK_REPO")
+    sha = run.get("_ci_execution_sha", run.get("head_sha", ""))
+    kw = {"source_repo": repo, "provider": prov, "fallback_repo": fb or None}
+    return (archive_fn or model_archive)(sha, work, source_pr=pr, **kw)
+
+
+class OffCardImageResolver:
+    """Thread-safe 256-entry success-only LRU + per-key singleflight image resolver."""
+
+    def __init__(self, maxsize: int = 256) -> None:
+        self._max, self._lock = max(1, int(maxsize)), threading.Lock()
+        self._cache: OrderedDict[tuple, dict] = OrderedDict()
+        self._inflight: dict[tuple, list] = {}
+
+    def peek(self, bkey: tuple) -> dict | None:
+        with self._lock:
+            if (hit := self._cache.get(bkey)) is not None:
+                self._cache.move_to_end(bkey)
+            return hit
+
+    def resolve(
+        self, bkey, run, pool_cfg, plan_image, *, case=None, default_repo=MODEL_REPO
+    ) -> dict:
+        art = pool_cfg.get("agent_runtime") or {}
+        if not plan_image:
+            ref = str(art.get("default_image_ref") or "").strip()
+            if not ref:
+                raise RuntimeError("ERROR: no plan.image or default_image_ref")
+            return {"image_ref": ref, "status": "DEFAULT"}
+        if (hit := self.peek(bkey)) is not None:
+            return hit
+        with self._lock:
+            entry = self._inflight.setdefault(bkey, [threading.Lock(), 0])
+            entry[1] += 1
+        try:
+            with entry[0]:
+                if (hit := self.peek(bkey)) is not None:
+                    return hit
+                nodes = [
+                    n
+                    for n in pool_cfg.get("nodes", [])
+                    if isinstance(n, dict)
+                    and not (n.get("paused") or n.get("probe_unavailable"))
+                    and node_scheduling_mode(pool_cfg, n) == "lite-actions"
+                    and isinstance(n.get("ssh"), str)
+                    and n["ssh"].strip()
+                ]
+                if not nodes:
+                    raise RuntimeError("CI_IMAGE_ENSURE_FAILED no available agent node")
+                repo = run.get("_ci_repo") or default_repo
+                rkey = logical_repo_key(repo, plan_image=plan_image)
+                ba = art.get("build_args")
+                with tempfile.TemporaryDirectory(prefix="lite-plan-image-") as tmp:
+                    arc = resolve_run_archive(
+                        run, Path(tmp), case=case, default_repo=repo
+                    )
+                    for idx, n in enumerate(nodes):
+                        try:
+                            data = agent_ensure_ci_image(
+                                n["ssh"], rkey, arc, plan_image, ba
+                            )
+                            break
+                        except Exception as exc:
+                            msg = str(exc)
+                            no_fo = any(c in msg for c in _NO_FAILOVER_IMG)
+                            if idx + 1 == len(nodes) or no_fo:
+                                raise
+                with self._lock:
+                    self._cache[bkey] = data
+                    self._cache.move_to_end(bkey)
+                    while len(self._cache) > self._max:
+                        self._cache.popitem(last=False)
+                return data
+        finally:
+            with self._lock:
+                entry[1] -= 1
+                if entry[1] <= 0 and self._inflight.get(bkey) is entry:
+                    self._inflight.pop(bkey, None)
+
+
 def _agent_payload(
-    node: dict, task_id: str, lease_id: str, cli: dict | None = None, **extra
+    node: dict, task_id: str, lease_id: str, meta: dict | None = None, **extra
 ) -> dict:
     payload = {
         "task_id": task_id,
         "lease_id": lease_id,
         "rank": int(node["position"]),
     }
-    if cli is not None:
-        payload["version_id"] = cli["version_id"]
-        if cli.get("user") is not None:
-            payload["user"] = cli["user"]
+    if meta is not None:
+        if meta.get("version_id") is not None:
+            payload["version_id"] = meta["version_id"]
+        if meta.get("user") is not None:
+            payload["user"] = meta["user"]
     payload.update(extra)
     return payload
 
 
-def agent_run_payload(
-    node: dict,
-    nodes: list[dict],
-    case: dict,
-    task_id: str,
-    lease_id: str,
-    *,
-    pool: dict | None = None,
+def _agent_distributed_run_payload(
+    node, nodes, case, task_id, lease_id, *, command, env, meta
 ) -> dict:
-    cli = case["cli"]
-    rank = str(node["position"])
+    extra: dict = {
+        "nnodes": len(nodes),
+        "node_ips": [n["node_ip"] for n in nodes],
+        "master_addr": nodes[0]["node_ip"],
+        "devices": list(node["devices"]),
+        "command": command,
+        "env": env,
+        "timeout_seconds": int(case["execution_timeout_seconds"]),
+    }
+    for key, cast in (
+        ("master_port", int),
+        ("hccl_if_base_port", int),
+        ("hccl_host_port_range", str),
+        ("hccl_npu_port_range", str),
+    ):
+        if case.get(key) is not None:
+            extra[key] = cast(case[key])
+    if node.get("network_interface"):
+        extra["network_interface"] = node["network_interface"]
+    return _agent_payload(node, task_id, lease_id, meta, **extra)
+
+
+def agent_run_payload(
+    node, nodes, case, task_id, lease_id, *, pool: dict | None = None
+) -> dict:
+    cli, rank = case["cli"], str(node["position"])
     cli_env = cli.get("env") or {}
-    merged_env = {
+    merged = {
         **((pool or {}).get("runtime_env") or {}),
         **(cli_env.get("global") or {}),
         **((cli_env.get("nodes") or {}).get(rank) or {}),
     }
-    extra = {
-        "nnodes": len(nodes),
-        "node_ips": [n["node_ip"] for n in nodes],
-        "master_addr": nodes[0]["node_ip"],
-        "master_port": int(case["master_port"]),
-        "hccl_if_base_port": int(case["hccl_if_base_port"]),
-        "hccl_host_port_range": str(case["hccl_host_port_range"]),
-        "hccl_npu_port_range": str(case["hccl_npu_port_range"]),
-        "devices": list(node["devices"]),
-        "command": cli["commands"][rank],
-        "env": merged_env,
-        "timeout_seconds": int(case["execution_timeout_seconds"]),
-    }
-    if node.get("network_interface"):
-        extra["network_interface"] = node["network_interface"]
-    return _agent_payload(node, task_id, lease_id, cli, **extra)
+    cmd = cli["commands"][rank]
+    return _agent_distributed_run_payload(
+        node, nodes, case, task_id, lease_id, command=cmd, env=merged, meta=cli
+    )
 
 
 def _agent_fanout(
@@ -271,6 +540,44 @@ def _agent_fanout(
     return results, revoked, errors
 
 
+def agent_ci_run_payload(
+    node, nodes, case, task_id, lease_id, dest_dir, test_case, stamp, ci_meta, pool=None
+) -> dict:
+    """Build `lite-actions-agent run` payload for CI (chaining verify on rank 0)."""
+    venv = dict(case.get("verified_env") or {})
+    env = {
+        **((pool or {}).get("runtime_env") or {}),
+        **venv,
+        "NGPU": str(len(node["devices"])),
+        "LITE_CI_JOB_ID": stamp,
+        "CKPT_SAVE_LOAD_PATH": f"{dest_dir}/checkpoints",
+    }
+    if ni := node.get("network_interface"):
+        env["Network_Interface"] = ni
+        if node.get("node_ip"):
+            env["HCCL_IF_IP"] = node["node_ip"]
+    for ck in (
+        "master_port",
+        "hccl_if_base_port",
+        "hccl_host_port_range",
+        "hccl_npu_port_range",
+    ):
+        if case.get(ck) is not None:
+            env[f"LITE_CI_{ck.upper()}"] = str(case[ck])
+    eb = "python3 -u -m tests.integration_tests.tools.lite_actions.entrypoint"
+    of = f"--test-id {q(test_case)} --output-dir {q(dest_dir + '/output')}"
+    sp = venv.get("ASCEND_SET_ENV_PATH")
+    pfx = f"{toolkit_setup(sp) if sp else ''}{pythonpath_export(node)}"
+    if len(nodes) > 1 and int(node["position"]) == 0:
+        vl = q(dest_dir + "/verify.log")
+        cmd = f"{pfx}{eb} launch {of} && ({eb} verify {of} > {vl} 2>&1 || {{ rc=$?; cat {vl}; exit $rc; }})"
+    else:
+        cmd = f"{pfx}exec {eb} launch {of}"
+    return _agent_distributed_run_payload(
+        node, nodes, case, task_id, lease_id, command=cmd, env=env, meta=ci_meta
+    )
+
+
 def agent_prepare_all(
     nodes: list[dict],
     case: dict,
@@ -279,36 +586,37 @@ def agent_prepare_all(
     *,
     pool: dict | None = None,
     timeout: int = 600,
+    source_mode: str = "gitea",
+    keep_image: bool = False,
+    ci_meta: dict | None = None,
 ) -> tuple[dict[str, dict], dict[str, str]]:
-    """Run host agent prepare concurrently on every allocated node.
-
-    Contract with `lite-actions-agent` (faster-rsi):
-    - Control Center and Router pass `user` only (no `uid`); host `node_prepare`
-      resolves `uid` locally from `user` via `/etc/passwd` / identity map.
-    - `timeout_seconds` here sets the host lease TTL, so it uses the full case
-      budget (`timeout_seconds`, defaulting to `execution_timeout_seconds + 780`)
-      rather than bare container execution timeout, preventing premature lease
-      reaping during cold image pulls or finalize.
-    """
-    cli = case["cli"]
+    """Run host agent prepare concurrently on every allocated node."""
+    meta = ci_meta if ci_meta is not None else case["cli"]
     lease_timeout_seconds = int(
         case.get("timeout_seconds", int(case["execution_timeout_seconds"]) + 780)
     )
 
     def _payload(node: dict) -> dict:
-        extra = {
+        extra: dict = {
             "nnodes": len(nodes),
             "devices": list(node["devices"]),
-            "image_ref": cli["image_ref"],
-            "gitea_repo": cli["gitea_repo"],
-            "git_ref": cli["git_ref"],
-            "git_commit": cli["git_commit"],
+            "image_ref": meta["image_ref"],
+            "git_commit": meta["git_commit"],
             "timeout_seconds": lease_timeout_seconds,
         }
+        if source_mode != "gitea":
+            extra["source_mode"] = source_mode
+            if source_mode == "staged":
+                extra["stage_root"] = stage_root_for(pool or {}, node)
+        else:
+            extra["gitea_repo"] = meta["gitea_repo"]
+            extra["git_ref"] = meta["git_ref"]
+        if keep_image:
+            extra["keep_image"] = True
         assets_group = node.get("assets_group") or (pool or {}).get("assets_group")
         if isinstance(assets_group, str) and assets_group:
             extra["assets_group"] = assets_group
-        return _agent_payload(node, task_id, lease_id, cli, **extra)
+        return _agent_payload(node, task_id, lease_id, meta, **extra)
 
     results, _, errors = _agent_fanout(nodes, "prepare", _payload, timeout=timeout)
     return results, errors
@@ -343,8 +651,12 @@ def agent_finalize_all(
     exit_codes: dict[str, int],
     status: str,
     timeout: int = 180,
+    ci_meta: dict | None = None,
 ) -> tuple[dict[str, dict], set[str], dict[str, str]]:
-    """Run host agent finalize concurrently across all allocated nodes."""
+    meta = ci_meta if ci_meta is not None else case["cli"]
+    ci_extra = {
+        k: ci_meta[k] for k in ("image_ref", "git_commit") if ci_meta and ci_meta.get(k)
+    }
     return _agent_fanout(
         nodes,
         "finalize",
@@ -352,9 +664,10 @@ def agent_finalize_all(
             n,
             task_id,
             lease_id,
-            case["cli"],
+            meta,
             exit_code=int(exit_codes.get(str(n["position"]), 125)),
             status=status,
+            **ci_extra,
         ),
         timeout=timeout,
         require_lease_release=True,
@@ -560,10 +873,15 @@ def allocations(case: dict, pools: dict) -> list[dict]:
 
 
 def stage(
-    node: dict, base: str, archive: Path, sha: str, test_case: str | None = None
+    node: dict,
+    base: str,
+    archive: Path,
+    sha: str,
+    test_case: str | None = None,
+    *,
+    require_harness: bool = True,
+    check_unlaunched: bool = True,
 ) -> str:
-    import hashlib
-
     host = node["ssh"]
     dest = f"{base}/node{node['position']}"
     cache_dir = f"{posixpath.dirname(base)}/.archive-cache"
@@ -583,12 +901,14 @@ def stage(
 
     # A late occupancy requeue can return to this node with the same case
     # identity. Only prelaunch workspaces can be staged again.
-    checked_step(
-        "prepare workspace",
-        f"mkdir -p -- {q(dest)} {q(cache_dir)} && cd {q(dest)} && "
-        "if test -e job.intent || test -e run.log; then "
-        "echo 'workspace already launched' >&2; exit 1; fi",
-    )
+    prep_cmd = f"mkdir -p -- {q(dest)} {q(cache_dir)}"
+    if check_unlaunched:
+        prep_cmd += (
+            f" && cd {q(dest)} && "
+            "if test -e job.intent || test -e run.log; then "
+            "echo 'workspace already launched' >&2; exit 1; fi"
+        )
+    checked_step("prepare workspace", prep_cmd)
     from ci_core.transport import run as transport_run
 
     cache_hit = False
@@ -639,12 +959,17 @@ def stage(
             )
         except (RuntimeError, OSError, subprocess.TimeoutExpired):
             pass
+    harness_check = (
+        "test -f repo/tests/integration_tests/__init__.py && "
+        if require_harness
+        else ""
+    )
     checked_step(
         "extract archive",
         f"cd {q(dest)} && rm -f -- source_sha.txt && "
         "rm -rf -- repo && mkdir repo && tar -xzf source.tar.gz -C repo && "
-        "test -f repo/tests/integration_tests/__init__.py && "
-        f"printf '%s\\n' {q(sha)} > source_sha.txt",
+        + harness_check
+        + f"printf '%s\\n' {q(sha)} > source_sha.txt",
     )
     print(f"STAGED: {node['host_id']} SHA={sha[:12]} dir={dest}", flush=True)
     return dest
@@ -1251,30 +1576,9 @@ def run(
     validate_allocation(case, pools, case["allocation"], include_paused=True)
     nodes = allocations(case, pools)
     with tempfile.TemporaryDirectory(prefix="lite-ci-stage-") as tmp:
-        stage_archive = (
-            case.get("_ci_stage_archive")
-            or os.environ.get("LITE_ACTIONS_STAGE_ARCHIVE_PATH", "").strip()
+        archive = resolve_run_archive(
+            {"_ci_execution_sha": sha}, Path(tmp), case=case, default_repo=MODEL_REPO
         )
-        if stage_archive:
-            archive = Path(stage_archive)
-            if not archive.is_file():
-                raise ValueError("missing staged source archive")
-        else:
-            provider = os.environ.get("LITE_ACTIONS_SOURCE_PROVIDER", "github")
-            source_repo = os.environ.get("LITE_ACTIONS_SOURCE_REPO", MODEL_REPO)
-            archive = model_archive(
-                sha,
-                Path(tmp),
-                source_repo=source_repo,
-                provider=provider,
-                fallback_repo=os.environ.get("LITE_ACTIONS_SOURCE_FALLBACK_REPO")
-                or None,
-                source_pr=(
-                    case["native_source"]["pr_number"]
-                    if case.get("native_source", {}).get("mode") == "merge_result"
-                    else None
-                ),
-            )
         runner = {
             "kind": case.get("kind"),
             "mode": "single" if len(nodes) == 1 else "distributed",

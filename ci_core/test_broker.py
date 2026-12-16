@@ -30,6 +30,7 @@ from ci_core.contract import (
     is_valid_worker_id,
     parse_plan,
     parse_worker_identity,
+    validate_plan_image,
 )
 from ci_core.egress_policy import Deferred
 from ci_core.executor import Execution, ExternalNpuOccupancy, execute
@@ -45,7 +46,13 @@ from ci_core.registry import approve_case_environment
 from ci_core.reporting import case_passed, post, progress, report
 from ci_core.resources import ResourceBusy
 from ci_core.scheduler import busy_resources_for_pool, candidates
-from ci_core.ssh_runner import model_archive, remote_lease_dir, revoke_remote_lease
+from ci_core.ssh_runner import (
+    OffCardImageResolver,
+    StageDiskLow,
+    remote_lease_dir,
+    resolve_run_archive,
+    revoke_remote_lease,
+)
 from ci_core.worker_probe import probe as probe_worker
 
 MAX_FRAME_BYTES = 512 * 1024
@@ -101,6 +108,11 @@ cancel = threading.Event()
 signal.signal(signal.SIGTERM, lambda *_: cancel.set())
 from ci_core.executor import ExternalNpuOccupancy, execute
 from ci_core.gitcode import RunChanged
+try:
+    from ci_core.ssh_runner import StageDiskLow
+except ImportError:
+    class StageDiskLow(Exception):
+        pass
 subrun = dict(req["subrun"])
 subrun["_ci_pipeline_folder"] = pathlib.Path(subrun["_ci_pipeline_folder"])
 subrun["_ci_cancel_event"] = cancel
@@ -115,9 +127,12 @@ try:
         release_verified=bool(res.release_verified),
         locator=res.locator,
         prelaunch_busy=bool(getattr(res, "prelaunch_busy", False)),
+        infra_error=bool(getattr(res, "infra_error", False)),
     )
 except ExternalNpuOccupancy as exc:
     rpc("error", kind="ExternalNpuOccupancy", message=str(exc))
+except StageDiskLow as exc:
+    rpc("error", kind="StageDiskLow", message=str(exc))
 except RunChanged as exc:
     rpc("error", kind="RunChanged", message=str(exc))
 """
@@ -349,6 +364,7 @@ class TestBrokerServer:
         self._last_snapshot: dict | None = None
         self._alloc_lock = threading.RLock()
         self._plan_cache: dict[str, dict] = {}
+        self._image_resolver = OffCardImageResolver()
         self._fallback_poll_lock = threading.Lock()
         self._last_fallback_poll_at: float = 0.0
         self._last_fallback_runs: list[dict] = []
@@ -865,17 +881,8 @@ class TestBrokerServer:
                         sha=self.baseline_sha or None,
                     )
                 else:
-                    archive = model_archive(
-                        run.get("_ci_execution_sha", run["head_sha"]),
-                        Path(tmp),
-                        source_repo=source_repo,
-                        provider=run.get("_ci_provider", "github"),
-                        fallback_repo=run.get("_ci_source_repo"),
-                        source_pr=(
-                            run["_ci_pr_number"]
-                            if run.get("_ci_source", {}).get("mode") == "merge_result"
-                            else None
-                        ),
+                    archive = resolve_run_archive(
+                        run, Path(tmp), case=case, default_repo=source_repo
                     )
                 definition = verify_definition(
                     archive, item, defaults, repo=source_repo
@@ -886,6 +893,7 @@ class TestBrokerServer:
             self.workers[self.zone].get("case_environments"),
             case["docker"],
             kind=item["kind"],
+            pool_name=case["pool"],
         )
 
     def _publish_result(
@@ -1135,6 +1143,8 @@ class TestBrokerServer:
                 msg = str(terminal.get("message") or "")
                 if terminal.get("kind") == "ExternalNpuOccupancy":
                     raise ExternalNpuOccupancy(msg)
+                if terminal.get("kind") == "StageDiskLow":
+                    raise StageDiskLow(msg)
                 if terminal.get("kind") == "RunChanged":
                     raise RunChanged(msg)
                 raise RuntimeError(msg or "PR executor error")
@@ -1164,6 +1174,7 @@ class TestBrokerServer:
                 terminal.get("locator"),
                 None,
                 prelaunch_busy=bool(terminal.get("prelaunch_busy", False)),
+                infra_error=bool(terminal.get("infra_error", False)),
             )
 
         revoked_ok = (
@@ -1235,6 +1246,14 @@ class TestBrokerServer:
                     raise LeaseConfinementViolation("LEASE_CONFINEMENT_VIOLATION")
                 environment = self._resolve_verified_env(run, item, case, defaults)
                 case = {**case, "verified_env": environment}
+                raw_plan_image = payload.get("plan_image")
+                plan_image = (
+                    validate_plan_image(raw_plan_image)
+                    if raw_plan_image is not None
+                    else None
+                )
+                if plan_image is not None:
+                    case = {**case, "plan_image": plan_image}
                 if run.get("_ci_source"):
                     case = {**case, "native_source": run["_ci_source"]}
                 if run.get("_ci_provider") == "gitcode":
@@ -1252,6 +1271,33 @@ class TestBrokerServer:
                     "retry_after": 15,
                     "allocation": [],
                 }
+
+            # Resolve agent-managed CI image off-card BEFORE acquiring any NPU lease.
+            if case.get("agent_runtime") and case.get("docker") is None:
+                sha = run.get("_ci_execution_sha", run["head_sha"])
+                bkey = (run.get("_ci_repo", REPO), digest, case["pool"], sha)
+                try:
+                    resolved = self._image_resolver.resolve(
+                        bkey,
+                        run,
+                        copy.deepcopy(self.pools[case["pool"]]),
+                        case.get("plan_image"),
+                        case=case,
+                        default_repo=REPO,
+                    )
+                except Exception as exc:
+                    return self._publish_result(
+                        key,
+                        run,
+                        item,
+                        digest,
+                        "INFRA_ERROR",
+                        125,
+                        [f"{type(exc).__name__}: {str(exc)[:240]}"],
+                        True,
+                        None,
+                    )
+                case = {**case, "resolved_image_ref": resolved["image_ref"]}
 
             last_busy = "RESOURCE_BUSY"
             pool_cfg = self.pools[case["pool"]]
@@ -1428,7 +1474,7 @@ class TestBrokerServer:
                         else "TIMED_OUT"
                         if execution.exit_code == 124
                         else "INFRA_ERROR"
-                        if not execution.release_verified
+                        if execution.infra_error or not execution.release_verified
                         else "PASS"
                         if execution.exit_code == 0 and valid
                         else "FAIL"
@@ -1447,7 +1493,7 @@ class TestBrokerServer:
                     )
                     terminal_allocation = clean_alloc
                     return res
-                except ExternalNpuOccupancy:
+                except (ExternalNpuOccupancy, StageDiskLow) as exc:
                     if launched:
                         res = self._publish_result(
                             key,
@@ -1456,14 +1502,18 @@ class TestBrokerServer:
                             digest,
                             "INFRA_ERROR",
                             125,
-                            ["Occupancy after launch"],
+                            [f"{type(exc).__name__} after launch"],
                             False,
                             None,
                             allocation=clean_alloc,
                         )
                         terminal_allocation = clean_alloc
                         return res
-                    last_busy = "EXTERNAL_OCCUPANCY"
+                    last_busy = (
+                        "STAGE_DISK_LOW"
+                        if isinstance(exc, StageDiskLow)
+                        else "EXTERNAL_OCCUPANCY"
+                    )
                     continue
                 except RunChanged:
                     if launched:
@@ -1612,6 +1662,7 @@ class BrokerClient:
         item: dict,
         digest: str,
         defaults: dict,
+        plan_image: dict | None = None,
         use_instance_id: bool = False,
         cancel_event: threading.Event | None = None,
         on_phase=None,
@@ -1635,16 +1686,19 @@ class BrokerClient:
         watcher.start()
         try:
             timeout = float(item.get("timeout_seconds") or 10800) + 300.0
+            req_payload: dict = {
+                "key": key,
+                "run": run,
+                "item": item,
+                "digest": digest,
+                "defaults": defaults,
+                "use_instance_id": use_instance_id,
+            }
+            if plan_image is not None:
+                req_payload["plan_image"] = plan_image
             return self._call(
                 "REQUEST_RUN",
-                {
-                    "key": key,
-                    "run": run,
-                    "item": item,
-                    "digest": digest,
-                    "defaults": defaults,
-                    "use_instance_id": use_instance_id,
-                },
+                req_payload,
                 timeout=timeout,
             )
         finally:

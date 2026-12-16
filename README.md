@@ -185,17 +185,31 @@ no model-owned entries. For a plan resolved from the pinned `.ci/lite-actions.js
 catalog, set `ci_overrides.docker` to null in the catalog as well. Keep the
 case's `worker`, `target_pool`, and topology explicit.
 
-- The Worker uses the target pool's `default_docker` when configured. Otherwise it
-  uses the sole container binding name across unpaused, verified nodes that
-  support the requested case kind. Multiple names require an explicit pool
-  default or an explicit case binding. Missing
-  bindings and ambiguous defaults fail the case before execution.
+- The Worker uses the target pool's `default_docker` when configured, unless the
+  target pool enables `agent_runtime` (see below). Otherwise it uses the sole
+  container binding name across unpaused, verified nodes that support the
+  requested case kind. Multiple names require an explicit pool default or an
+  explicit case binding. Missing bindings and ambiguous defaults fail the case
+  before execution.
+- **Agent-managed CI runtime (`agent_runtime` + schema-3 `plan.image`)**: when a
+  pool configures `agent_runtime` (`{user, default_image_ref?, build_args?}`) and
+  a case sends `"docker": null`, the Worker does not require pre-bound permanent
+  containers. Instead, before acquiring any NPU lease, the Worker resolves the
+  optional top-level schema-3 `plan.image` descriptor (`{dockerfile, context?,
+  build_args?, dependencies?, repo_key?}`) on a healthy `lite-actions`-mode node
+  in the target pool via `lite-actions-agent ensure-ci-image` (falling back to
+  `agent_runtime.default_image_ref` when `plan.image` is omitted), then executes
+  the case inside an ephemeral agent-managed container with staged source
+  (`source_mode="staged"`, `keep_image=true`). Control Center admins can enable,
+  update, or roll back `agent_runtime` online on existing pools via the
+  `SET_AGENT_RUNTIME` cluster operation (`value: null` removes it).
 - `ASCEND_SET_ENV_PATH` and, for training, `HF_ASSETS_PATH` default to the first
   approved value for the resolved container in the Worker's
-  `case_environments`. Explicit paths keep their precedence and undergo the
-  same path and allowlist checks. Model-owned fields such as `DATASET_PATH`
-  remain in the case definition. Checkpoint input paths require an explicit
-  case value.
+  `case_environments` (for `agent_runtime` pools with `docker: null`, rules are
+  matched explicitly by the target pool name `case_environments[<pool_name>]`).
+  Explicit paths keep their precedence and undergo the same path and allowlist
+  checks. Model-owned fields such as `DATASET_PATH` remain in the case
+  definition. Checkpoint input paths require an explicit case value.
 - A container that `case_environments` does not list accepts
   `/usr/local/Ascend/ascend-toolkit/set_env.sh` as `ASCEND_SET_ENV_PATH`, also
   when the case omits the path.

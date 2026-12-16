@@ -78,6 +78,11 @@ export interface PoolNode {
   assets_group?: string;
   [key: string]: unknown;
 }
+export interface AgentRuntimeConfig {
+  user: string;
+  default_image_ref?: string;
+  build_args?: Record<string, string>;
+}
 export interface Pool {
   owner: WorkerId;
   type: string;
@@ -92,6 +97,7 @@ export interface Pool {
   stage_min_free_gb?: number;
   stage_retention_days?: number;
   runtime_env?: Record<string, string>;
+  agent_runtime?: AgentRuntimeConfig;
   assets_group?: string;
   nodes: PoolNode[];
   default_docker?: string;
