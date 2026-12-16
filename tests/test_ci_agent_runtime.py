@@ -45,7 +45,7 @@ class _Fake:
         time.sleep(self.delay)
         with tarfile.open(fileobj=io.BytesIO(input), mode="r:gz") as tf:
             pl = json.loads(tf.extractfile("payload.json").read().decode())
-            self.builds.append((host, sorted(tf.getnames()), pl))
+            self.builds.append((host, sorted(tf.getnames()), pl, cmd))
         if self.fail_build or host == self.fail_host:
             return CP([], 255, "", "ssh reset")
         out = json.dumps({"ok": True, "status": "HIT", "image_ref": REF})
@@ -60,7 +60,8 @@ class _Fake:
         with self.lock:
             self.actions.append((host, act, pl))
         if act == "prepare":
-            rd = f"/var/lib/lite-actions/runs/{pl['task_id']}/node{pl['rank']}"
+            sr = pl.get("stage_root") or "/var/lib/lite-actions/runs"
+            rd = f"{sr}/{pl['task_id']}/node{pl['rank']}"
             ok = json.dumps({"ok": True, "run_dir": rd})
             out = '{"ok":false}' if self.fail_prep else ok
             return CP([], int(self.fail_prep), out, "")
@@ -73,17 +74,18 @@ class _Fake:
         return CP([], 0, '{"ok":true,"lease_released":true}', "")
 
 
-def _plan(svc, rid, att=1, w="blue"):
+def _plan(svc, rid, att=1, w="blue", ctx="."):
     run, _ = svc.add_run(rid, attempt=att)
     ds = svc.definitions
     items = [{**normalize(d, DEFAULTS, i), "worker": w} for i, d in enumerate(ds)]
-    kw = dict(run_id=rid, attempt=att, sha=run["head_sha"], image=IMG)
+    img = {**IMG, "context": ctx}
+    kw = dict(run_id=rid, attempt=att, sha=run["head_sha"], image=img)
     kw.update(workflow="lite-ci-fixture.yml", defaults={**DEFAULTS, "worker": w})
     svc.plans[rid] = create_plan(items, **kw)
 
 
 @contextmanager
-def _env(specs, *, fake=None, sel=None, ssh_fn=None, w="blue"):
+def _env(specs, *, fake=None, sel=None, ssh_fn=None, w="blue", sr=None, ctx="."):
     fake = fake or _Fake()
     defs = [definition(nm, nodes=cnt) for nm, cnt in specs]
     for d in defs:
@@ -97,6 +99,8 @@ def _env(specs, *, fake=None, sel=None, ssh_fn=None, w="blue"):
         art = {"user": "ci-bot", "build_args": {"PYBIND11": "3.0.1"}}
         pb.update(type="ascend-a5", process_indexing="card", agent_runtime=art)
         pb["scheduling_mode"] = "lite-actions"
+        if sr:
+            pb["stage_root"] = sr
         for n in pb["nodes"]:
             n["scheduling_mode"], n["environments"] = "lite-actions", {}
             n["capabilities"] = ["train", "cli"]
@@ -108,7 +112,7 @@ def _env(specs, *, fake=None, sel=None, ssh_fn=None, w="blue"):
         with tarfile.open(svc.archive, "r:gz") as orig:
             cat = orig.extractfile(".ci/lite-actions.json").read()
         entries = [(".ci/lite-actions.json", cat), (".ci/a5.dockerfile", b"FROM b\n")]
-        entries.append(("deps/n.txt", b"t\n"))
+        entries += [("deps/n.txt", b"t\n"), ("docker/keep", b"")]
         with tarfile.open(svc.archive, "w:gz") as tf:
             for nm, b in entries:
                 ti = tarfile.TarInfo(nm)
@@ -117,7 +121,7 @@ def _env(specs, *, fake=None, sel=None, ssh_fn=None, w="blue"):
             sym = tarfile.TarInfo("req.txt")
             sym.type, sym.linkname = tarfile.SYMTYPE, "deps/n.txt"
             tf.addfile(sym)
-        _plan(svc, 20, w=w)
+        _plan(svc, 20, w=w, ctx=ctx)
         ok_sel = sel or (lambda *_a, **_kw: ["step 1 loss=0.5"])
         with (
             svc.connected(),
@@ -143,13 +147,17 @@ def _drive(router, svc, n, hook=None):
 class TestCIAgentRuntime(unittest.TestCase):
     def test_contract_symlinks_and_cli_task_id(self) -> None:
         with _env([("case_a", 1)]) as (root, svc, fake, pools, _):
-            tb = build_ctx(svc.archive, IMG["dockerfile"], ["req.txt"], b"{}")
+            tb = build_ctx(
+                svc.archive, IMG["dockerfile"], ["req.txt"], b"{}", context="docker"
+            )
             with tarfile.open(fileobj=io.BytesIO(tb), mode="r:gz") as tf:
                 want = "payload.json src/.ci/a5.dockerfile src/deps/n.txt src/req.txt"
                 self.assertEqual(sorted(tf.getnames()), want.split())
                 self.assertTrue(tf.getmember("src/req.txt").issym())
             with self.assertRaisesRegex(ValueError, "E_INVALID_PARAM"):
                 build_ctx(svc.archive, IMG["dockerfile"], ["missing"])
+            with self.assertRaisesRegex(ValueError, "E_INVALID_PARAM"):
+                build_ctx(svc.archive, IMG["dockerfile"], [], context="no-such-dir")
             for k, v in (("cache_files", ["a"]), ("reference", "x/y:1")):
                 self.assertRaises(ValueError, validate_plan_image, {**IMG, k: v})
             lid = "20261215-120000-alice-" + "x" * 50  # CLI preserves >48 chars
@@ -184,14 +192,18 @@ class TestCIAgentRuntime(unittest.TestCase):
                 order.append("finalize")
             return fake.ssh(host, cmd, **kw)
 
-        sp = [("case_2n", 2), ("case_1n", 1)]
-        with _env(sp, fake=fake, sel=sel, ssh_fn=traced) as (root, svc, *_):
+        sp, csr = [("case_2n", 2), ("case_1n", 1)], "/data/lite-actions/runs"
+        kw = dict(fake=fake, sel=sel, ssh_fn=traced, sr=csr, ctx="docker")
+        with _env(sp, **kw) as (root, svc, *_):
             with closing(Router(root, "blue", svc, "reporter")) as router:
                 res = _drive(router, svc, 2)
-        hosts = [h for h, _, _ in fake.builds]
+        hosts = [h for h, _, _, _ in fake.builds]
         st = sorted(r["status"] for r in res)
         fins = [p["status"] for _, a, p in fake.actions if a == "finalize"]
+        preps = [p for _, a, p in fake.actions if a == "prepare"]
         self.assertEqual(hosts, ["192.0.2.10:22", "192.0.2.11:22"])
+        self.assertTrue(all("/src/docker" in c for *_, c in fake.builds))
+        self.assertTrue(all(p.get("stage_root") == csr for p in preps))
         got = (st, order[0], "FAIL" in fins)
         self.assertEqual(got, (["FAIL", "PASS"], "select", True))
         runs = [p for _, a, p in fake.actions if a == "run"]
@@ -205,7 +217,10 @@ class TestCIAgentRuntime(unittest.TestCase):
         with _env([("case_a", 1)], fake=fake) as (root, svc, *_):
             with closing(Router(root, "blue", svc, "reporter")) as router:
                 r1 = _drive(router, svc, 1)[0]["status"]
-                self.assertEqual((r1, fake.actions), ("INFRA_ERROR", []))
+                self.assertEqual(
+                    (r1, fake.actions, router._image_resolver._inflight),
+                    ("INFRA_ERROR", [], {}),
+                )
                 fake.fail_build, fake.fail_prep = False, True
                 _plan(svc, 20, att=2)
                 self.assertEqual(_drive(router, svc, 2)[-1]["status"], "INFRA_ERROR")

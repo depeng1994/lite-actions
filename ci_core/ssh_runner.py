@@ -213,14 +213,33 @@ def _norm_rel(raw: str) -> str:
 
 
 def _build_ci_image_context_archive(
-    archive: Path, dockerfile: str, deps: list[str], payload_bytes: bytes | None = None
+    archive: Path,
+    dockerfile: str,
+    deps: list[str],
+    payload_bytes: bytes | None = None,
+    *,
+    context: str = ".",
 ) -> bytes:
     """Build a minimal deterministic tar.gz (`src/...` + optional `payload.json`)."""
     buf = io.BytesIO()
     with tarfile.open(archive, "r:*") as src:
+        members = src.getmembers()
+        ctx = _norm_rel(context)
+        if (
+            str(context).startswith("/")
+            or "\\" in str(context)
+            or ".." in ctx.split("/")
+        ):
+            raise ValueError(f"E_INVALID_PARAM invalid build context: {context!r}")
+        if ctx and not any(
+            (r == ctx and m.isdir()) or r.startswith(ctx + "/")
+            for m in members
+            if (r := _norm_rel(m.name))
+        ):
+            raise ValueError(f"E_INVALID_PARAM missing build context dir: {ctx!r}")
         by_path = {
             r: m
-            for m in src.getmembers()
+            for m in members
             if not m.isdir()
             and (r := _norm_rel(m.name))
             and not ({"..", ".git"} & set(r.split("/")))
@@ -301,10 +320,11 @@ def agent_ensure_ci_image(
         "force_rebuild": False,
     }
     raw_pl = json.dumps(pl, ensure_ascii=False, separators=(",", ":")).encode()
-    df = plan_image["dockerfile"]
-    bundle = _build_ci_image_context_archive(archive, df, deps, raw_pl)
+    df, ctx = plan_image["dockerfile"], pl["context"]
+    bundle = _build_ci_image_context_archive(archive, df, deps, raw_pl, context=ctx)
+    ctx_dir = posixpath.normpath(f"{rdir}/src/{ctx}")
     cmd = (
-        f"trap 'rm -rf -- {q(rdir)}' EXIT; mkdir -p -- {q(rdir + '/src')} && "
+        f"trap 'rm -rf -- {q(rdir)}' EXIT; mkdir -p -- {q(ctx_dir)} && "
         f"tar -xzf - -C {q(rdir)} && "
         f"{AGENT_BIN} ensure-ci-image --payload - < {q(rdir + '/payload.json')}"
     )
@@ -351,7 +371,7 @@ class OffCardImageResolver:
     def __init__(self, maxsize: int = 256) -> None:
         self._max, self._lock = max(1, int(maxsize)), threading.Lock()
         self._cache: OrderedDict[tuple, dict] = OrderedDict()
-        self._inflight: dict[tuple, threading.Lock] = {}
+        self._inflight: dict[tuple, list] = {}
 
     def peek(self, bkey: tuple) -> dict | None:
         with self._lock:
@@ -371,44 +391,52 @@ class OffCardImageResolver:
         if (hit := self.peek(bkey)) is not None:
             return hit
         with self._lock:
-            kl = self._inflight.setdefault(bkey, threading.Lock())
-        with kl:
-            if (hit := self.peek(bkey)) is not None:
-                return hit
-            nodes = [
-                n
-                for n in pool_cfg.get("nodes", [])
-                if isinstance(n, dict)
-                and not (n.get("paused") or n.get("probe_unavailable"))
-                and node_scheduling_mode(pool_cfg, n) == "lite-actions"
-                and isinstance(n.get("ssh"), str)
-                and n["ssh"].strip()
-            ]
-            if not nodes:
-                raise RuntimeError("CI_IMAGE_ENSURE_FAILED no available agent node")
-            repo = run.get("_ci_repo", default_repo)
-            rkey = logical_repo_key(repo, plan_image=plan_image)
-            ba = art.get("build_args")
-            with tempfile.TemporaryDirectory(prefix="lite-plan-image-") as tmp:
-                arc = resolve_run_archive(run, Path(tmp), case=case, default_repo=repo)
-                for idx, n in enumerate(nodes):
-                    try:
-                        data = agent_ensure_ci_image(
-                            n["ssh"], rkey, arc, plan_image, ba
-                        )
-                        break
-                    except Exception as exc:
-                        msg = str(exc)
-                        no_fo = any(c in msg for c in _NO_FAILOVER_IMG)
-                        if idx + 1 == len(nodes) or no_fo:
-                            raise
+            entry = self._inflight.setdefault(bkey, [threading.Lock(), 0])
+            entry[1] += 1
+        try:
+            with entry[0]:
+                if (hit := self.peek(bkey)) is not None:
+                    return hit
+                nodes = [
+                    n
+                    for n in pool_cfg.get("nodes", [])
+                    if isinstance(n, dict)
+                    and not (n.get("paused") or n.get("probe_unavailable"))
+                    and node_scheduling_mode(pool_cfg, n) == "lite-actions"
+                    and isinstance(n.get("ssh"), str)
+                    and n["ssh"].strip()
+                ]
+                if not nodes:
+                    raise RuntimeError("CI_IMAGE_ENSURE_FAILED no available agent node")
+                repo = run.get("_ci_repo") or default_repo
+                rkey = logical_repo_key(repo, plan_image=plan_image)
+                ba = art.get("build_args")
+                with tempfile.TemporaryDirectory(prefix="lite-plan-image-") as tmp:
+                    arc = resolve_run_archive(
+                        run, Path(tmp), case=case, default_repo=repo
+                    )
+                    for idx, n in enumerate(nodes):
+                        try:
+                            data = agent_ensure_ci_image(
+                                n["ssh"], rkey, arc, plan_image, ba
+                            )
+                            break
+                        except Exception as exc:
+                            msg = str(exc)
+                            no_fo = any(c in msg for c in _NO_FAILOVER_IMG)
+                            if idx + 1 == len(nodes) or no_fo:
+                                raise
+                with self._lock:
+                    self._cache[bkey] = data
+                    self._cache.move_to_end(bkey)
+                    while len(self._cache) > self._max:
+                        self._cache.popitem(last=False)
+                return data
+        finally:
             with self._lock:
-                self._cache[bkey] = data
-                self._cache.move_to_end(bkey)
-                while len(self._cache) > self._max:
-                    self._cache.popitem(last=False)
-                self._inflight.pop(bkey, None)
-            return data
+                entry[1] -= 1
+                if entry[1] <= 0 and self._inflight.get(bkey) is entry:
+                    self._inflight.pop(bkey, None)
 
 
 def _agent_payload(
@@ -578,6 +606,8 @@ def agent_prepare_all(
         }
         if source_mode != "gitea":
             extra["source_mode"] = source_mode
+            if source_mode == "staged":
+                extra["stage_root"] = stage_root_for(pool or {}, node)
         else:
             extra["gitea_repo"] = meta["gitea_repo"]
             extra["git_ref"] = meta["git_ref"]
