@@ -179,7 +179,10 @@ function validatePoolExtras(pool: Record<string, unknown>) {
   if (pool.stage_min_free_gb !== undefined) integer(pool.stage_min_free_gb, "pool stage_min_free_gb", 0, 1000000);
   if (pool.stage_retention_days !== undefined) integer(pool.stage_retention_days, "pool stage_retention_days", 1, 3650);
   if (pool.runtime_env !== undefined) validateRuntimeEnv(pool.runtime_env, "pool");
-  if (pool.agent_runtime !== undefined) validateAgentRuntime(pool.agent_runtime, "pool");
+  if (pool.agent_runtime !== undefined) {
+    if (pool.observe_only) invalid("observe_only pool cannot enable agent_runtime");
+    validateAgentRuntime(pool.agent_runtime, "pool");
+  }
 }
 
 function validateGroup(raw: unknown, inventory: number[]): PoolGroup {
@@ -377,6 +380,7 @@ function operate(
       delete pool.agent_runtime;
       return {pools, operationSummary: {op, pool: name, agent_runtime: null}};
     }
+    if (pool.observe_only) throw new HttpError(409, "OBSERVE_ONLY_POOL");
     const validated = validateAgentRuntime(raw, "pool");
     pool.agent_runtime = validated;
     return {pools, operationSummary: {op, pool: name, agent_runtime: validated}};

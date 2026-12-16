@@ -20,7 +20,6 @@ import tarfile
 import tempfile
 import threading
 import time
-from collections import OrderedDict
 from pathlib import Path
 
 from ci_core.config import runtime_case
@@ -48,9 +47,9 @@ from ci_core.reporting import case_passed, post, progress, report
 from ci_core.resources import ResourceBusy
 from ci_core.scheduler import busy_resources_for_pool, candidates
 from ci_core.ssh_runner import (
+    OffCardImageResolver,
     StageDiskLow,
     remote_lease_dir,
-    resolve_ci_image_off_card,
     resolve_run_archive,
     revoke_remote_lease,
 )
@@ -365,8 +364,7 @@ class TestBrokerServer:
         self._last_snapshot: dict | None = None
         self._alloc_lock = threading.RLock()
         self._plan_cache: dict[str, dict] = {}
-        self._resolved_images: OrderedDict[tuple, dict] = OrderedDict()
-        self._resolved_images_lock = threading.Lock()
+        self._image_resolver = OffCardImageResolver()
         self._fallback_poll_lock = threading.Lock()
         self._last_fallback_poll_at: float = 0.0
         self._last_fallback_runs: list[dict] = []
@@ -1276,59 +1274,30 @@ class TestBrokerServer:
 
             # Resolve agent-managed CI image off-card BEFORE acquiring any NPU lease.
             if case.get("agent_runtime") and case.get("docker") is None:
-                if case.get("plan_image"):
-                    sha = run.get("_ci_execution_sha", run["head_sha"])
-                    bkey = (run.get("_ci_repo", REPO), digest, case["pool"], sha)
-                    with self._resolved_images_lock:
-                        cached = self._resolved_images.get(bkey)
-                        if cached is not None:
-                            self._resolved_images.move_to_end(bkey)
-                    if cached is None:
-                        try:
-                            cached = resolve_ci_image_off_card(
-                                run,
-                                copy.deepcopy(self.pools[case["pool"]]),
-                                case["plan_image"],
-                                case=case,
-                                default_repo=REPO,
-                            )
-                        except Exception as exc:
-                            return self._publish_result(
-                                key,
-                                run,
-                                item,
-                                digest,
-                                "INFRA_ERROR",
-                                125,
-                                [f"{type(exc).__name__}: {str(exc)[:240]}"],
-                                True,
-                                None,
-                            )
-                        with self._resolved_images_lock:
-                            self._resolved_images[bkey] = cached
-                            self._resolved_images.move_to_end(bkey)
-                            while len(self._resolved_images) > 256:
-                                self._resolved_images.popitem(last=False)
-                    case = {**case, "resolved_image_ref": cached["image_ref"]}
-                else:
-                    default_ref = str(
-                        case["agent_runtime"].get("default_image_ref") or ""
-                    ).strip()
-                    if not default_ref:
-                        return self._publish_result(
-                            key,
-                            run,
-                            item,
-                            digest,
-                            "INFRA_ERROR",
-                            125,
-                            [
-                                "ERROR: no plan.image or agent_runtime.default_image_ref configured"
-                            ],
-                            True,
-                            None,
-                        )
-                    case = {**case, "resolved_image_ref": default_ref}
+                sha = run.get("_ci_execution_sha", run["head_sha"])
+                bkey = (run.get("_ci_repo", REPO), digest, case["pool"], sha)
+                try:
+                    resolved = self._image_resolver.resolve(
+                        bkey,
+                        run,
+                        copy.deepcopy(self.pools[case["pool"]]),
+                        case.get("plan_image"),
+                        case=case,
+                        default_repo=REPO,
+                    )
+                except Exception as exc:
+                    return self._publish_result(
+                        key,
+                        run,
+                        item,
+                        digest,
+                        "INFRA_ERROR",
+                        125,
+                        [f"{type(exc).__name__}: {str(exc)[:240]}"],
+                        True,
+                        None,
+                    )
+                case = {**case, "resolved_image_ref": resolved["image_ref"]}
 
             last_busy = "RESOURCE_BUSY"
             pool_cfg = self.pools[case["pool"]]

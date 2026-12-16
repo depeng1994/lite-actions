@@ -290,18 +290,20 @@ def validate_env_map(
 
 
 def _validate_plan_relpath(raw, label: str, *, allow_dot: bool = False) -> str:
+    bad_ch = isinstance(raw, str) and any(ord(c) < 32 or ord(c) == 127 for c in raw)
     if (
         not isinstance(raw, str)
         or not raw
         or len(raw) > 256
         or "\\" in raw
         or raw.startswith("/")
-        or any(ord(c) < 32 or ord(c) == 127 for c in raw)
+        or bad_ch
     ):
         raise ValueError(f"invalid {label}")
-    parts = [seg for seg in raw.split("/") if seg and seg != "."]
-    if any(seg == ".." for seg in raw.split("/")):
+    segs = raw.split("/")
+    if ".." in segs:
         raise ValueError(f"invalid {label}")
+    parts = [s for s in segs if s and s != "."]
     if not parts:
         if allow_dot and raw in (".", "./"):
             return "."
@@ -331,8 +333,7 @@ def validate_plan_image(raw) -> dict:
         if not isinstance(files, list) or len(files) > MAX_PLAN_DEPENDENCIES:
             raise ValueError("invalid plan image dependencies")
         cleaned["dependencies"] = [
-            _validate_plan_relpath(item, "plan image dependencies entry")
-            for item in files
+            _validate_plan_relpath(i, "plan image dependencies entry") for i in files
         ]
     if "repo_key" in raw:
         key = raw["repo_key"]

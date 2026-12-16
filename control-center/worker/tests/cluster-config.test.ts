@@ -289,4 +289,21 @@ test("SET_AGENT_RUNTIME configures, updates, and removes agent_runtime on an exi
   expect(r2.command_ids).toHaveLength(1);
   const stored2 = JSON.parse((await db.prepare("SELECT config_json FROM pools_configs WHERE revision=?").bind(r2.revision).first<string>("config_json"))!);
   expect(stored2.alpha.agent_runtime).toBeUndefined();
+
+  // Reject enabling agent_runtime on an observe_only pool
+  const addObs = {
+    base_revision: r2.revision,
+    operation: {
+      op: "ADD_POOL",
+      pool: "obs_pool",
+      value: {type: "ascend-a5", owner: "blue", enabled: false, observe_only: true, process_indexing: "card", nodes: []},
+    },
+  };
+  const po = await (await request("/admin/cluster/preview", {cookie, data: addObs})).json<ClusterPreview>();
+  const ro = await (await request("/admin/cluster/publish", {cookie, data: {...addObs, preview_hash: po.preview_hash}})).json<ClusterSync>();
+  const obsRes = await request("/admin/cluster/preview", {
+    cookie,
+    data: {base_revision: ro.revision, operation: {op: "SET_AGENT_RUNTIME", pool: "obs_pool", value: {user: "ci-bot"}}},
+  });
+  expect(obsRes.status).toBe(409);
 });
