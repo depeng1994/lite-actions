@@ -921,12 +921,28 @@ def stage(
     checked_step("prepare workspace", prep_cmd)
     from ci_core.transport import run as transport_run
 
+    harness_check = (
+        "test -f repo/tests/integration_tests/__init__.py && "
+        if require_harness
+        else ""
+    )
+
+    def _extract_cmd(archive_expr: str) -> str:
+        return (
+            f"cd {q(dest)} && rm -f -- source_sha.txt && "
+            f"rm -rf -- repo && mkdir repo && tar -xzf {archive_expr} -C repo && "
+            + harness_check
+            + f"printf '%s\\n' {q(sha)} > source_sha.txt"
+        )
+
     cache_hit = False
     try:
         ssh(
             host,
-            f"test -f {q(cache_file)} && test {q(checksum)} = \"$(sha256sum {q(cache_file)} | cut -d ' ' -f1)\" && cp {q(cache_file)} {q(dest + '/source.tar.gz')}",
-            timeout=45,
+            f"test -f {q(cache_file)} && "
+            f"test {q(checksum)} = \"$(sha256sum {q(cache_file)} | cut -d ' ' -f1)\" && "
+            + _extract_cmd(q(cache_file)),
+            timeout=90,
         )
         cache_hit = True
     except (RuntimeError, OSError, subprocess.TimeoutExpired):
@@ -949,38 +965,25 @@ def stage(
             except RuntimeError as exc:
                 if attempt or "exit=255" not in str(exc):
                     raise
-    checked_step(
-        "verify archive",
-        "test "
-        + q(checksum)
-        + ' = "$(sha256sum '
-        + q(dest + "/source.tar.gz")
-        + " | cut -d ' ' -f1)\"",
-    )
-    if not cache_hit:
-        try:
-            cache_tmp = f"{cache_dir}/.{sha}.{os.getpid()}.{node['position']}.tmp"
-            ssh(
-                host,
-                f"cp {q(dest + '/source.tar.gz')} {q(cache_tmp)} && "
-                f"mv -f {q(cache_tmp)} {q(cache_file)} && "
-                f"ls -1t {q(cache_dir)}/*.tar.gz 2>/dev/null | tail -n +11 | xargs -r rm -f",
-                timeout=30,
-            )
-        except (RuntimeError, OSError, subprocess.TimeoutExpired):
-            pass
-    harness_check = (
-        "test -f repo/tests/integration_tests/__init__.py && "
-        if require_harness
-        else ""
-    )
-    checked_step(
-        "extract archive",
-        f"cd {q(dest)} && rm -f -- source_sha.txt && "
-        "rm -rf -- repo && mkdir repo && tar -xzf source.tar.gz -C repo && "
-        + harness_check
-        + f"printf '%s\\n' {q(sha)} > source_sha.txt",
-    )
+        cache_tmp = f"{cache_dir}/.{sha}.{os.getpid()}.{node['position']}.tmp"
+        cache_update = (
+            f"(cp {q(dest + '/source.tar.gz')} {q(cache_tmp)} && "
+            f"mv -f {q(cache_tmp)} {q(cache_file)} && "
+            f"ls -1t {q(cache_dir)}/*.tar.gz 2>/dev/null | tail -n +11 | xargs -r rm -f) "
+            ">/dev/null 2>&1 || true"
+        )
+        checked_step(
+            "verify and extract archive",
+            "test "
+            + q(checksum)
+            + ' = "$(sha256sum '
+            + q(dest + "/source.tar.gz")
+            + " | cut -d ' ' -f1)\" && "
+            + _extract_cmd("source.tar.gz")
+            + " && { "
+            + cache_update
+            + "; }",
+        )
     print(f"STAGED: {node['host_id']} SHA={sha[:12]} dir={dest}", flush=True)
     return dest
 
@@ -1233,29 +1236,33 @@ for entry in os.scandir('/proc'):
         if start is not None:
             owned[pid] = start
 
-for pid, start in owned.items():
-    if identity(pid) == start:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+if owned:
+    for pid, start in owned.items():
+        if identity(pid) == start:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
 
-for _ in range(12):
-    if not any(identity(pid) == start for pid, start in owned.items()):
-        break
-    time.sleep(1)
+    for _ in range(12):
+        if not any(identity(pid) == start for pid, start in owned.items()):
+            break
+        time.sleep(1)
 
-for pid, start in owned.items():
-    if identity(pid) == start:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+    killed = False
+    for pid, start in owned.items():
+        if identity(pid) == start:
+            try:
+                os.kill(pid, signal.SIGKILL)
+                killed = True
+            except ProcessLookupError:
+                pass
 
-time.sleep(1)
-left = [pid for pid, start in owned.items() if identity(pid) == start]
-if left:
-    raise SystemExit('owned process cleanup unverified: ' + str(left))
+    if killed:
+        time.sleep(1)
+    left = [pid for pid, start in owned.items() if identity(pid) == start]
+    if left:
+        raise SystemExit('owned process cleanup unverified: ' + str(left))
 if (folder / 'job.intent').exists() and (folder / 'job.intent').read_text() == marker:
     (folder / 'cleanup_verified.txt').write_text(marker)
 """

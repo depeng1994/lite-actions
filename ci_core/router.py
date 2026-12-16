@@ -238,7 +238,9 @@ class Router:
         self.broker = broker_client
         self._broker_active = broker_client is not None
         self.control = None
+        self.wake = None
         self.idle_probe = None
+        self._external_busy_until = {}
         self.coordinator = None
         self._coordinator_active = False
         if not self.is_test and not self._broker_active:
@@ -499,6 +501,75 @@ class Router:
             ),
         }
 
+    def _mark_external_busy(self, allocation, until, *, reporter_key=None):
+        shared_busy = getattr(self, "_external_busy_until", None)
+        if shared_busy is None or not allocation:
+            return
+        alloc_keys = resource_keys(allocation)
+        if not alloc_keys:
+            return
+        with self.config_lock:
+            prev_until, prev_key = shared_busy.get(alloc_keys, (0.0, None))
+            if float(until) >= prev_until:
+                shared_busy[alloc_keys] = (float(until), reporter_key)
+            elif prev_key != reporter_key:
+                shared_busy[alloc_keys] = (prev_until, None)
+
+    def _notify_wake(self):
+        wake = getattr(self, "wake", None)
+        if wake is None and getattr(self, "control", None) is not None:
+            wake = getattr(self.control, "wake", None)
+        if wake is not None:
+            wake.set()
+
+    def _idle_probe_busy_resources(self, pool_name, now):
+        probe_obj = getattr(self, "idle_probe", None)
+        if probe_obj is None:
+            return set()
+        sample, _, sampled_pools = probe_obj.sample
+        if sampled_pools is not self.pools:
+            return set()
+        busy = set()
+        for (p_name, host_id, devices), (state, ts) in sample.items():
+            if (
+                p_name == pool_name
+                and state == "busy"
+                and ts is not None
+                and now - ts <= 300
+            ):
+                for dev in devices:
+                    busy.add((host_id, dev))
+        return busy
+
+    def next_wake_delay(self):
+        now = time.time()
+        earliest = None
+        records = self.state.read()
+        has_queued = False
+        for r in records.values():
+            phase = r.get("phase")
+            if phase == "QUEUED":
+                has_queued = True
+                for row in r.get("unavailable", []):
+                    until = row.get("until", 0)
+                    if until > now and (earliest is None or until < earliest):
+                        earliest = until
+            elif phase in {"PENDING_REPORT", "VERIFY_REPORT"}:
+                retry_at = r.get("next_retry_at", 0)
+                if retry_at > now and (earliest is None or retry_at < earliest):
+                    earliest = retry_at
+        if has_queued:
+            shared_busy = getattr(self, "_external_busy_until", None)
+            if shared_busy:
+                with self.config_lock:
+                    expiries = [entry[0] for entry in shared_busy.values()]
+                for until in expiries:
+                    if until > now and (earliest is None or until < earliest):
+                        earliest = until
+        if earliest is None:
+            return None
+        return max(0.5, earliest - now)
+
     def consume_control(self):
         if not self.control:
             return
@@ -559,7 +630,7 @@ class Router:
                     payload,
                 )
                 self.config_verification.add_done_callback(
-                    lambda _: self.control.wake.set()
+                    lambda _: self._notify_wake()
                 )
                 return False
             if not self.config_verification.done():
@@ -1068,11 +1139,26 @@ class Router:
             for x in case.get("_temporarily_unavailable", [])
             if x["until"] > now
         }
+        shared_busy = getattr(self, "_external_busy_until", None)
+        if shared_busy:
+            with self.config_lock:
+                for alloc_keys, (until, reporter_key) in list(shared_busy.items()):
+                    if until <= now:
+                        shared_busy.pop(alloc_keys, None)
+                    elif reporter_key is None or reporter_key != key:
+                        temp_unavailable.add(alloc_keys)
+        idle_busy_resources = self._idle_probe_busy_resources(case["pool"], now)
         draining, attempt_busy = snapshot_busy()
         for _ in range(4):
             options = candidates(
                 case, target_pools, exclude_resources=attempt_busy, limit=32
             )
+            if idle_busy_resources and len(options) > 1:
+                options.sort(
+                    key=lambda alloc: any(
+                        r in idle_busy_resources for r in resource_keys(alloc)
+                    )
+                )
             had_busy = False
             for allocation in options:
                 if resource_keys(allocation) in temp_unavailable:
@@ -1394,6 +1480,7 @@ class Router:
                     if phase == "LAUNCHING":
                         launched = True
                         preflight.set()
+                        self._notify_wake()
                     else:
                         self.transition(key, phase)
 
@@ -1538,6 +1625,7 @@ class Router:
                 if phase == "LAUNCHING":
                     launched = True
                     preflight.set()
+                    self._notify_wake()
                 else:
                     self.transition(key, phase)
 
@@ -1598,11 +1686,15 @@ class Router:
                     False,
                 )
             else:
+                until = time.time() + 60
+                self._mark_external_busy(case["allocation"], until, reporter_key=key)
                 # The pump requeues only after the lease is released.
-                return {"allocation": case["allocation"], "until": time.time() + 60}
+                return {"allocation": case["allocation"], "until": until}
         except urllib.error.HTTPError as exc:
             if exc.code == 409 and not launched:
-                return {"allocation": case["allocation"], "until": time.time() + 60}
+                until = time.time() + 60
+                self._mark_external_busy(case["allocation"], until, reporter_key=key)
+                return {"allocation": case["allocation"], "until": until}
             self.finish(
                 key,
                 "INFRA_ERROR",
@@ -1644,10 +1736,21 @@ class Router:
             return self.work(*args)
 
     def _complete_active(self):
+        now = time.time()
+        shared_busy = getattr(self, "_external_busy_until", None)
+        if shared_busy:
+            with self.config_lock:
+                for alloc_keys, (until, _) in list(shared_busy.items()):
+                    if until <= now:
+                        shared_busy.pop(alloc_keys, None)
         for key, (future, event, runid) in list(self.active.items()):
             if future.done():
                 retry = future.result()
                 if retry:
+                    alloc = retry.get("allocation") or []
+                    until = retry.get("until", 0)
+                    if alloc and until > now:
+                        self._mark_external_busy(alloc, until, reporter_key=key)
                     if event.is_set():
                         self.finish(key, "CANCELLED", 130, ["Cancelled before launch"])
                     else:
@@ -1660,7 +1763,7 @@ class Router:
                             unavailable=[
                                 row
                                 for row in current.get("unavailable", [])
-                                if row["until"] > time.time()
+                                if row["until"] > now
                             ]
                             + [retry],
                         )
@@ -1765,16 +1868,16 @@ class Router:
                             continue
                         else:
                             if build_slot not in self._image_builds:
-                                self._image_builds[build_slot] = (
-                                    self.image_builds_pool.submit(
-                                        self._image_resolver.resolve,
-                                        bkey,
-                                        r["run"],
-                                        deepcopy(self.pools[case["pool"]]),
-                                        r["plan_image"],
-                                        default_repo=REPO,
-                                    )
+                                fut = self.image_builds_pool.submit(
+                                    self._image_resolver.resolve,
+                                    bkey,
+                                    r["run"],
+                                    deepcopy(self.pools[case["pool"]]),
+                                    r["plan_image"],
+                                    default_repo=REPO,
                                 )
+                                self._image_builds[build_slot] = fut
+                                fut.add_done_callback(lambda _: self._notify_wake())
                             continue
                     case["_temporarily_unavailable"] = [
                         x for x in r.get("unavailable", []) if x["until"] > time.time()
@@ -1801,6 +1904,7 @@ class Router:
                 )
                 self.active[key] = (future, event, r["run"]["id"])
                 self.preflight[key] = preflight
+                future.add_done_callback(lambda _: self._notify_wake())
                 handoff.set_result(True)
                 if is_smoke:
                     blocked_pools.add(queue)

@@ -1371,10 +1371,27 @@ def _execute_via_agent(case: dict, run: dict, *, root: Path = BASE) -> Execution
                 stage = "stage"
                 min_gb = pool.get("stage_min_free_gb", 0)
                 ret_d = pool.get("stage_retention_days", DEFAULT_STAGE_RETENTION_DAYS)
-                for n in nodes if min_gb > 0 else ():
-                    sr.check_stage_disk(
-                        n["ssh"], stage_root_for(pool, n), min_gb, ret_d
-                    )
+                if min_gb > 0:
+                    if len(nodes) == 1:
+                        sr.check_stage_disk(
+                            nodes[0]["ssh"],
+                            stage_root_for(pool, nodes[0]),
+                            min_gb,
+                            ret_d,
+                        )
+                    else:
+                        with ThreadPoolExecutor(max_workers=len(nodes)) as dx:
+                            list(
+                                dx.map(
+                                    lambda n: sr.check_stage_disk(
+                                        n["ssh"],
+                                        stage_root_for(pool, n),
+                                        min_gb,
+                                        ret_d,
+                                    ),
+                                    nodes,
+                                )
+                            )
                 stage_errors: dict[str, str] = {}
                 with tempfile.TemporaryDirectory(prefix="lite-ci-agent-") as tmp:
                     arc = sr.resolve_run_archive(
@@ -1780,8 +1797,9 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                             if ranks_dispatching
                             else 600,
                         )
+                    poll_wait = 0.5 if not ranks_dispatching else 5.0
                     try:
-                        rc = proc.wait(timeout=min(5.0, remaining))
+                        rc = proc.wait(timeout=min(poll_wait, remaining))
                         break
                     except subprocess.TimeoutExpired:
                         pass
@@ -1849,13 +1867,24 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                         revoke_errors: dict[str, str] = {}
                         revoke_ok = True
                         if child_started and not prelaunch_busy:
-                            for node in allocations(case, pools):
+                            alloc_nodes = allocations(case, pools)
+                            task_dir_name = remote_task_name(run)
+
+                            def _cancel_node(node):
                                 destination = (
                                     f"{stage_root_for(pool_cfg, node)}/"
-                                    f"{remote_task_name(run)}"
+                                    f"{task_dir_name}"
                                     f"/node{node['position']}"
                                 )
                                 cancel_owned(node, destination, log_dir.name)
+
+                            if len(alloc_nodes) == 1:
+                                _cancel_node(alloc_nodes[0])
+                            else:
+                                with ThreadPoolExecutor(
+                                    max_workers=len(alloc_nodes)
+                                ) as cx:
+                                    list(cx.map(_cancel_node, alloc_nodes))
                         if launched_lease:
                             nodes_for_revoke = remote_nodes_meta or [
                                 {
@@ -1896,12 +1925,23 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                             and not prelaunch_busy
                             and (ranks_dispatching or not launched_lease)
                         ):
-                            for node in allocations(case, pools):
+                            alloc_nodes = allocations(case, pools)
+                            task_dir_name = remote_task_name(run)
+
+                            def _check_gone(node):
                                 destination = (
                                     f"{stage_root_for(pool_cfg, node)}/"
-                                    f"{remote_task_name(run)}/node{node['position']}"
+                                    f"{task_dir_name}/node{node['position']}"
                                 )
                                 owned_processes_gone(node, destination, log_dir.name)
+
+                            if len(alloc_nodes) == 1:
+                                _check_gone(alloc_nodes[0])
+                            else:
+                                with ThreadPoolExecutor(
+                                    max_workers=len(alloc_nodes)
+                                ) as gx:
+                                    list(gx.map(_check_gone, alloc_nodes))
                         if launched_lease and not revoke_ok:
                             for host, detail in sorted(revoke_errors.items()):
                                 stream.write(
