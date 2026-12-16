@@ -963,7 +963,7 @@ export async function cluster(context: Context) {
             health: nodeHealth,
             last_online_at: nodeHealth.last_online_at,
             environments: Object.keys(object(node.environments ?? {}, "environments")),
-            capabilities: node.capabilities ?? ["train","npu_smoke"],
+            capabilities: node.capabilities ?? ["train","npu_smoke","cli"],
             allocation_groups,
           };
         }));
