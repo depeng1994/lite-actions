@@ -11,14 +11,25 @@ import shutil
 import subprocess
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
-from auto_update.check_source import checkout_sha
+from auto_update.check_source import SourceError, checkout_sha, git
 from ci_core.permissions import PRIVATE_DIR_MODE
 from ci_core.worker_ready import verify_ready
 
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _UNIT = re.compile(r"[A-Za-z0-9_.@:-]+\.service\Z")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_BUILD_PATH = "/usr/local/bin:/usr/bin:/bin"
+_CC_REQUIRED_FILES = (
+    "src/app.ts",
+    "src/adapters/nodeServer.ts",
+    "scripts/seed.mjs",
+    "scripts/start-node-server.mjs",
+)
 _BINDINGS = ("config", "state", "logs", "cache")
 _EXTERNAL = (
     "/etc/lite-actions/",
@@ -30,6 +41,161 @@ _EXTERNAL = (
 
 class SwitchError(RuntimeError):
     """Code switch failed; no shell output included."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, "redirect_blocked", headers, fp
+        )
+
+
+def validate_health_url(url: str) -> None:
+    p = urllib.parse.urlsplit(url)
+    if (
+        p.scheme != "http"
+        or p.hostname not in _LOOPBACK_HOSTS
+        or p.username is not None
+        or p.password is not None
+        or not p.path.startswith("/")
+    ):
+        raise SwitchError("invalid_control_center_health_url")
+    try:
+        port = p.port
+    except ValueError as exc:
+        raise SwitchError("invalid_control_center_health_url") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise SwitchError("invalid_control_center_health_url")
+
+
+def _run_offline_cmd(cmd: list[str], *, cwd: Path, timeout: int, err: str) -> None:
+    try:
+        res = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            env={"PATH": _BUILD_PATH},
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SwitchError(err) from exc
+    if res.returncode != 0:
+        raise SwitchError(err)
+
+
+def build_control_center(release_dir: Path) -> Path:
+    """Pre-build dist/app.mjs and syntax-check Node entrypoints inside an immutable release."""
+    worker_dir = release_dir / "control-center" / "worker"
+    if worker_dir.is_symlink() or not worker_dir.is_dir():
+        raise SwitchError("control_center_missing")
+    if (
+        any(
+            (worker_dir / r).is_symlink() or not (worker_dir / r).is_file()
+            for r in _CC_REQUIRED_FILES
+        )
+        or (worker_dir / "migrations").is_symlink()
+        or not (worker_dir / "migrations").is_dir()
+    ):
+        raise SwitchError("control_center_missing_files")
+    node_bin = shutil.which("node", path=_BUILD_PATH)
+    if not node_bin:
+        raise SwitchError("node_not_found")
+    esbuild_bin = shutil.which("esbuild", path=_BUILD_PATH)
+    if not esbuild_bin:
+        raise SwitchError("esbuild_not_found")
+
+    dist_dir = worker_dir / "dist"
+    if dist_dir.is_symlink():
+        raise SwitchError("control_center_unsafe_dist")
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".app-", suffix=".mjs", dir=dist_dir)
+    os.close(fd)
+    tmp_out = Path(tmp_name)
+    outfile = dist_dir / "app.mjs"
+    try:
+        _run_offline_cmd(
+            [
+                esbuild_bin,
+                str(worker_dir / "src" / "app.ts"),
+                "--bundle",
+                "--format=esm",
+                "--platform=node",
+                f"--outfile={tmp_out}",
+            ],
+            cwd=worker_dir,
+            timeout=120,
+            err="control_center_build_failed",
+        )
+        if not tmp_out.is_file() or tmp_out.stat().st_size == 0:
+            raise SwitchError("control_center_build_failed")
+        for target in (
+            tmp_out,
+            worker_dir / "scripts" / "seed.mjs",
+            worker_dir / "scripts" / "start-node-server.mjs",
+        ):
+            _run_offline_cmd(
+                [node_bin, "--check", str(target)],
+                cwd=worker_dir,
+                timeout=30,
+                err="control_center_syntax_error",
+            )
+        os.replace(tmp_out, outfile)
+    finally:
+        if tmp_out.exists():
+            tmp_out.unlink()
+    return outfile
+
+
+def control_center_changed(release_dir: Path, old_sha: str, target_sha: str) -> bool:
+    """Return True if control-center/worker changed between old_sha and target_sha."""
+    try:
+        diff = git(
+            [
+                "-C",
+                str(release_dir),
+                "diff",
+                "--name-only",
+                old_sha,
+                target_sha,
+                "--",
+                "control-center/worker",
+            ],
+            timeout=15,
+        )
+    except SourceError:
+        return True
+    return bool(diff.strip())
+
+
+def wait_http_ready(
+    unit: str, health_url: str, *, timeout: int = 30, poll_interval: float = 0.25
+) -> float:
+    """Wait until systemd unit is active and loopback health URL returns HTTP 200."""
+    validate_health_url(health_url)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    start = time.monotonic()
+    deadline = start + timeout
+    while time.monotonic() < deadline:
+        if not is_active(unit):
+            raise SwitchError("control_center_not_active")
+        try:
+            with opener.open(health_url, timeout=3) as resp:
+                if resp.status == 200:
+                    return time.monotonic() - start
+        except (urllib.error.URLError, OSError, TimeoutError):
+            pass
+        time.sleep(poll_interval)
+    raise SwitchError("control_center_health_timeout")
+
+
+def restart_control_center(unit: str, health_url: str, *, timeout: int = 30) -> float:
+    """Restart Control Center systemd unit and wait for loopback HTTP 200."""
+    if is_active(unit):
+        stop_worker(unit, timeout=60)
+    start_worker(unit)
+    return wait_http_ready(unit, health_url, timeout=timeout)
 
 
 def validate_unit(name: str) -> None:

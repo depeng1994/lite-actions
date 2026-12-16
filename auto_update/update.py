@@ -26,14 +26,18 @@ from auto_update.check_source import (
 from auto_update.update_log import record
 from auto_update.version_switch import (
     SwitchError,
+    build_control_center,
+    control_center_changed,
     current_release,
     is_active,
     prepare_release,
     release_at,
+    restart_control_center,
     restore_old,
     start_worker,
     stop_worker,
     switch_current,
+    validate_health_url,
     validate_unit,
     wait_ready,
 )
@@ -65,6 +69,9 @@ class Settings:
     log_file: Path
     lock_file: Path
     ready_timeout: int
+    control_center_unit: str = ""
+    control_center_health_url: str = "http://127.0.0.1:8788/api/v1/public/cluster"
+    control_center_ready_timeout: int = 30
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -102,6 +109,16 @@ class Settings:
                 )
             ),
             ready_timeout=int(e.get("LITE_ACTIONS_UPDATE_READY_TIMEOUT", "120")),
+            control_center_unit=e.get(
+                "LITE_ACTIONS_UPDATE_CONTROL_CENTER_UNIT", ""
+            ).strip(),
+            control_center_health_url=(
+                e.get("LITE_ACTIONS_UPDATE_CONTROL_CENTER_HEALTH_URL", "").strip()
+                or "http://127.0.0.1:8788/api/v1/public/cluster"
+            ),
+            control_center_ready_timeout=int(
+                e.get("LITE_ACTIONS_UPDATE_CONTROL_CENTER_READY_TIMEOUT", "30")
+            ),
         )
         for p in (
             data.root,
@@ -118,6 +135,13 @@ class Settings:
             raise UpdateError("invalid_ready_timeout")
         validate_unit(data.unit)
         validate_source(data.source, data.ref)
+        if data.control_center_unit:
+            validate_unit(data.control_center_unit)
+            if data.control_center_unit == data.unit:
+                raise UpdateError("control_center_unit_matches_worker")
+            validate_health_url(data.control_center_health_url)
+            if not (1 <= data.control_center_ready_timeout <= 300):
+                raise UpdateError("invalid_control_center_timeout")
         return data
 
 
@@ -161,10 +185,10 @@ def _atomic_json(path: Path, value: dict) -> None:
 
 
 def _read_json(path: Path) -> dict | None:
-    if not path.exists():
-        return None
     if path.is_symlink():
         raise UpdateError("state_path_is_symlink")
+    if not path.exists():
+        return None
     try:
         value = json.loads(path.read_text())
         if type(value) is not dict:
@@ -233,6 +257,17 @@ def _block(settings: Settings, sha: str, reason: str) -> None:
     )
 
 
+def _restore_all(settings: Settings, old: Path) -> str:
+    status = restore_old(settings.root, old, settings.unit, settings.ready_file)
+    if settings.control_center_unit:
+        restart_control_center(
+            settings.control_center_unit,
+            settings.control_center_health_url,
+            timeout=settings.control_center_ready_timeout,
+        )
+    return status
+
+
 def _recover(settings: Settings) -> bool:
     """Recover exactly one interrupted nonterminal transaction, never retry it now."""
     state = _read_json(settings.state_dir / "transaction.json")
@@ -258,7 +293,7 @@ def _recover(settings: Settings) -> bool:
             _audit(settings, "RECOVERED_PREPARE", old_sha=sha, target_sha=target_sha)
             return True
         # Stop was begun or the link may already have changed.
-        restore_old(settings.root, old, settings.unit, settings.ready_file)
+        _restore_all(settings, old)
         _block(settings, target_sha, "interrupted_transaction")
         _transition(settings, state, "ROLLED_BACK")
         _audit(settings, "RECOVERED_ROLLBACK", old_sha=old_sha, target_sha=target_sha)
@@ -335,8 +370,21 @@ def _run(settings: Settings) -> int:
         times["download_duration_ms"] = int((time.monotonic() - begin_download) * 1000)
         _transition(settings, txn, "PREPARING")
         _validate_candidate(stage)
+        if settings.control_center_unit:
+            if not (
+                old_path / "control-center" / "worker" / "dist" / "app.mjs"
+            ).is_file():
+                raise UpdateError("old_control_center_unbuilt")
+            build_control_center(stage)
         target_path = prepare_release(settings.root, stage, target_sha, old_path)
         stage = None
+        if (
+            settings.control_center_unit
+            and not (
+                target_path / "control-center" / "worker" / "dist" / "app.mjs"
+            ).is_file()
+        ):
+            build_control_center(target_path)
         _transition(settings, txn, "PREPARED")
         with activity_lock(settings.ready_file) as activity:
             if activity is not None and not try_lock(activity):
@@ -379,6 +427,18 @@ def _run(settings: Settings) -> int:
         )
         if times["start_to_ready_ms"] > settings.ready_timeout * 1000:
             raise UpdateError("worker_ready_slo_exceeded")
+        if settings.control_center_unit and (
+            control_center_changed(target_path, old_sha, target_sha)
+            or not is_active(settings.control_center_unit)
+        ):
+            times["control_center_restart_ms"] = int(
+                restart_control_center(
+                    settings.control_center_unit,
+                    settings.control_center_health_url,
+                    timeout=settings.control_center_ready_timeout,
+                )
+                * 1000
+            )
         _transition(settings, txn, "COMMITTED")
         _audit(
             settings,
@@ -425,9 +485,7 @@ def _run(settings: Settings) -> int:
             return 2
         try:
             _transition(settings, txn, "ROLLING_BACK")
-            status = restore_old(
-                settings.root, old_path, settings.unit, settings.ready_file
-            )
+            status = _restore_all(settings, old_path)
             # A service that starts but never becomes Ready can be blocked by
             # operator-owned prerequisites (deployment.json, state ownership,
             # local address identity). Keep the rollback, but do not poison the
