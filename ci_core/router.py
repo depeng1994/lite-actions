@@ -501,7 +501,7 @@ class Router:
             ),
         }
 
-    def _mark_external_busy(self, allocation, until, *, reporter_key=None):
+    def _mark_external_busy(self, allocation, until):
         shared_busy = getattr(self, "_external_busy_until", None)
         if shared_busy is None or not allocation:
             return
@@ -509,11 +509,9 @@ class Router:
         if not alloc_keys:
             return
         with self.config_lock:
-            prev_until, prev_key = shared_busy.get(alloc_keys, (0.0, None))
-            if float(until) >= prev_until:
-                shared_busy[alloc_keys] = (float(until), reporter_key)
-            elif prev_key != reporter_key:
-                shared_busy[alloc_keys] = (prev_until, None)
+            shared_busy[alloc_keys] = max(
+                shared_busy.get(alloc_keys, 0.0), float(until)
+            )
 
     def _notify_wake(self):
         wake = getattr(self, "wake", None)
@@ -543,32 +541,28 @@ class Router:
 
     def next_wake_delay(self):
         now = time.time()
-        earliest = None
         records = self.state.read()
+        deadlines = []
         has_queued = False
         for r in records.values():
             phase = r.get("phase")
             if phase == "QUEUED":
                 has_queued = True
-                for row in r.get("unavailable", []):
-                    until = row.get("until", 0)
-                    if until > now and (earliest is None or until < earliest):
-                        earliest = until
+                deadlines.extend(
+                    u
+                    for row in (r.get("unavailable") or ())
+                    if (u := row.get("until") or 0) > now
+                )
             elif phase in {"PENDING_REPORT", "VERIFY_REPORT"}:
-                retry_at = r.get("next_retry_at", 0)
-                if retry_at > now and (earliest is None or retry_at < earliest):
-                    earliest = retry_at
+                if (retry_at := r.get("next_retry_at") or 0) > now:
+                    deadlines.append(retry_at)
         if has_queued:
             shared_busy = getattr(self, "_external_busy_until", None)
             if shared_busy:
                 with self.config_lock:
-                    expiries = [entry[0] for entry in shared_busy.values()]
-                for until in expiries:
-                    if until > now and (earliest is None or until < earliest):
-                        earliest = until
-        if earliest is None:
-            return None
-        return max(0.5, earliest - now)
+                    deadlines.extend(u for u in shared_busy.values() if u > now)
+        earliest = min(deadlines, default=None)
+        return None if earliest is None else max(0.5, earliest - now)
 
     def consume_control(self):
         if not self.control:
@@ -1142,10 +1136,10 @@ class Router:
         shared_busy = getattr(self, "_external_busy_until", None)
         if shared_busy:
             with self.config_lock:
-                for alloc_keys, (until, reporter_key) in list(shared_busy.items()):
+                for alloc_keys, until in list(shared_busy.items()):
                     if until <= now:
                         shared_busy.pop(alloc_keys, None)
-                    elif reporter_key is None or reporter_key != key:
+                    else:
                         temp_unavailable.add(alloc_keys)
         idle_busy_resources = self._idle_probe_busy_resources(case["pool"], now)
         draining, attempt_busy = snapshot_busy()
@@ -1687,13 +1681,13 @@ class Router:
                 )
             else:
                 until = time.time() + 60
-                self._mark_external_busy(case["allocation"], until, reporter_key=key)
+                self._mark_external_busy(case["allocation"], until)
                 # The pump requeues only after the lease is released.
                 return {"allocation": case["allocation"], "until": until}
         except urllib.error.HTTPError as exc:
             if exc.code == 409 and not launched:
                 until = time.time() + 60
-                self._mark_external_busy(case["allocation"], until, reporter_key=key)
+                self._mark_external_busy(case["allocation"], until)
                 return {"allocation": case["allocation"], "until": until}
             self.finish(
                 key,
@@ -1736,21 +1730,10 @@ class Router:
             return self.work(*args)
 
     def _complete_active(self):
-        now = time.time()
-        shared_busy = getattr(self, "_external_busy_until", None)
-        if shared_busy:
-            with self.config_lock:
-                for alloc_keys, (until, _) in list(shared_busy.items()):
-                    if until <= now:
-                        shared_busy.pop(alloc_keys, None)
         for key, (future, event, runid) in list(self.active.items()):
             if future.done():
                 retry = future.result()
                 if retry:
-                    alloc = retry.get("allocation") or []
-                    until = retry.get("until", 0)
-                    if alloc and until > now:
-                        self._mark_external_busy(alloc, until, reporter_key=key)
                     if event.is_set():
                         self.finish(key, "CANCELLED", 130, ["Cancelled before launch"])
                     else:
@@ -1763,7 +1746,7 @@ class Router:
                             unavailable=[
                                 row
                                 for row in current.get("unavailable", [])
-                                if row["until"] > now
+                                if row["until"] > time.time()
                             ]
                             + [retry],
                         )

@@ -229,12 +229,14 @@ def main():
                         "control center startup deferred (%s)", type(exc).__name__
                     )
         ready_published = False
-        zone = parse_worker_identity(a.worker_id)["zone"]
-        fast_poll = broker_client is not None or zone != "yellow"
-        default_poll = "15" if fast_poll else "60"
-        min_poll = 15 if fast_poll else 60
+        min_poll = (
+            15
+            if broker_client is not None
+            or parse_worker_identity(a.worker_id)["zone"] != "yellow"
+            else 60
+        )
         poll_seconds = max(
-            min_poll, int(os.environ.get("LITE_ACTIONS_POLL_SECONDS", default_poll))
+            min_poll, int(os.environ.get("LITE_ACTIONS_POLL_SECONDS", str(min_poll)))
         )
         next_poll = 0
         try:
@@ -245,12 +247,11 @@ def main():
                     continue
                 wake.clear()
                 tick_succeeded = False
+                retry_delay = None
                 try:
                     if time.monotonic() >= next_poll:
                         next_poll = time.monotonic() + poll_seconds
                         router.tick()
-                        if broker_client is not None and control is not None:
-                            control.flush_snapshot()
                         router.control_healthy = True
                         tick_succeeded = True
                     else:
@@ -258,8 +259,9 @@ def main():
                             router.consume_control()
                         router.pump()
                         router.flush()
-                        if broker_client is not None and control is not None:
-                            control.flush_snapshot()
+                    if broker_client is not None and control is not None:
+                        control.flush_snapshot()
+                    retry_delay = router.next_wake_delay()
                 except Exception:
                     router.control_healthy = False
                     logging.exception("worker poll failed")
@@ -289,7 +291,6 @@ def main():
                 if a.once:
                     break
                 wait_seconds = max(0.0, next_poll - time.monotonic())
-                retry_delay = router.next_wake_delay()
                 if retry_delay is not None:
                     wait_seconds = min(wait_seconds, retry_delay)
                 wake.wait(wait_seconds)

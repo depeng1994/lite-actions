@@ -921,31 +921,49 @@ def stage(
     checked_step("prepare workspace", prep_cmd)
     from ci_core.transport import run as transport_run
 
-    harness_check = (
-        "test -f repo/tests/integration_tests/__init__.py && "
-        if require_harness
-        else ""
-    )
-
     def _extract_cmd(archive_expr: str) -> str:
+        # Use explicit dest-relative paths without cd so both absolute and relative base paths work.
+        repo_dir = f"{dest}/repo"
+        harness_check = (
+            f"test -f {q(repo_dir + '/tests/integration_tests/__init__.py')} && "
+            if require_harness
+            else ""
+        )
         return (
-            f"cd {q(dest)} && rm -f -- source_sha.txt && "
-            f"rm -rf -- repo && mkdir repo && tar -xzf {archive_expr} -C repo && "
+            f"rm -f -- {q(dest + '/source_sha.txt')} && "
+            f"rm -rf -- {q(repo_dir)} && mkdir -p -- {q(repo_dir)} && "
+            f"tar -xzf {archive_expr} -C {q(repo_dir)} && "
             + harness_check
-            + f"printf '%s\\n' {q(sha)} > source_sha.txt"
+            + f"printf '%s\\n' {q(sha)} > {q(dest + '/source_sha.txt')}"
         )
 
     cache_hit = False
     try:
-        ssh(
+        cache_res = ssh(
             host,
             f"test -f {q(cache_file)} && "
-            f"test {q(checksum)} = \"$(sha256sum {q(cache_file)} | cut -d ' ' -f1)\" && "
+            f"test {q(checksum)} = \"$(sha256sum {q(cache_file)} | cut -d ' ' -f1)\" || exit 42; "
             + _extract_cmd(q(cache_file)),
             timeout=90,
+            check=False,
         )
-        cache_hit = True
-    except (RuntimeError, OSError, subprocess.TimeoutExpired):
+        if cache_res.returncode == 0:
+            cache_hit = True
+        elif cache_res.returncode not in (42, 255):
+            lines = [
+                line.strip()
+                for line in sanitized_lines([cache_res.stderr or ""])
+                if line.strip()
+            ]
+            detail = (lines[-1] if lines else "")[:140]
+            raise RuntimeError(
+                f"extract archive: exit={cache_res.returncode} {detail}".rstrip()
+            )
+    except (OSError, subprocess.TimeoutExpired):
+        cache_hit = False
+    except RuntimeError as exc:
+        if "extract archive:" in str(exc):
+            raise
         cache_hit = False
 
     if not cache_hit:
@@ -979,7 +997,7 @@ def stage(
             + ' = "$(sha256sum '
             + q(dest + "/source.tar.gz")
             + " | cut -d ' ' -f1)\" && "
-            + _extract_cmd("source.tar.gz")
+            + _extract_cmd(q(dest + "/source.tar.gz"))
             + " && { "
             + cache_update
             + "; }",

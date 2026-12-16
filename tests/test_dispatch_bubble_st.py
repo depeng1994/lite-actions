@@ -170,8 +170,6 @@ class DispatchBubbleST(unittest.TestCase):
         busy_host = router.pools["pool_blue"]["nodes"][0]["host_id"]
         free_host = router.pools["pool_blue"]["nodes"][1]["host_id"]
         attempts: list[tuple[str, str]] = []
-        wake = threading.Event()
-        router.wake = wake
 
         def fake_execute(case, run, **kwargs):
             host = case["allocation"][0]["host_id"]
@@ -238,9 +236,17 @@ class DispatchBubbleST(unittest.TestCase):
         claim = router2.claim(case, key="probe-hint-case")
         self.assertIsNotNone(claim)
         lease, claimed_case = claim
+        fallback_lease = None
         try:
             self.assertEqual(claimed_case["allocation"][0]["host_id"], free_host)
+            # Soft deprioritization must never starve busy_host when no other host is free.
+            fallback = router2.claim(case, key="probe-fallback-case")
+            self.assertIsNotNone(fallback)
+            fallback_lease, fallback_case = fallback
+            self.assertEqual(fallback_case["allocation"][0]["host_id"], busy_host)
         finally:
+            if fallback_lease is not None:
+                fallback_lease.close()
             lease.close()
 
     def test_st3_smoke_preflight_and_image_build_trigger_immediate_wakeup(self):
@@ -299,6 +305,66 @@ class DispatchBubbleST(unittest.TestCase):
         self.assertEqual(
             {r["test_id"]: r["status"] for r in service.results()},
             {"smoke_a": "PASS", "smoke_b": "PASS"},
+        )
+
+        # Off-card plan_image build completion must also wake the main loop immediately.
+        img_def = definition("img_case", kind="npu_smoke")
+        img_def.ci_overrides["docker"] = None
+        img_service = Service([img_def], self.root)
+        img_root = self.root / "blue_img"
+        write_workspace(img_root)
+        img_router = Router(img_root, "blue", img_service, "reporter")
+        self.routers.append(img_router)
+        img_wake = threading.Event()
+        img_router.wake = img_wake
+        img_router.pools["pool_blue"]["agent_runtime"] = {"user": "tester"}
+        img_router.workers["blue"]["case_environments"] = {
+            "pool_blue": {"ASCEND_SET_ENV_PATH": ["/fixture/cann"]}
+        }
+        allow_build = threading.Event()
+        resolved_ref = f"registry.local/ci/app@sha256:{'a' * 64}"
+        seen_refs: list[str | None] = []
+
+        def fake_resolve(bkey, *_args, **_kwargs):
+            allow_build.wait(timeout=10)
+            entry = {"image_ref": resolved_ref, "status": "BUILT"}
+            img_router._image_resolver._cache[bkey] = entry
+            return entry
+
+        def fake_img_execute(case, run, **kwargs):
+            seen_refs.append(case.get("resolved_image_ref"))
+            return completed_execution(img_root, case, run)
+
+        with (
+            img_service.connected(),
+            patch.object(
+                img_router._image_resolver, "resolve", side_effect=fake_resolve
+            ),
+            patch("ci_core.router.execute", side_effect=fake_img_execute),
+        ):
+            img_router.receive([img_service.runs[20]])
+            (img_key,) = list(img_router.state.read())
+            img_router.state.update(
+                img_key,
+                plan_image={"dockerfile": "Dockerfile", "context": "."},
+            )
+            img_wake.clear()
+            img_router.pump()
+            self.assertEqual(len(img_router.active), 0)
+            self.assertEqual(len(img_router._image_builds), 1)
+            allow_build.set()
+            self.assertTrue(img_wake.wait(timeout=5.0))
+            img_router.pump()
+            self.assertEqual(len(img_router.active), 1)
+            for future, _, _ in list(img_router.active.values()):
+                future.result(timeout=10)
+            img_router.pump()
+            img_router.flush()
+
+        self.assertEqual(seen_refs, [resolved_ref])
+        self.assertEqual(
+            {r["test_id"]: r["status"] for r in img_service.results()},
+            {"img_case": "PASS"},
         )
 
 
