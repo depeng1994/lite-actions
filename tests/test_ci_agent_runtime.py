@@ -47,9 +47,17 @@ class _Fake:
             pl = json.loads(tf.extractfile("payload.json").read().decode())
             self.builds.append((host, sorted(tf.getnames()), pl, cmd))
         if self.fail_build or host == self.fail_host:
-            return CP([], 255, "", "ssh reset")
+            return (
+                CP([], 255, b"", b"ssh reset")
+                if isinstance(input, bytes)
+                else CP([], 255, "", "ssh reset")
+            )
         out = json.dumps({"ok": True, "status": "HIT", "image_ref": REF})
-        return CP([], 0, out, "")
+        return (
+            CP([], 0, out.encode(), b"")
+            if isinstance(input, bytes)
+            else CP([], 0, out, "")
+        )
 
     def ssh(self, host, cmd, **_kw):
         if "lite-actions-agent" not in cmd:
@@ -209,7 +217,13 @@ class TestCIAgentRuntime(unittest.TestCase):
         runs = [p for _, a, p in fake.actions if a == "run"]
         v0 = [p for p in runs if p["nnodes"] == 2 and p["rank"] == 0]
         tids = [p["task_id"] for p in runs]
-        self.assertTrue(any("entrypoint verify" in p["command"] for p in v0))
+        self.assertTrue(
+            any(
+                "entrypoint verify" in p["command"]
+                and "/tmp/verify.log" in p["command"]
+                for p in v0
+            )
+        )
         self.assertEqual((max(map(len, tids)) <= 48, len(set(tids))), (True, 2))
 
     def test_router_e2e_no_neg_cache_prepare_infra_and_cancel(self) -> None:

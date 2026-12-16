@@ -330,7 +330,17 @@ def agent_ensure_ci_image(
     )
     try:
         p = transport_run(host, cmd, input=bundle, timeout=timeout, check=False)
-        rc, out, err = getattr(p, "returncode", 1), p.stdout or "", p.stderr or ""
+        rc = getattr(p, "returncode", 1)
+        out = (
+            p.stdout.decode("utf-8", "replace")
+            if isinstance(p.stdout, bytes)
+            else (p.stdout or "")
+        )
+        err = (
+            p.stderr.decode("utf-8", "replace")
+            if isinstance(p.stderr, bytes)
+            else (p.stderr or "")
+        )
     except subprocess.TimeoutExpired:
         rc, out, err = 124, "", f"agent ensure-ci-image timed out after {timeout}s"
     except (OSError, RuntimeError) as exc:
@@ -569,7 +579,7 @@ def agent_ci_run_payload(
     sp = venv.get("ASCEND_SET_ENV_PATH")
     pfx = f"{toolkit_setup(sp) if sp else ''}{pythonpath_export(node)}"
     if len(nodes) > 1 and int(node["position"]) == 0:
-        vl = q(dest_dir + "/verify.log")
+        vl = q(dest_dir + "/tmp/verify.log")
         cmd = f"{pfx}{eb} launch {of} && ({eb} verify {of} > {vl} 2>&1 || {{ rc=$?; cat {vl}; exit $rc; }})"
     else:
         cmd = f"{pfx}exec {eb} launch {of}"
