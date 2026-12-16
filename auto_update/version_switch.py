@@ -5,9 +5,11 @@ No worker ID/zone logic belongs in this module.
 
 from __future__ import annotations
 
+import http.client
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -24,12 +26,14 @@ _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _UNIT = re.compile(r"[A-Za-z0-9_.@:-]+\.service\Z")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _BUILD_PATH = "/usr/local/bin:/usr/bin:/bin"
+DEFAULT_CC_HEALTH_URL = "http://127.0.0.1:8788/api/v1/public/cluster"
 _CC_REQUIRED_FILES = (
     "src/app.ts",
     "src/adapters/nodeServer.ts",
     "scripts/seed.mjs",
     "scripts/start-node-server.mjs",
 )
+_CC_SOURCE_DIRS = ("src", "scripts", "migrations", "config")
 _BINDINGS = ("config", "state", "logs", "cache")
 _EXTERNAL = (
     "/etc/lite-actions/",
@@ -51,12 +55,15 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def validate_health_url(url: str) -> None:
+    if not url or any(ord(ch) <= 32 or ord(ch) == 127 for ch in url):
+        raise SwitchError("invalid_control_center_health_url")
     p = urllib.parse.urlsplit(url)
     if (
         p.scheme != "http"
         or p.hostname not in _LOOPBACK_HOSTS
         or p.username is not None
         or p.password is not None
+        or p.fragment
         or not p.path.startswith("/")
     ):
         raise SwitchError("invalid_control_center_health_url")
@@ -85,17 +92,51 @@ def _run_offline_cmd(cmd: list[str], *, cwd: Path, timeout: int, err: str) -> No
         raise SwitchError(err)
 
 
+def _check_no_symlinks(worker_dir: Path) -> None:
+    for dname in _CC_SOURCE_DIRS:
+        root = worker_dir / dname
+        if root.is_symlink():
+            raise SwitchError("control_center_missing_files")
+        if not root.exists():
+            continue
+        if not root.is_dir():
+            raise SwitchError("control_center_missing_files")
+        for cur_root, dirnames, filenames in os.walk(root, followlinks=False):
+            cur = Path(cur_root)
+            for name in (*dirnames, *filenames):
+                if (cur / name).is_symlink():
+                    raise SwitchError("control_center_missing_files")
+
+
+def has_built_control_center(release_dir: Path) -> bool:
+    """Return True only when control-center/worker/dist/app.mjs is a non-empty non-symlink file."""
+    cur = release_dir
+    for part in ("control-center", "worker", "dist"):
+        cur = cur / part
+        if cur.is_symlink() or not cur.is_dir():
+            return False
+    app = cur / "app.mjs"
+    try:
+        st = app.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_size > 0
+
+
 def build_control_center(release_dir: Path) -> Path:
     """Pre-build dist/app.mjs and syntax-check Node entrypoints inside an immutable release."""
-    worker_dir = release_dir / "control-center" / "worker"
-    if worker_dir.is_symlink() or not worker_dir.is_dir():
-        raise SwitchError("control_center_missing")
+    cc_dir = release_dir / "control-center"
+    worker_dir = cc_dir / "worker"
     if (
-        any(
-            (worker_dir / r).is_symlink() or not (worker_dir / r).is_file()
-            for r in _CC_REQUIRED_FILES
-        )
-        or (worker_dir / "migrations").is_symlink()
+        cc_dir.is_symlink()
+        or not cc_dir.is_dir()
+        or worker_dir.is_symlink()
+        or not worker_dir.is_dir()
+    ):
+        raise SwitchError("control_center_missing")
+    _check_no_symlinks(worker_dir)
+    if (
+        any(not (worker_dir / r).is_file() for r in _CC_REQUIRED_FILES)
         or not (worker_dir / "migrations").is_dir()
     ):
         raise SwitchError("control_center_missing_files")
@@ -107,7 +148,7 @@ def build_control_center(release_dir: Path) -> Path:
         raise SwitchError("esbuild_not_found")
 
     dist_dir = worker_dir / "dist"
-    if dist_dir.is_symlink():
+    if dist_dir.is_symlink() or (dist_dir.exists() and not dist_dir.is_dir()):
         raise SwitchError("control_center_unsafe_dist")
     dist_dir.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".app-", suffix=".mjs", dir=dist_dir)
@@ -141,15 +182,23 @@ def build_control_center(release_dir: Path) -> Path:
                 timeout=30,
                 err="control_center_syntax_error",
             )
+        with tmp_out.open("rb") as fh:
+            os.fsync(fh.fileno())
         os.replace(tmp_out, outfile)
+        dfd = os.open(dist_dir, os.O_DIRECTORY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
     finally:
-        if tmp_out.exists():
-            tmp_out.unlink()
+        tmp_out.unlink(missing_ok=True)
     return outfile
 
 
 def control_center_changed(release_dir: Path, old_sha: str, target_sha: str) -> bool:
     """Return True if control-center/worker changed between old_sha and target_sha."""
+    if not (_SHA.fullmatch(old_sha) and _SHA.fullmatch(target_sha)):
+        return True
     try:
         diff = git(
             [
@@ -184,17 +233,29 @@ def wait_http_ready(
             with opener.open(health_url, timeout=3) as resp:
                 if resp.status == 200:
                     return time.monotonic() - start
-        except (urllib.error.URLError, OSError, TimeoutError):
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            OSError,
+            TimeoutError,
+        ):
             pass
         time.sleep(poll_interval)
     raise SwitchError("control_center_health_timeout")
 
 
 def restart_control_center(unit: str, health_url: str, *, timeout: int = 30) -> float:
-    """Restart Control Center systemd unit and wait for loopback HTTP 200."""
+    """Unconditionally stop/start Control Center systemd unit and wait for HTTP 200."""
+    try:
+        systemctl("stop", unit, timeout=60)
+    except SwitchError as exc:
+        raise SwitchError("control_center_stop_failed") from exc
     if is_active(unit):
-        stop_worker(unit, timeout=60)
-    start_worker(unit)
+        raise SwitchError("control_center_stop_failed")
+    try:
+        systemctl("start", unit, timeout=45)
+    except SwitchError as exc:
+        raise SwitchError("control_center_start_failed") from exc
     return wait_http_ready(unit, health_url, timeout=timeout)
 
 

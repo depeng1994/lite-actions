@@ -25,10 +25,12 @@ from auto_update.check_source import (
 )
 from auto_update.update_log import record
 from auto_update.version_switch import (
+    DEFAULT_CC_HEALTH_URL,
     SwitchError,
     build_control_center,
     control_center_changed,
     current_release,
+    has_built_control_center,
     is_active,
     prepare_release,
     release_at,
@@ -70,7 +72,7 @@ class Settings:
     lock_file: Path
     ready_timeout: int
     control_center_unit: str = ""
-    control_center_health_url: str = "http://127.0.0.1:8788/api/v1/public/cluster"
+    control_center_health_url: str = DEFAULT_CC_HEALTH_URL
     control_center_ready_timeout: int = 30
 
     @classmethod
@@ -114,10 +116,11 @@ class Settings:
             ).strip(),
             control_center_health_url=(
                 e.get("LITE_ACTIONS_UPDATE_CONTROL_CENTER_HEALTH_URL", "").strip()
-                or "http://127.0.0.1:8788/api/v1/public/cluster"
+                or DEFAULT_CC_HEALTH_URL
             ),
             control_center_ready_timeout=int(
-                e.get("LITE_ACTIONS_UPDATE_CONTROL_CENTER_READY_TIMEOUT", "30")
+                e.get("LITE_ACTIONS_UPDATE_CONTROL_CENTER_READY_TIMEOUT", "").strip()
+                or "30"
             ),
         )
         for p in (
@@ -257,9 +260,11 @@ def _block(settings: Settings, sha: str, reason: str) -> None:
     )
 
 
-def _restore_all(settings: Settings, old: Path) -> str:
+def _restore_all(settings: Settings, old: Path, *, restore_cc: bool = False) -> str:
     status = restore_old(settings.root, old, settings.unit, settings.ready_file)
-    if settings.control_center_unit:
+    if settings.control_center_unit and (
+        restore_cc or not is_active(settings.control_center_unit)
+    ):
         restart_control_center(
             settings.control_center_unit,
             settings.control_center_health_url,
@@ -293,7 +298,7 @@ def _recover(settings: Settings) -> bool:
             _audit(settings, "RECOVERED_PREPARE", old_sha=sha, target_sha=target_sha)
             return True
         # Stop was begun or the link may already have changed.
-        _restore_all(settings, old)
+        _restore_all(settings, old, restore_cc=phase in {"VERIFYING", "ROLLING_BACK"})
         _block(settings, target_sha, "interrupted_transaction")
         _transition(settings, state, "ROLLED_BACK")
         _audit(settings, "RECOVERED_ROLLBACK", old_sha=old_sha, target_sha=target_sha)
@@ -359,6 +364,7 @@ def _run(settings: Settings) -> int:
     }
     stop_started = False
     stop_completed = False
+    cc_restart_attempted = False
     stage = None
     begin_download = time.monotonic()
     times = {"check_duration_ms": check_duration}
@@ -371,19 +377,13 @@ def _run(settings: Settings) -> int:
         _transition(settings, txn, "PREPARING")
         _validate_candidate(stage)
         if settings.control_center_unit:
-            if not (
-                old_path / "control-center" / "worker" / "dist" / "app.mjs"
-            ).is_file():
+            if not has_built_control_center(old_path):
                 raise UpdateError("old_control_center_unbuilt")
-            build_control_center(stage)
+            if not release_at(settings.root, target_sha).exists():
+                build_control_center(stage)
         target_path = prepare_release(settings.root, stage, target_sha, old_path)
         stage = None
-        if (
-            settings.control_center_unit
-            and not (
-                target_path / "control-center" / "worker" / "dist" / "app.mjs"
-            ).is_file()
-        ):
+        if settings.control_center_unit and not has_built_control_center(target_path):
             build_control_center(target_path)
         _transition(settings, txn, "PREPARED")
         with activity_lock(settings.ready_file) as activity:
@@ -431,6 +431,7 @@ def _run(settings: Settings) -> int:
             control_center_changed(target_path, old_sha, target_sha)
             or not is_active(settings.control_center_unit)
         ):
+            cc_restart_attempted = True
             times["control_center_restart_ms"] = int(
                 restart_control_center(
                     settings.control_center_unit,
@@ -485,7 +486,7 @@ def _run(settings: Settings) -> int:
             return 2
         try:
             _transition(settings, txn, "ROLLING_BACK")
-            status = _restore_all(settings, old_path)
+            status = _restore_all(settings, old_path, restore_cc=cc_restart_attempted)
             # A service that starts but never becomes Ready can be blocked by
             # operator-owned prerequisites (deployment.json, state ownership,
             # local address identity). Keep the rollback, but do not poison the

@@ -88,7 +88,10 @@ sudo /opt/lite-actions/bootstrap/update.sh --check
 
 对于同时运行自托管 Control Center 后端（Node 24 + SQLite）的控制面主机（如 `ycy`），直接复用既有 `releases/<sha>` 与 `current` 原子软链，无需维护第二套目录或状态机：
 
-1. **一次性前提**：在主机安装 `/usr/local/bin/esbuild`（与 `node` 同路径），对当前 `current/control-center/worker` 预构建一次 `dist/app.mjs`，并将 `lite-actions-control-center.service` 的 `ExecStartPre`/`ExecStart`（或 `/opt/lite-actions/control-center/worker` 软链）指向 `<UPDATE_ROOT>/current/control-center/worker`（SQLite、`control-center.env` 与 `STATIC_DIR=/opt/lite-actions/control-center/web/dist` 均在外部保持不变）。
+1. **一次性前提**：
+   - `lite-actions-control-center.service` 需与 `lite-actions-auto-update.service` 同属主（默认 `root`，因 `releases/<sha>` 为 `0700`、`dist/app.mjs` 在 `UMask=0077` 下为 `0600`）；
+   - 在主机安装 `/usr/local/bin/esbuild`（与 `node` 同路径），对当前 `current/control-center/worker` 预构建一次 `dist/app.mjs`，并将 `lite-actions-control-center.service` 的 `ExecStartPre`/`ExecStart`（或 `/opt/lite-actions/control-center/worker` 软链）指向 `<UPDATE_ROOT>/current/control-center/worker`（SQLite、`control-center.env` 与 `STATIC_DIR=/opt/lite-actions/control-center/web/dist` 均在外部保持不变）；
+   - 切换配置后手动重启一次 `lite-actions-control-center.service`，使线上运行进程与当前 `current` SHA 对齐后再启用 `LITE_ACTIONS_UPDATE_CONTROL_CENTER_UNIT`。
 2. **启用配置**：在 `/etc/lite-actions/auto-update.env` 中追加：
 
 ~~~bash
