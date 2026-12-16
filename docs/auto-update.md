@@ -83,3 +83,26 @@ sudo /opt/lite-actions/bootstrap/update.sh --check
 - 候选源码固定完整 SHA、正常祖先关系，拒绝回退/分叉或不可信路径。
 - 不读取/输出凭据，不新增日志外传通道，不修改既有 Pool/Router/Lease/隔离协议。
 - 正式开启 Timer 前须确认分支审核、CI required checks 和发布治理。
+
+## 可选：Control Center 后端联动自动更新
+
+对于同时运行自托管 Control Center 后端（Node 24 + SQLite）的控制面主机（如 `ycy`），直接复用既有 `releases/<sha>` 与 `current` 原子软链，无需维护第二套目录或状态机：
+
+1. **一次性前提**：
+   - `lite-actions-control-center.service` 需与 `lite-actions-auto-update.service` 同属主（默认 `root`，因 `releases/<sha>` 为 `0700`、`dist/app.mjs` 在 `UMask=0077` 下为 `0600`）；
+   - 在主机安装 `/usr/local/bin/esbuild`（与 `node` 同路径），对当前 `current/control-center/worker` 预构建一次 `dist/app.mjs`，并将 `lite-actions-control-center.service` 的 `ExecStartPre`/`ExecStart`（或 `/opt/lite-actions/control-center/worker` 软链）指向 `<UPDATE_ROOT>/current/control-center/worker`（SQLite、`control-center.env` 与 `STATIC_DIR=/opt/lite-actions/control-center/web/dist` 均在外部保持不变）；
+   - 切换配置后手动重启一次 `lite-actions-control-center.service`，使线上运行进程与当前 `current` SHA 对齐后再启用 `LITE_ACTIONS_UPDATE_CONTROL_CENTER_UNIT`。
+2. **启用配置**：在 `/etc/lite-actions/auto-update.env` 中追加：
+
+~~~bash
+LITE_ACTIONS_UPDATE_CONTROL_CENTER_UNIT=lite-actions-control-center.service
+# 可选，默认 http://127.0.0.1:8788/api/v1/public/cluster（仅允许 http loopback，禁重定向）
+LITE_ACTIONS_UPDATE_CONTROL_CENTER_HEALTH_URL=http://127.0.0.1:8788/api/v1/public/cluster
+# 可选，默认 30 秒（1~300）
+LITE_ACTIONS_UPDATE_CONTROL_CENTER_READY_TIMEOUT=30
+~~~
+
+3. **行为与回滚**：
+   - `PREPARING` 阶段在隔离环境（`PATH=/usr/local/bin:/usr/bin:/bin`，不透传代理凭据）将新 release 的 `control-center/worker/src/app.ts` 预构建为 `dist/app.mjs` 并执行 `node --check`，同时校验旧 release 已预构建 `dist/app.mjs`；构建失败直接 `FAILED_PREPARE`，零停服。
+   - 切换 `current` 并验证 Worker Ready 后，若 `git diff` 显示 `control-center/worker` 有变更（或服务未运行），重启 `LITE_ACTIONS_UPDATE_CONTROL_CENTER_UNIT` 并探活 loopback HTTP 200；仅修改 Python Worker 的提交不重启 Control Center。
+   - 若启动或探活失败，复用同一套 `restore_old()` 原子切回旧 `current` 并同时恢复 Worker 与 Control Center，记录 `blocked.json` 与 `ROLLED_BACK`；异常中断由既有 `--recover` 自动恢复。
