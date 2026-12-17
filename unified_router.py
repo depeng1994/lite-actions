@@ -216,7 +216,7 @@ def main():
 
                         router.idle_probe = IdleProbe(
                             a.worker_id,
-                            lambda: (router.pools, router.state.read()),
+                            lambda: (router.pools, router.state.read_active()),
                             state_dir=cfg["state_dir"],
                             report=control.capture_device_probes,
                         )
@@ -238,6 +238,11 @@ def main():
         poll_seconds = max(
             min_poll, int(os.environ.get("LITE_ACTIONS_POLL_SECONDS", str(min_poll)))
         )
+        from concurrent.futures import ThreadPoolExecutor
+
+        poll_pool = None if a.once else ThreadPoolExecutor(max_workers=1)
+        poll_fut = None
+        flush_fut = None
         next_poll = 0
         try:
             while True:
@@ -249,16 +254,59 @@ def main():
                 tick_succeeded = False
                 retry_delay = None
                 try:
-                    if time.monotonic() >= next_poll:
-                        next_poll = time.monotonic() + poll_seconds
+                    if a.once:
                         router.tick()
                         router.control_healthy = True
                         tick_succeeded = True
                     else:
+                        if poll_fut is not None and poll_fut.done():
+                            try:
+                                poll_fut.result()
+                                router.control_healthy = True
+                                tick_succeeded = True
+                            except Exception:
+                                router.control_healthy = False
+                                logging.exception("worker poll failed")
+                            poll_fut = None
+                        if flush_fut is not None and flush_fut.done():
+                            try:
+                                flush_fut.result()
+                            except Exception:
+                                logging.exception("worker flush failed")
+                            flush_fut = None
                         if control:
                             router.consume_control()
                         router.pump()
-                        router.flush()
+                        now = time.monotonic()
+                        if now >= next_poll and poll_fut is None:
+                            next_poll = now + poll_seconds
+                            if router.active or router.has_queued_work():
+
+                                def _bg_poll():
+                                    router.flush()
+                                    router.poll_external()
+                                    router.flush()
+
+                                poll_fut = poll_pool.submit(_bg_poll)
+                                poll_fut.add_done_callback(lambda _: wake.set())
+                            else:
+                                router.flush()
+                                router.poll_external()
+                                router.control_healthy = True
+                                tick_succeeded = True
+                                if control:
+                                    router.consume_control()
+                                router.pump()
+                        if (
+                            poll_fut is None
+                            and flush_fut is None
+                            and router.has_pending_reports()
+                        ):
+                            if router.active or router.has_queued_work():
+                                flush_fut = poll_pool.submit(router.flush)
+                                flush_fut.add_done_callback(lambda _: wake.set())
+                            else:
+                                router.flush()
                     if broker_client is not None and control is not None:
                         control.flush_snapshot()
                     retry_delay = router.next_wake_delay()
@@ -286,7 +334,14 @@ def main():
                         )
                     except Exception:
                         logging.exception("worker readiness publication failed")
-                if activity is not None and not router.has_active_work():
+                bg_busy = (poll_fut is not None and not poll_fut.done()) or (
+                    flush_fut is not None and not flush_fut.done()
+                )
+                if (
+                    activity is not None
+                    and not router.has_active_work()
+                    and not bg_busy
+                ):
                     fcntl.flock(activity.fileno(), fcntl.LOCK_UN)
                 if a.once:
                     break
@@ -297,6 +352,8 @@ def main():
         except KeyboardInterrupt:
             pass
         finally:
+            if poll_pool is not None:
+                poll_pool.shutdown(wait=True)
             router.close()
             if control:
                 control.close()

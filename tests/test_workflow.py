@@ -572,21 +572,23 @@ class WorkflowTests(unittest.TestCase):
                 pump_ready(router)
                 self.assertTrue(started.wait(10))
                 self.assertTrue(independent_started.wait(10))
-            original_read = router.state.read
+            original_read = router.state.read_active
             scheduler = threading.current_thread()
             snapshot_taken = False
             future = router.active[keys[0]][0]
 
-            def read_stale_snapshot():
+            def read_stale_snapshot(*args, **kwargs):
                 nonlocal snapshot_taken
-                records = original_read()
+                records = original_read(*args, **kwargs)
                 if threading.current_thread() is scheduler and not snapshot_taken:
                     snapshot_taken = True
                     retry.set()
                     future.result(10)
                 return records
 
-            with patch.object(router.state, "read", side_effect=read_stale_snapshot):
+            with patch.object(
+                router.state, "read_active", side_effect=read_stale_snapshot
+            ):
                 router.pump()
             self.assertEqual(router.state.read()[keys[1]]["phase"], "QUEUED")
             self.assertFalse(peer.is_set())
@@ -822,14 +824,12 @@ class WorkflowTests(unittest.TestCase):
 from pathlib import Path
 from ci_core.job_state import JobState
 class AdminState(JobState):
-    def _read_raw(self):
-        prior=super()._read_raw()
+    def _before_write_commit(self):
         Path(sys.argv[2]).touch()
         deadline=time.monotonic()+10
         while not Path(sys.argv[3]).exists():
             if time.monotonic()>deadline: raise TimeoutError('admin transaction')
             time.sleep(.01)
-        return prior
 AdminState(Path(sys.argv[1])).update('operator_guard',phase='REPORTED',
     quarantined=True,allocation=[{'host_id':'192.0.2.10:22','devices':[0,1]}])
 """

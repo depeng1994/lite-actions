@@ -778,8 +778,21 @@ def deployment(asserted=None):
         type(cfg.get("daily_upload_bytes")) is not int or cfg["daily_upload_bytes"] < 1
     ):
         raise ValueError("YELLOW_DAILY_QUOTA_REQUIRED")
+    dbfile = state / "unified-jobs.sqlite"
     statefile = state / "unified-jobs.json"
-    if statefile.exists():
+    if dbfile.exists():
+        import contextlib
+        import sqlite3
+
+        with contextlib.closing(
+            sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True, timeout=10.0)
+        ) as conn:
+            for (rec_worker,) in conn.execute(
+                "SELECT worker FROM jobs WHERE phase != 'REPORTED'"
+            ).fetchall():
+                if rec_worker != worker:
+                    raise ValueError("STATE_OWNER_MISMATCH")
+    elif statefile.exists():
         from ci_core.job_state import _META
 
         records = json.loads(statefile.read_bytes(), object_pairs_hook=_unique)

@@ -1305,18 +1305,21 @@ def _execute_via_agent(case: dict, run: dict, *, root: Path = BASE) -> Execution
         return _done(130, ["Cancelled before launch"])
 
     lease_obj = run.get("_ci_lease")
-    if lease_obj is not None and not case.get("lease_id"):
+    prior_lease_id = case.get("lease_id")
+    if lease_obj is not None and not prior_lease_id:
         case = {**case, "lease_id": lease_obj.lease_id}
     pfx = "ci" if is_ci else "cli"
     lease_id = (
         case.get("lease_id")
         or f"{pfx}-{hashlib.sha256(f'{task_id}:{log_dir.name}'.encode()).hexdigest()[:16]}"
     )
-    case = {**case, "lease_id": lease_id}
+    if case.get("lease_id") != lease_id:
+        case = {**case, "lease_id": lease_id}
     pools = execution_pools(root, case)
     validate_allocation(case, pools, case["allocation"], include_paused=True)
     pool, nodes = pools[case["pool"]], sr.allocations(case, pools)
-    run.get("_ci_runtime_callback", lambda value: None)(case)
+    if lease_id != prior_lease_id:
+        run.get("_ci_runtime_callback", lambda value: None)(case)
     callback = run.get("_ci_phase_callback", lambda phase: None)
 
     indexing = case.get("indexing", pool.get("process_indexing", "card"))

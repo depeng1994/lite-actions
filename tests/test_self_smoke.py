@@ -555,7 +555,7 @@ class SelfSmokeTests(unittest.TestCase):
                     worker=worker, next_discovery=0.0, active={}, release_logs=None
                 )
                 run = {"id": 42}
-                r.state.read.return_value = {
+                r.state.read_active.return_value = {
                     "job": {"run": run, "phase": "QUEUED", "progress_id": 1}
                 }
                 status = r.client_for.return_value.workflow_status
