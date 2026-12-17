@@ -70,6 +70,21 @@ export function formatAllocatedNodes(nodes) {
   return nodes.join(", ");
 }
 
+export function formatCliExitCodes(exitCodes) {
+  const entries = Object.entries(exitCodes || {});
+  return entries.length ? entries.map(([rank, code]) => `rank ${rank}: ${code}`).join(" · ") : "—";
+}
+
+export function cliEnvCount(env) {
+  return Object.keys(env?.global || {}).length
+    + Object.values(env?.nodes || {}).reduce((sum, map) => sum + Object.keys(map || {}).length, 0);
+}
+
+export function cliPoolDisplay(task) {
+  const worker = task?.worker ? task.worker[0].toUpperCase() + task.worker.slice(1) : "";
+  return task?.pool ? (worker ? `${worker} / ${task.pool}` : task.pool) : "—";
+}
+
 export function canCancelCliTask(task) {
   return Boolean(task && ACTIVE_CLI_STATUSES.has(task.status) && task.status !== "cancelling");
 }

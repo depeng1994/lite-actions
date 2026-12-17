@@ -392,17 +392,18 @@ export function PoolsView({ nodes, cases, timelineCases, cliTasks = [], config, 
   const cliTaskById = useMemo(() => new Map((cliTasks || []).map((task) => [task.task_id, task])), [cliTasks]);
   const selectedItem = selected?.caseId && chartCases.find((item) => item.id === selected.caseId);
   const selectedRun = selectedItem && runByKey.get(selectedItem.run);
-  const selectedOccupancyBlock = selected?.cliTaskId && selected?.target
-    ? (nodes.find((node) => node.id === selected.target.nodeId || node.id === selected.target.node)
-        ?.occupancyBlocks?.[selected.target.group] || [])
-        .find((block) => block.started_at === selected.blockStart) || null
+  const selectedNode = selected?.target
+    ? nodes.find((node) => node.id === selected.target.nodeId || node.id === selected.target.node) || null
+    : null;
+  const selectedOccupancyBlock = selected?.cliTaskId && selectedNode
+    ? (selectedNode.occupancyBlocks?.[selected.target.group] || []).find((block) => block.started_at === selected.blockStart) || null
     : null;
   const closeDetail = () => setSelected(null);
   const selectCase = useCallback((caseId) => setSelected({ caseId }), []);
   const selectCliTask = useCallback((cliTaskId, target, blockStart) => setSelected({ cliTaskId, target, blockStart }), []);
   const showResource = (target, blockStart) => setSelected({ target, blockStart });
   const detail = selectedRun ? renderTimelineDetail(selectedItem, selectedRun, closeDetail)
-    : selected?.cliTaskId && renderCliTaskDetail
+    : selected?.cliTaskId && selectedNode && renderCliTaskDetail
       ? renderCliTaskDetail({
           id: "timeline-detail",
           taskId: selected.cliTaskId,
@@ -413,7 +414,9 @@ export function PoolsView({ nodes, cases, timelineCases, cliTasks = [], config, 
           nodes,
           close: closeDetail,
         })
-      : selected?.target ? renderResourceDetail({ id: "timeline-detail", target: selected.target, blockStart: selected.blockStart, nodes, close: closeDetail }) : null;
+      : selected?.target && selectedNode
+        ? renderResourceDetail({ id: "timeline-detail", target: selected.target, blockStart: selected.blockStart, nodes, close: closeDetail })
+        : null;
   const measureViewport = (scroll) => {
     const {scrollLeft, clientWidth} = scroll;
     setViewport((current) => current.left === scrollLeft && current.width === clientWidth

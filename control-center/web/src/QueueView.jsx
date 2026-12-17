@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowRight, ArrowSquareOut, ArrowUp, CaretUpDown, Copy, FunnelSimple, Minus, Plus } from "@phosphor-icons/react";
+import { ArrowDown, ArrowRight, ArrowSquareOut, ArrowUp, CaretUpDown, FunnelSimple, Minus, Plus } from "@phosphor-icons/react";
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { allocationEntries, clock, plannedTime, poolId, repositories, workflowKey } from "./formal-data.js";
 import { actionsUrl, computeElapsedMinutes, initialWorkflowHistorySize, queuedChildren, terminalStatuses, workflowHistoryPageSize } from "./workflows.js";
@@ -8,11 +8,12 @@ import {
   canMoveUpCliTask,
   cliMaxCards,
   formatAllocatedNodes,
+  formatCliExitCodes,
   formatStageDuration,
   validStageTiming,
 } from "./cli-tasks.js";
 import { buildQueueEntries, matchesQueueFilters, QUEUE_COLUMNS, sortQueueEntries } from "./queue-model.js";
-import { copyToClipboard } from "./Dialogs.jsx";
+import { CliCommandsPreview, CopyCode } from "./Dialogs.jsx";
 import { StageProportionTrack } from "./EfficiencyView.jsx";
 import { Details, Status, Tag, WorkflowTime } from "./Views.jsx";
 
@@ -82,20 +83,12 @@ function CasesTable({ run, config, nodes, open }) {
 }
 
 function CliTaskExpandedPanel({ task, go }) {
-  const [copied, setCopied] = useState(false);
   const maxCards = cliMaxCards(task);
   const segments = STAGE_TIMING_SPECS.map((spec) => ({
     ...spec,
     value: validStageTiming(task, spec.key),
   }));
   const totalOverhead = segments.reduce((sum, item) => sum + (item.value ?? 0), 0);
-  const exitEntries = Object.entries(task.exit_codes || {});
-  const exitSummary = exitEntries.length
-    ? exitEntries.map(([rank, code]) => `rank ${rank}: ${code}`).join(" · ")
-    : "—";
-  const commandEntries = Object.entries(task.commands || {});
-  const envCount = Object.keys(task.env?.global || {}).length
-    + Object.values(task.env?.nodes || {}).reduce((sum, map) => sum + Object.keys(map || {}).length, 0);
 
   return <div className="cli-expanded-panel" aria-label={`CLI 任务 ${task.task_id} 详情`}>
     <section className="cli-expanded-stages">
@@ -146,23 +139,10 @@ function CliTaskExpandedPanel({ task, go }) {
           ["申请规格", <span key="shape" className="mono">{task.nnodes ?? 1} 节点 × {task.ngpus_per_node ?? 8} 卡/节点（最大 {maxCards} 卡）</span>],
           ["分配节点", <span key="nodes" className="mono">{formatAllocatedNodes(task.allocated_nodes)}</span>],
           ["版本 ID", <code key="ver">{task.version_id || "—"}</code>],
-          ["产物目录", task.result_dir
-            ? <span key="dir" className="cli-copy-inline">
-                <code className="cli-result-dir" title={task.result_dir}>{task.result_dir}</code>
-                <button type="button" className="button small" onClick={async () => {
-                  try {
-                    await copyToClipboard(task.result_dir);
-                    setCopied(true);
-                    window.setTimeout(() => setCopied(false), 1600);
-                  } catch {
-                    // Clipboard unavailable; user can select manually.
-                  }
-                }}><Copy size={13} />{copied ? "已复制" : "复制"}</button>
-              </span>
-            : "—"],
+          ["产物目录", <CopyCode key="dir" value={task.result_dir} className="cli-result-dir" title={task.result_dir || undefined} />],
           ["资源组", <span key="ag" className="mono">{task.assets_group || "—"}</span>],
           ["超时上限", <span key="to" className="mono">{task.timeout_minute != null ? `${task.timeout_minute} 分钟` : "—"}</span>],
-          ["退出码", <span key="ec" className="mono">{exitSummary}</span>],
+          ["退出码", <span key="ec" className="mono">{formatCliExitCodes(task.exit_codes)}</span>],
         ]} />
       </section>
 
@@ -175,12 +155,7 @@ function CliTaskExpandedPanel({ task, go }) {
           ["Git Ref", <span key="ref" className="mono">{task.git_ref || "—"}</span>],
           ["Commit", <code key="sha">{task.git_commit ? task.git_commit.slice(0, 12) : "—"}</code>],
         ]} />
-        {commandEntries.length > 0
-          ? <div className="cli-commands-preview">
-              <div className="subtle">执行命令（环境变量 {envCount} 项）</div>
-              {commandEntries.map(([rank, cmd]) => <pre key={rank} className="cli-command-line"><code>rank {rank}: {cmd}</code></pre>)}
-            </div>
-          : <p className="subtle cli-commands-note">执行命令与环境变量仅管理员登录后可见。</p>}
+        <CliCommandsPreview task={task} showNote />
       </section>
     </div>
   </div>;

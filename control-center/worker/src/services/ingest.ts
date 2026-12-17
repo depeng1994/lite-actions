@@ -420,34 +420,13 @@ function queueUpsert(db: SqlStore, pages: QueueWrite[]): Statement {
   `).bind(JSON.stringify(pages));
 }
 
-function observeOnlyPoolSet(pools: Pools): Set<string> {
-  return new Set(Object.entries(pools).filter(([, pool]) => pool.observe_only).map(([name]) => name));
-}
-
 function isHostRuntimeGroup(pools: Pools, poolName: string, hostIdValue: string): boolean {
   const pool = Object.hasOwn(pools, poolName) ? pools[poolName] : undefined;
   if (!pool) return false;
-  const node = pool.nodes.find(item => item.host_id === hostIdValue);
-  return hostRuntimeEnabled(pool, node);
+  return hostRuntimeEnabled(pool, pool.nodes.find(item => item.host_id === hostIdValue));
 }
 
-function hostRuntimeNodePairs(pools: Pools): Array<[string, string]> {
-  const pairs: Array<[string, string]> = [];
-  for (const [poolName, pool] of Object.entries(pools)) {
-    for (const node of pool.nodes) {
-      if (hostRuntimeEnabled(pool, node)) pairs.push([poolName, node.host_id]);
-    }
-  }
-  return pairs;
-}
-
-async function eventWrites(
-  context: Context,
-  reporter: Reporter,
-  event: Input,
-  pools: Pools,
-  observeOnlyPools: Set<string>,
-): Promise<Statement[]> {
+async function eventWrites(context: Context, reporter: Reporter, event: Input, pools: Pools): Promise<Statement[]> {
   const db = context.env.DB;
   const worker = reporter.zone;
   const ts = event.t === "IP" ? context.now : integer(event.ts, "ts");
@@ -457,10 +436,11 @@ async function eventWrites(
     case "IP": {
       if (reporter.isTest) throw new HttpError(403, "TEST_WORKER_FORBIDDEN");
       const group = device(context, event);
-      if (observeOnlyPools.has(group.pool_name)) return [];
+      const pool = Object.hasOwn(pools, group.pool_name) ? pools[group.pool_name] : undefined;
+      if (pool?.observe_only) return [];
       // Nodes reporting attributed NPU telemetry via /api/v1/host/heartbeat own
       // occupancy state and history; worker IP probes must only update visibility/quarantine.
-      if (isHostRuntimeGroup(pools, group.pool_name, group.host_id)) {
+      if (pool && hostRuntimeEnabled(pool, pool.nodes.find(item => item.host_id === group.host_id))) {
         return [deviceUpsert(db, [{...group, occupancy_state: null, probe_at: null}])];
       }
       // Only sequenced events update history. A recovery snapshot can contain
@@ -660,10 +640,8 @@ export async function ingestEvents(context: Context, input: Input) {
         }
       }
     }
-    const needsPools = fresh.some(event => event.t === "IP");
-    const latestPools = needsPools ? await loadLatestPools(db) : {};
-    const observeOnlyPools = needsPools ? observeOnlyPoolSet(latestPools) : new Set<string>();
-    const writes = (await Promise.all(fresh.map(event => eventWrites(context, reporter, event, latestPools, observeOnlyPools)))).flat();
+    const latestPools = fresh.some(event => event.t === "IP") ? await loadLatestPools(db) : {};
+    const writes = (await Promise.all(fresh.map(event => eventWrites(context, reporter, event, latestPools)))).flat();
     if (writes.length > 46) invalid("too many event mutations in packet");
     await guardedBatch(db, [
       guard(context, instance, Number(fresh[0].s), previous, reporter),
@@ -755,15 +733,21 @@ export async function ingestSnapshot(context: Context, input: Input) {
     ...tasks.map(item => ({provider: item.provider, repo: item.repo, run_id: item.run_id, attempt: item.attempt, is_test: item.is_test})),
   ];
   const latestPools = reporter.isTest ? {} : await loadLatestPools(db);
-  const observeOnlyPools = reporter.isTest ? new Set<string>() : observeOnlyPoolSet(latestPools);
-  const hostRuntimePairs = reporter.isTest ? [] : hostRuntimeNodePairs(latestPools);
   const filteredGroups = groups
-    .filter(group => !observeOnlyPools.has(group.pool_name))
+    .filter(group => !(Object.hasOwn(latestPools, group.pool_name) && latestPools[group.pool_name]?.observe_only))
     .map(group => isHostRuntimeGroup(latestPools, group.pool_name, group.host_id)
       ? {...group, occupancy_state: null, probe_at: null}
       : group);
-  const observeOnlyList = JSON.stringify([...observeOnlyPools]);
-  const hostRuntimeList = JSON.stringify(hostRuntimePairs);
+  const keepGroups: Array<[string, string, string]> = filteredGroups.map(group => [group.pool_name, group.host_id, group.devices_json]);
+  for (const [poolName, pool] of Object.entries(latestPools)) {
+    if (pool.owner !== reporter.zone) continue;
+    for (const node of pool.nodes) {
+      if (!hostRuntimeEnabled(pool, node)) continue;
+      for (const allocGroup of node.allocation_groups ?? []) {
+        keepGroups.push([poolName, node.host_id, JSON.stringify([...allocGroup.devices].sort((a, b) => a - b))]);
+      }
+    }
+  }
   await guardedBatch(db, [
     guard(context, instance, -1, previous, reporter),
     ...finish(context, reporter, "task_uid NOT IN (SELECT value FROM json_each(?))", [identities],
@@ -776,15 +760,10 @@ export async function ingestSnapshot(context: Context, input: Input) {
     ...refreshWorkflowRuns(db, affectedWorkflows, context.now),
     ...(reporter.isTest ? [] : [
       db.prepare(`DELETE FROM device_group_states WHERE worker_id=?
-        AND pool_name NOT IN (SELECT value FROM json_each(?))
-        AND json_array(pool_name,host_id) NOT IN (
-          SELECT json_array(json_extract(value,'$[0]'),json_extract(value,'$[1]'))
-          FROM json_each(?)
-        )
         AND json_array(pool_name,host_id,devices_json) NOT IN (
-          SELECT json_array(json_extract(value,'$.pool_name'),json_extract(value,'$.host_id'),json_extract(value,'$.devices_json'))
+          SELECT json_array(json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]'))
           FROM json_each(?)
-        )`).bind(reporter.zone, observeOnlyList, hostRuntimeList, JSON.stringify(filteredGroups)),
+        )`).bind(reporter.zone, JSON.stringify(keepGroups)),
       ...(filteredGroups.length ? [deviceUpsert(db, filteredGroups, previous.last_snapshot_id == null)] : []),
       db.prepare("UPDATE workers SET need_snapshot=0,updated_at=? WHERE worker_id=?").bind(context.now, reporter.zone),
     ]),

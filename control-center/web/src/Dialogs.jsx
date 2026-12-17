@@ -9,10 +9,13 @@ import {
   STAGE_TIMING_SPECS,
   cliCardHours,
   cliDurationMinutes,
+  cliEnvCount,
   cliMaxCards,
+  cliPoolDisplay,
   cliStatusLabel,
   cliTaskShape,
   formatAllocatedNodes,
+  formatCliExitCodes,
   formatStageDuration,
   validStageTiming,
 } from "./cli-tasks.js";
@@ -441,6 +444,34 @@ export function ConfigDialog({ target, action, operation, cases, nodes, config, 
   </Dialog>;
 }
 
+export function CopyCode({ value, className = "", title }) {
+  const [copied, setCopied] = useState(false);
+  if (!value) return "—";
+  return <span className="cli-copy-inline">
+    <code className={className || undefined} title={title}>{value}</code>
+    <button type="button" className="button small" onClick={async () => {
+      try {
+        await copyToClipboard(value);
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1600);
+      } catch {
+        // Clipboard unavailable; user can select manually.
+      }
+    }}><Copy size={13} />{copied ? "已复制" : "复制"}</button>
+  </span>;
+}
+
+export function CliCommandsPreview({ task, className = "", showNote = false }) {
+  const entries = Object.entries(task?.commands || {});
+  if (!entries.length) {
+    return showNote ? <p className="subtle cli-commands-note">执行命令与环境变量仅管理员登录后可见。</p> : null;
+  }
+  return <div className={`cli-commands-preview ${className}`.trim()} aria-label="执行命令">
+    <div className="subtle">执行命令（环境变量 {cliEnvCount(task.env)} 项）</div>
+    {entries.map(([rank, cmd]) => <pre key={rank} className="cli-command-line"><code>rank {rank}: {cmd}</code></pre>)}
+  </div>;
+}
+
 export function CliTaskTimelineDetail({
   id = "timeline-detail",
   taskId,
@@ -457,23 +488,21 @@ export function CliTaskTimelineDetail({
   go,
   locateCliTask,
 }) {
-  const [remote, setRemote] = useState({ id: null, data: null, notFound: false });
-  const [copiedField, setCopiedField] = useState(null);
+  const fetchKey = taskId ? `${access}:${taskId}` : null;
+  const [remote, setRemote] = useState({ key: null, data: null, done: false });
 
   useEffect(() => {
-    if (!live || !taskId) return undefined;
+    if (!live || !fetchKey) return undefined;
     let cancelled = false;
     getCliTaskDetail(access, taskId)
-      .then((data) => { if (!cancelled) setRemote({ id: taskId, data, notFound: false }); })
-      .catch((error) => {
-        if (!cancelled) setRemote({ id: taskId, data: null, notFound: error?.status === 404 });
-      });
+      .then((data) => { if (!cancelled) setRemote({ key: fetchKey, data, done: true }); })
+      .catch(() => { if (!cancelled) setRemote({ key: fetchKey, data: null, done: true }); });
     return () => { cancelled = true; };
-  }, [access, taskId, live]);
+  }, [access, taskId, fetchKey, live]);
 
-  const task = (remote.id === taskId && remote.data) ? remote.data : initialTask;
+  const task = (remote.key === fetchKey && remote.data) ? remote.data : initialTask;
   if (!task) {
-    if (remote.id === taskId && remote.notFound && target) {
+    if (target && (!live || (remote.key === fetchKey && remote.done))) {
       return <ResourceDetail id={id} target={target} blockStart={blockStart ?? block?.started_at}
         cases={cases} nodes={nodes} config={config} close={close} go={go} />;
     }
@@ -489,18 +518,7 @@ export function CliTaskTimelineDetail({
     </InlineDetail>;
   }
 
-  const copyValue = async (field, value) => {
-    try {
-      await copyToClipboard(value);
-      setCopiedField(field);
-      window.setTimeout(() => setCopiedField((current) => (current === field ? null : current)), 1600);
-    } catch {
-      // Clipboard unavailable; user can select manually.
-    }
-  };
-
-  const workerDisplay = task.worker ? task.worker[0].toUpperCase() + task.worker.slice(1) : "";
-  const poolDisplay = task.pool ? (workerDisplay ? `${workerDisplay} / ${task.pool}` : task.pool) : "—";
+  const poolDisplay = cliPoolDisplay(task);
   const maxCards = cliMaxCards(task);
   const elapsed = cliDurationMinutes(task);
   const cardHours = cliCardHours(task);
@@ -508,36 +526,22 @@ export function CliTaskTimelineDetail({
     elapsed != null ? `${elapsed} 分钟` : null,
     cardHours != null ? `${cardHours} 卡·时` : null,
   ].filter(Boolean);
-  const exitEntries = Object.entries(task.exit_codes || {});
-  const exitSummary = exitEntries.length
-    ? exitEntries.map(([rank, code]) => `rank ${rank}: ${code}`).join(" · ")
-    : "—";
   const stageRows = STAGE_TIMING_SPECS.map((spec) => {
     const value = validStageTiming(task, spec.key);
-    const warn = value != null && value > spec.slaMs;
-    return { ...spec, value, warn };
+    return { ...spec, value, warn: value != null && value > spec.slaMs };
   });
   const totalOverhead = stageRows.reduce((sum, item) => sum + (item.value ?? 0), 0);
-  const commandEntries = Object.entries(task.commands || {});
-  const envCount = Object.keys(task.env?.global || {}).length
-    + Object.values(task.env?.nodes || {}).reduce((sum, map) => sum + Object.keys(map || {}).length, 0);
-  const statusBadge = <><Tag tone="blue">CLI</Tag><Status value={cliStatusLabel(task.status)} /></>;
-  const action = locateCliTask
-    ? <button className="button" onClick={() => { close(); locateCliTask(task.task_id); }}>在任务队列中查看 <ArrowRight size={16} /></button>
-    : <button className="button" onClick={() => { close(); go("queue"); }}>查看任务队列 <ArrowRight size={16} /></button>;
+  const action = <button className="button" onClick={() => { close(); locateCliTask ? locateCliTask(task.task_id) : go("queue"); }}>
+    {locateCliTask ? "在任务队列中查看" : "查看任务队列"} <ArrowRight size={16} />
+  </button>;
 
   return <InlineDetail id={id} title={task.task_name || task.task_id}
     subtitle={`CLI 任务 · ${task.task_id} · ${poolDisplay}`}
-    status={statusBadge} close={close} action={action}>
+    status={<><Tag tone="blue">CLI</Tag><Status value={cliStatusLabel(task.status)} /></>} close={close} action={action}>
     <TaskDetailColumn title="任务信息">
       <Details entries={[
         ["任务名", task.task_name || "—"],
-        ["任务 ID", <span key="tid" className="cli-copy-inline">
-          <code>{task.task_id}</code>
-          <button type="button" className="button small" onClick={() => copyValue("task_id", task.task_id)}>
-            <Copy size={13} />{copiedField === "task_id" ? "已复制" : "复制"}
-          </button>
-        </span>],
+        ["任务 ID", <CopyCode key="tid" value={task.task_id} />],
         ["提交用户", <span key="user" className="mono">{task.user_id || "—"}</span>],
         ["版本 ID", <code key="ver">{task.version_id || "—"}</code>],
         ["代码仓", <span key="repo" className="mono">{task.gitea_repo || "—"}</span>],
@@ -555,15 +559,8 @@ export function CliTaskTimelineDetail({
         ...(block ? [["当前探测占用", <span key="occ" className="mono">{formatOccupantsTooltip(block.occupants) || target?.label || "—"}</span>]] : []),
         ["超时上限", <span key="to" className="mono">{task.timeout_minute != null ? `${task.timeout_minute} 分钟` : "—"}</span>],
         ["资源组", <span key="ag" className="mono">{task.assets_group || "—"}</span>],
-        ["退出码", <span key="ec" className="mono">{exitSummary}</span>],
-        ["产物目录", task.result_dir
-          ? <span key="dir" className="cli-copy-inline">
-              <code className="cli-result-dir" title={task.result_dir}>{task.result_dir}</code>
-              <button type="button" className="button small" onClick={() => copyValue("result_dir", task.result_dir)}>
-                <Copy size={13} />{copiedField === "result_dir" ? "已复制" : "复制"}
-              </button>
-            </span>
-          : "—"],
+        ["退出码", <span key="ec" className="mono">{formatCliExitCodes(task.exit_codes)}</span>],
+        ["产物目录", <CopyCode key="dir" value={task.result_dir} className="cli-result-dir" title={task.result_dir || undefined} />],
       ]} />
     </TaskDetailColumn>
     <TaskDetailColumn title="时间与阶段耗时（北京时间）">
@@ -577,17 +574,14 @@ export function CliTaskTimelineDetail({
           `阶段 ${spec.short}（${spec.label}）`,
           spec.value != null
             ? <span key={spec.key} className={`mono ${spec.warn ? "stage-metric-warn" : ""}`}>
-                {formatStageDuration(spec.value)}{spec.warn ? `（超 SLA）` : ""}
+                {formatStageDuration(spec.value)}{spec.warn ? "（超 SLA）" : ""}
               </span>
             : "—",
         ]),
         ...(totalOverhead > 0 ? [["四阶段累计开销", <span key="ov" className="mono">{formatStageDuration(totalOverhead)}</span>]] : []),
       ]} />
     </TaskDetailColumn>
-    {commandEntries.length > 0 && <section className="inline-cards cli-commands-preview" aria-label="执行命令">
-      <div className="subtle">执行命令（环境变量 {envCount} 项）</div>
-      {commandEntries.map(([rank, cmd]) => <pre key={rank} className="cli-command-line"><code>rank {rank}: {cmd}</code></pre>)}
-    </section>}
+    <CliCommandsPreview task={task} className="inline-cards" />
   </InlineDetail>;
 }
 

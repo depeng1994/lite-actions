@@ -246,4 +246,12 @@ test("clicking a CLI task occupancy bar on #/pools expands rich CLI task details
   await detail.getByRole("button", { name: /在任务队列中查看/ }).click();
   await expect(page).toHaveURL(/#\/queue$/);
   await expect(page.locator(".cli-expanded-panel")).toContainText("ver-8e9d-16p");
+
+  // Re-open on #/pools and log out: private-pool CLI detail must disappear immediately with no leaked host/commands.
+  await page.goto("/#/pools");
+  await page.locator(".occupancy-history").filter({ hasText: `x00806611 · la-${cliTaskId}-n0 (8卡)` }).click();
+  await expect(page.locator("#timeline-detail")).toContainText("torchrun --nnodes=2 train.py");
+  await page.getByRole("button", { name: "退出登录" }).click();
+  await expect(page.locator("#timeline-detail")).toHaveCount(0);
+  await expect(page.locator("body")).not.toContainText("torchrun --nnodes=2 train.py");
 });

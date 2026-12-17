@@ -10,7 +10,7 @@ import type {
   WorkerId,
 } from "../types/api";
 import {auditStatement} from "./audit";
-import {loadLatestPools} from "./deviceState";
+import {isPoolVisible, loadLatestPools, type Pools} from "./deviceState";
 import {
   array, ASSETS_GROUP, CLI_GIT_REF, CLI_IMAGE_REF, CLI_TASK_STATUSES, CLI_USER_ID, CLI_VERSION_ID,
   IMAGE_DIGEST, integer, invalid, member, nullableInt, nullableString, object, POOL,
@@ -296,8 +296,7 @@ async function loadUserRunningCounts(db: SqlStore): Promise<Map<string, number>>
   return new Map(results.map(row => [row.user_id, Number(row.count)]));
 }
 
-async function loadPoolOwners(db: SqlStore): Promise<Map<string, WorkerId>> {
-  const pools = await loadLatestPools(db);
+function poolOwnersFrom(pools: Pools): Map<string, WorkerId> {
   const owners = new Map<string, WorkerId>();
   for (const [poolName, pool] of Object.entries(pools)) {
     if (pool && (pool.owner === "blue" || pool.owner === "yellow")) {
@@ -305,6 +304,10 @@ async function loadPoolOwners(db: SqlStore): Promise<Map<string, WorkerId>> {
     }
   }
   return owners;
+}
+
+async function loadPoolOwners(db: SqlStore): Promise<Map<string, WorkerId>> {
+  return poolOwnersFrom(await loadLatestPools(db));
 }
 
 function assertWorkerPoolOwnership(context: Context, pool: string, poolOwners: Map<string, WorkerId>): void {
@@ -368,11 +371,12 @@ async function formatSingleTask(
   row: CliTaskRow,
   context: Context,
   options: {publicView?: boolean} = {},
+  preloadedOwners?: Map<string, WorkerId>,
 ): Promise<CliTaskView> {
   const [queuePositions, userRunningCounts, poolOwners] = await Promise.all([
     loadQueuePositions(db, row.pool),
     loadUserRunningCounts(db),
-    loadPoolOwners(db),
+    preloadedOwners ? Promise.resolve(preloadedOwners) : loadPoolOwners(db),
   ]);
   return formatTaskRow(row, queuePositions, userRunningCounts, poolOwners, context, options);
 }
@@ -484,10 +488,23 @@ export async function listCliTasks(context: Context, options: {publicView?: bool
   }
 
   const db = context.env.DB;
-  const poolOwners = await loadPoolOwners(db);
+  const pools = await loadLatestPools(db);
+  const poolOwners = poolOwnersFrom(pools);
 
   const clauses: string[] = [];
   const binds: unknown[] = [];
+  if (options.publicView) {
+    const hiddenPools = Object.entries(pools)
+      .filter(([, pool]) => !isPoolVisible(pool, context.principal))
+      .map(([name]) => name);
+    if (poolParam && hiddenPools.includes(poolParam)) {
+      return {tasks: [], now: context.now};
+    }
+    if (hiddenPools.length) {
+      clauses.push(`pool NOT IN (${hiddenPools.map(() => "?").join(",")})`);
+      binds.push(...hiddenPools);
+    }
+  }
   if (context.workerId) {
     const ownedPools = [...poolOwners.entries()]
       .filter(([, owner]) => owner === context.workerId)
@@ -528,13 +545,20 @@ export async function listCliTasks(context: Context, options: {publicView?: bool
 export async function getCliTask(context: Context, taskId: string, options: {publicView?: boolean} = {}) {
   const id = string(taskId, "task_id", 128, RUN_ID);
   const db = context.env.DB;
-  const [row, poolOwners] = await Promise.all([
+  const [row, pools] = await Promise.all([
     db.prepare("SELECT * FROM cli_tasks WHERE task_id=?").bind(id).first<CliTaskRow>(),
-    loadPoolOwners(db),
+    loadLatestPools(db),
   ]);
   if (!row) throw new HttpError(404, "TASK_NOT_FOUND");
+  if (options.publicView) {
+    const poolCfg = Object.hasOwn(pools, row.pool) ? pools[row.pool] : undefined;
+    if (poolCfg && !isPoolVisible(poolCfg, context.principal)) {
+      throw new HttpError(404, "TASK_NOT_FOUND");
+    }
+  }
+  const poolOwners = poolOwnersFrom(pools);
   assertWorkerPoolOwnership(context, row.pool, poolOwners);
-  return formatSingleTask(db, row, context, options);
+  return formatSingleTask(db, row, context, options, poolOwners);
 }
 
 export async function cancelCliTask(context: Context, taskId: string) {
