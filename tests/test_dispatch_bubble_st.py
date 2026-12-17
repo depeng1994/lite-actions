@@ -694,6 +694,294 @@ class DispatchBubbleST(unittest.TestCase):
         finally:
             ssh_runner._PREWARM_UNSUPPORTED_HOSTS.discard(host_alias)
 
+    def test_st7_legacy_bloat_migration_dedup_rollback_and_fast_handoff(self):
+        """2000-record bloated legacy JSON auto-migrates to compact SQLite WAL with <1s handoff & safe rollback."""
+        import json
+
+        from ci_core.job_state import _META
+
+        worker_root = self.root / "blue_migrate"
+        write_workspace(worker_root)
+        state_dir = worker_root / "state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        pools_snap = json.loads((worker_root / "config/pools.json").read_text())
+        fat_repo = {
+            "full_name": "cann-framework/torchtitan-npu",
+            "html_url": "https://example.invalid/repo",
+            "padding": "x" * 2500,
+        }
+        legacy_doc: dict = {
+            _META: {
+                "phase": "REPORTED",
+                "next_sequence": 2005,
+                "workflow_order": ["github:cann-framework/torchtitan-npu:99999:1"],
+            }
+        }
+        for i in range(2000):
+            key = f"cann-framework/torchtitan-npu:{1000 + i}:1:case_000_hist"
+            legacy_doc[key] = {
+                "admission_seq": i + 1,
+                "phase": "REPORTED",
+                "published_at": 1700000000.0 + i,
+                "digest": f"dig-{i}",
+                "defaults": {"worker": "blue", "target_pool": "pool_blue"},
+                "item": {
+                    "case_id": "case_000_hist",
+                    "test_id": "hist",
+                    "worker": "blue",
+                    "target_pool": "pool_blue",
+                    "kind": "train",
+                    "order": 0,
+                },
+                "run": {
+                    "_ci_provider": "github",
+                    "_ci_repo": "cann-framework/torchtitan-npu",
+                    "id": 1000 + i,
+                    "run_attempt": 1,
+                    "head_sha": "a" * 40,
+                    "path": ".github/workflows/ci.yml",
+                    "actor": {"login": "alice", "avatar_url": "u" * 300},
+                    "repository": fat_repo,
+                    "head_repository": fat_repo,
+                    "head_commit": {"message": "m" * 600},
+                },
+                "runtime": {"pools_snapshot": pools_snap, "lease_id": f"l-{i}"},
+                "report": {"status": "PASS", "exit_code": 0},
+            }
+        legacy_path = state_dir / "unified-jobs.json"
+        legacy_bytes = json.dumps(legacy_doc, indent=2).encode("utf-8")
+        legacy_path.write_bytes(legacy_bytes)
+
+        service = Service(
+            [
+                definition("fast_one", kind="train"),
+                definition("fast_two", kind="train"),
+            ],
+            self.root,
+        )
+        router = Router(worker_root, "blue", service, "reporter")
+        self.routers.append(router)
+        pool = router.pools["pool_blue"]
+        pool["nodes"] = pool["nodes"][:1]
+        pool["nodes"][0]["allocation_groups"] = pool["nodes"][0]["allocation_groups"][
+            :1
+        ]
+
+        # 1. Auto-migration shrunk DB drastically while keeping original JSON untouched.
+        self.assertTrue(router.state.path.exists())
+        self.assertEqual(legacy_path.read_bytes(), legacy_bytes)
+        self.assertLess(router.state.path.stat().st_size, len(legacy_bytes) * 0.25)
+
+        # 2. Historical REPORTED record stripped bloat/runtime, yet still deduplicates & rejects conflicts.
+        sample_key = "cann-framework/torchtitan-npu:1000:1:case_000_hist"
+        migrated = router.state.get(sample_key)
+        self.assertNotIn("runtime", migrated)
+        self.assertNotIn("repository", migrated["run"])
+        self.assertEqual(migrated["run"]["actor"], {"login": "alice"})
+        self.assertEqual(router.state.admit([(sample_key, legacy_doc[sample_key])]), [])
+        conflict = {**legacy_doc[sample_key], "digest": "tampered-digest"}
+        with self.assertRaises(ValueError):
+            router.state.admit([(sample_key, conflict)])
+
+        # 3. Hammer control_view() concurrently while executing 2 sequential tasks -> handoff < 1.0s.
+        stop_view = threading.Event()
+        view_errors: list[BaseException] = []
+
+        def hammer_control_view():
+            while not stop_view.is_set():
+                try:
+                    router.control_view()
+                except BaseException as exc:
+                    view_errors.append(exc)
+                    return
+
+        view_thread = threading.Thread(target=hammer_control_view, daemon=True)
+        view_thread.start()
+        marks: dict[str, float] = {}
+
+        def fake_execute(case, run, **_kw):
+            tid = run["_ci_test_id"]
+            marks[f"start:{tid}"] = time.monotonic()
+            if tid == "fast_one":
+                time.sleep(0.05)
+            out = completed_execution(worker_root, case, run)
+            marks[f"end:{tid}"] = time.monotonic()
+            return out
+
+        try:
+            with (
+                service.connected(),
+                patch("ci_core.router.prewarm_archive_cache", return_value=True),
+                patch("ci_core.router.execute", side_effect=fake_execute),
+            ):
+                router.receive([service.runs[20]])
+                pump_ready(router)
+                self._drain_until(
+                    router,
+                    lambda: (
+                        len(service.results()) == 2 and not router.has_active_work()
+                    ),
+                )
+        finally:
+            stop_view.set()
+            view_thread.join(timeout=5)
+
+        self.assertEqual(view_errors, [])
+        self.assertLess(marks["start:fast_two"] - marks["end:fast_one"], 1.0)
+
+        # 4. Rollback export produces valid legacy JSON, and re-upgrade after a
+        #    rollback write automatically re-migrates without split-brain.
+        exported_path = router.state.export_legacy_json(legacy_path)
+        exported = json.loads(exported_path.read_text(encoding="utf-8"))
+        self.assertIn(_META, exported)
+        self.assertGreaterEqual(exported[_META]["next_sequence"], 2007)
+        self.assertIn(sample_key, exported)
+
+        rollback_key = "cann-framework/torchtitan-npu:88888:1:case_000_rollback"
+        exported[rollback_key] = {
+            **exported[sample_key],
+            "admission_seq": exported[_META]["next_sequence"],
+            "run": {**exported[sample_key]["run"], "id": 88888},
+        }
+        exported[_META]["next_sequence"] += 1
+        legacy_path.write_text(json.dumps(exported), encoding="utf-8")
+        future_ns = time.time_ns() + 2_000_000_000
+        os.utime(legacy_path, ns=(future_ns, future_ns))
+        from ci_core.job_state import JobState
+
+        with patch.dict(os.environ, {"LITE_ACTIONS_STATE_DIR": str(state_dir)}):
+            reupgraded = JobState(worker_root)
+            self.assertIsNotNone(reupgraded.get(rollback_key))
+            reupgraded.close()
+
+    def test_st8_slow_external_poll_does_not_block_card_handoff(self):
+        """A 2.5s stalled running_workflows() poll must not delay task-1 -> task-2 handoff (<1.0s)."""
+        service = Service(
+            [definition("p1_one", kind="train"), definition("p1_two", kind="train")],
+            self.root,
+        )
+        # Pre-admit both tasks so the daemon starts with queued work and runs
+        # poll_external() asynchronously in poll_pool without blocking pump().
+        seed_router = Router(self.root, "blue", service, "reporter")
+        with service.connected():
+            seed_router.receive([service.runs[20]])
+        seed_router.close()
+
+        marks: dict[str, float] = {}
+        order: list[str] = []
+        poll_entered = threading.Event()
+        first_started = threading.Event()
+        release_first = threading.Event()
+        second_started = threading.Event()
+
+        def slow_running():
+            poll_entered.set()
+            time.sleep(2.5)
+            return []
+
+        def fake_execute(case, run, **_kw):
+            tid = run["_ci_test_id"]
+            order.append(tid)
+            idx = len(order)
+            marks[f"start:{idx}"] = time.monotonic()
+            if idx == 1:
+                first_started.set()
+                release_first.wait(timeout=10)
+            elif idx == 2:
+                second_started.set()
+            out = completed_execution(self.root, case, run)
+            marks[f"end:{idx}"] = time.monotonic()
+            return out
+
+        def single_node_router(*_args, **_kwargs):
+            router = Router(self.root, "blue", service, "reporter")
+            pool = router.pools["pool_blue"]
+            pool["nodes"] = pool["nodes"][:1]
+            pool["nodes"][0]["allocation_groups"] = pool["nodes"][0][
+                "allocation_groups"
+            ][:1]
+            self.routers.append(router)
+            return router
+
+        stop_loop = threading.Event()
+        errors: list[BaseException] = []
+
+        class StoppableEvent(threading.Event):
+            def wait(self, timeout=None):
+                if stop_loop.is_set():
+                    raise KeyboardInterrupt
+                return super().wait(min(timeout, 0.1) if timeout is not None else 0.1)
+
+        def run_main():
+            try:
+                with (
+                    service.connected(),
+                    patch.object(
+                        service, "running_workflows", side_effect=slow_running
+                    ),
+                    patch("ci_core.router.prewarm_archive_cache", return_value=True),
+                    patch("ci_core.router.execute", side_effect=fake_execute),
+                    patch.dict(
+                        os.environ,
+                        {
+                            "LITE_ACTIONS_POLL_SECONDS": "60",
+                            "LITE_ACTIONS_AGENT_LOCK": str(self.root / "agent.lock"),
+                            "LITE_ACTIONS_RESULT_AUTHOR": "reporter",
+                        },
+                    ),
+                    patch.object(
+                        sys, "argv", ["unified_router.py", "--worker-id", "blue"]
+                    ),
+                    patch.object(signal, "signal"),
+                    patch.object(os, "umask"),
+                    patch("unified_router.threading.Event", StoppableEvent),
+                    patch.multiple(
+                        unified_router,
+                        polled_repositories=lambda _w: (service.repo,),
+                        deployment=lambda _w: (
+                            "blue",
+                            {
+                                "state_dir": str(self.root / "state"),
+                                "case_environments": {},
+                                "address": "192.0.2.10",
+                            },
+                        ),
+                        load_active_pools=lambda *a, **kw: None,
+                        authorization=lambda: "fixture-token",
+                        GitHubClient=lambda *a, **kw: service,
+                        Router=single_node_router,
+                    ),
+                ):
+                    unified_router.main()
+            except KeyboardInterrupt:
+                pass
+            except BaseException as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=run_main, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(
+                poll_entered.wait(timeout=5.0),
+                "background poll never entered slow_running()",
+            )
+            self.assertTrue(
+                first_started.wait(timeout=5.0),
+                "first task did not launch while slow poll was active",
+            )
+            release_first.set()
+            self.assertTrue(
+                second_started.wait(timeout=5.0),
+                "second task was blocked by slow external poll",
+            )
+            handoff = marks["start:2"] - marks["end:1"]
+            self.assertLess(handoff, 1.0)
+        finally:
+            stop_loop.set()
+            release_first.set()
+            t.join(timeout=10)
+        self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

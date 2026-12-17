@@ -234,6 +234,5 @@ class MoveUpTests(unittest.TestCase):
             for key in ("w2-1", "w2-2"):
                 state.update(key, phase="REPORTED")
             state.update("w1-1", phase="QUEUED")
-            raw = state._read_raw()
-            wf_order = raw["__lite_actions_metadata__"]["workflow_order"]
+            wf_order = state.read_meta()["workflow_order"]
             self.assertNotIn("github:depeng1994/lite-actions:w2:1", wf_order)

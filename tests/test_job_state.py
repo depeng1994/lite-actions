@@ -1,7 +1,6 @@
 """Durable admission must be idempotent and bind each case to one plan."""
 
 import copy
-import json
 import os
 import tempfile
 import unittest
@@ -47,9 +46,11 @@ class AdmissionTests(unittest.TestCase):
 
             # A rollback may leave records without queue metadata; a later
             # upgrade must continue after the largest already assigned order.
-            persisted = json.loads(state.path.read_text())
-            del persisted["__lite_actions_metadata__"]
-            state.path.write_text(json.dumps(persisted))
+            import sqlite3
+
+            with sqlite3.connect(str(state.path)) as conn:
+                conn.execute("DELETE FROM state_meta WHERE key = 'next_sequence'")
+                conn.commit()
             other = copy.deepcopy(record)
             other["run"]["id"] = "run-2"
             self.assertEqual(state.admit([("second", other)]), ["second"])

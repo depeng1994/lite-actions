@@ -349,15 +349,16 @@ class Router:
             self._supervisor_active = True
             if deployment_config is not None:
                 self.supervisor.recover()
+        active_at_start = self.state.read_active()
         if any(
             r.get("protocol", 3) != 3 and r.get("phase") != "REPORTED"
-            for r in self.state.read().values()
+            for r in active_at_start.values()
         ):
             raise ValueError("legacy nonterminal state requires prior reconciliation")
         if any(
             r.get("run", {}).get("_ci_catalog")
             and r.get("phase") not in {"REPORTED", "PENDING_REPORT"}
-            for r in self.state.read().values()
+            for r in active_at_start.values()
         ):
             raise ValueError(
                 "retired JSON pilot has unfinished tasks; drain before upgrade"
@@ -375,6 +376,12 @@ class Router:
         self._prep_retry_at = {}
         self._post_futures = {}
         self._post_lock = threading.Lock()
+        self._active_lock = threading.Lock()
+        self._prep_lock = threading.Lock()
+        self._cancel_lock = threading.Lock()
+        self._pending_cancels = {}
+        self._closing = threading.Event()
+        self._flush_lock = threading.Lock()
         self._progress_locks_guard = threading.Lock()
         self._progress_locks = {}
         self._prewarm_lock = threading.Lock()
@@ -383,13 +390,11 @@ class Router:
         self._image_resolver = OffCardImageResolver()
         self.unavailable_runs = set()
         clear = [
-            key
-            for key, record in self.state.read().items()
-            if record.get("quarantined")
+            key for key, record in active_at_start.items() if record.get("quarantined")
         ]
         if clear:
             self.state.update_many(clear, quarantined=False)
-        records = self.state.read()
+        records = self.state.read_active() if clear else active_at_start
         lease_cleanup: dict[str, bool] = {}
         if self._coordinator_active:
 
@@ -483,7 +488,7 @@ class Router:
 
         with self.config_lock:
             pools, revision = self.pools, self.pools_revision
-        records = self.state.read()
+        records = self.state.read_for_control()
         probe, probe_time, sampled_pools = (
             self.idle_probe.sample if self.idle_probe else ({}, None, None)
         )
@@ -623,7 +628,7 @@ class Router:
 
     def next_wake_delay(self):
         now = time.time()
-        records = self.state.read()
+        records = self.state.read_active(include_quarantined=False)
         deadlines = []
         has_queued = False
         for r in records.values():
@@ -718,7 +723,7 @@ class Router:
             self.draining = affected_resources(removed)
             if getattr(self, "_coordinator_active", False) is True and self.draining:
                 self.coordinator.set_drain_state(self.zone, self.draining)
-            records = self.state.read()
+            records = self.state.read_active()
             for record in records.values():
                 resources = set(resource_keys(record.get("allocation") or []))
                 if resources.intersection(self.draining) and record.get(
@@ -784,7 +789,7 @@ class Router:
             self.draining = set()
             if getattr(self, "_coordinator_active", False) is True:
                 self.coordinator.clear_drain_state(self.zone)
-        current = self.state.read()
+        current = self.state.read_active(phases={"QUEUED"}, include_quarantined=False)
         cancel_reason = (
             "Resource draining by cluster configuration"
             if payload.get("drain_action") == "DRAIN"
@@ -837,7 +842,7 @@ class Router:
     def _deliver_progress(self, key, phase, *, async_delivery=False):
         lock = self._progress_key_lock(key)
         with lock if lock is not None else ExitStack():
-            r = self.state.read().get(key)
+            r = self.state.get(key)
             if not r or r.get("last_sent_phase") == phase:
                 return
             if async_delivery and r.get("phase") != phase:
@@ -879,7 +884,7 @@ class Router:
                         phase,
                         r.get("progress_id"),
                     )
-                latest = self.state.read().get(key)
+                latest = self.state.get(key)
                 if not latest:
                     return
                 updates = {}
@@ -898,8 +903,7 @@ class Router:
                 logging.warning("progress pending for %s", key)
 
     def transition(self, key, phase, **fields):
-        self.state.update(key, phase=phase, **fields)
-        r = self.state.read()[key]
+        r = self.state.update(key, phase=phase, **fields)
         is_cli = r["run"].get("_ci_provider") == CLI_PROVIDER
         if Router._zone_name(self) == "yellow" and not is_cli:
             if phase == "QUEUED":
@@ -997,14 +1001,17 @@ class Router:
                     )
                     self.state.update(
                         key,
-                        ack_retry_at=max(self.state.read()[key]["ack_retry_at"], until),
+                        ack_retry_at=max(self.state.get(key)["ack_retry_at"], until),
                     )
                 except (ValueError, TypeError, OverflowError):
                     pass
             logging.warning("ACK not confirmed for %s (%s)", key, type(exc).__name__)
 
     def receive(self, runs):
+        closing = getattr(self, "_closing", None)
         for run in sorted(runs, key=lambda r: (r.get("created_at", ""), str(r["id"]))):
+            if isinstance(closing, threading.Event) and closing.is_set():
+                return
             try:
                 self._receive_one(run)
             except Exception as exc:
@@ -1060,19 +1067,11 @@ class Router:
         raw_prio = (run.get("_ci_task") or {}).get("queue_priority")
         if type(raw_prio) is not int:
             return
-        task_id = str(run["id"])
-        for key, record in self.state.read().items():
-            if (
-                record.get("phase") == "QUEUED"
-                and record.get("run", {}).get("_ci_provider") == CLI_PROVIDER
-                and str(record.get("run", {}).get("id")) == task_id
-                and record.get("queue_rank") != raw_prio
-            ):
-                self.state.update(key, queue_rank=raw_prio)
+        self.state.update_cli_priority(str(run["id"]), raw_prio)
 
     def _admit_plan(self, run, plan, *, generic_source=None):
         owned = [c for c in plan["cases"] if c["worker"] == self.worker]
-        if not owned or all(task_key(run, c) in self.state.read() for c in owned):
+        if not owned or self.state.has_all([task_key(run, c) for c in owned]):
             return
         if generic_source is not None:
             from ci_core.github_source import read_source
@@ -1134,6 +1133,7 @@ class Router:
             self.client_for(run).validate_current(run)
         for key in self.state.admit(entries):
             self.transition(key, "QUEUED")
+            self._notify_wake()
 
     def _receive_one(self, run):
         rule = self.probe_rule(run)
@@ -1159,7 +1159,7 @@ class Router:
         primary_pending = True
         if cached is not None:
             owned = [c for c in cached["cases"] if c["worker"] == self.worker]
-            if not owned or all(task_key(run, c) in self.state.read() for c in owned):
+            if not owned or self.state.has_all([task_key(run, c) for c in owned]):
                 primary_pending = False
 
         if run.get("_ci_provider") == CLI_PROVIDER:
@@ -1299,7 +1299,7 @@ class Router:
         )
         pool = target_pools[case["pool"]]
         coord_active = getattr(self, "_coordinator_active", False) is True
-        records = self.state.read()
+        records = self.state.read_active()
         blocked = set()
         for r in records.values():
             if self.quarantine_enabled and r.get("quarantined"):
@@ -1467,17 +1467,23 @@ class Router:
         cli_result=None,
         finished_at=None,
     ):
-        if hasattr(self, "_prep_results"):
-            self._prep_results.pop(key, None)
-        if hasattr(self, "_prep_retry_at"):
-            self._prep_retry_at.pop(key, None)
+        prep_lock = getattr(self, "_prep_lock", None)
+        with prep_lock if prep_lock is not None else ExitStack():
+            if hasattr(self, "_prep_results"):
+                self._prep_results.pop(key, None)
+            if hasattr(self, "_prep_retry_at"):
+                self._prep_retry_at.pop(key, None)
         guard = getattr(self, "_progress_locks_guard", None)
         if guard is not None:
             with guard:
                 self._progress_locks.pop(key, None)
         if getattr(self, "_coordinator_active", False) is True:
             self.coordinator.clear_production_waiter(key)
-        r = self.state.read()[key]
+        r = (
+            self.state.get(key)
+            if hasattr(self.state, "get")
+            else self.state.read()[key]
+        )
         final_allocation = allocation if allocation is not None else r.get("allocation")
         pool_name = r["item"].get("target_pool")
         assets_group = summarize_allocation_assets_group(
@@ -1832,10 +1838,11 @@ class Router:
             if not fut.done():
                 continue
             self._prep_futures.pop(key, None)
-            current = self.state.read().get(key)
+            current = self.state.get(key)
             if not current or current.get("phase") != "QUEUED":
-                self._prep_results.pop(key, None)
-                self._prep_retry_at.pop(key, None)
+                with self._prep_lock:
+                    self._prep_results.pop(key, None)
+                    self._prep_retry_at.pop(key, None)
                 continue
             try:
                 res = fut.result()
@@ -1849,7 +1856,8 @@ class Router:
                 continue
             except urllib.error.HTTPError as exc:
                 if exc.code == 429 or exc.code >= 500:
-                    self._prep_retry_at[key] = time.time() + 15
+                    with self._prep_lock:
+                        self._prep_retry_at[key] = time.time() + 15
                     continue
                 self.finish(
                     key,
@@ -1860,14 +1868,16 @@ class Router:
                 )
                 continue
             except (urllib.error.URLError, OSError):
-                self._prep_retry_at[key] = time.time() + 15
+                with self._prep_lock:
+                    self._prep_retry_at[key] = time.time() + 15
                 continue
             except Exception as exc:
                 if (
                     isinstance(exc, RuntimeError)
                     and "temporarily unavailable" in str(exc).lower()
                 ):
-                    self._prep_retry_at[key] = time.time() + 15
+                    with self._prep_lock:
+                        self._prep_retry_at[key] = time.time() + 15
                     continue
                 if not isinstance(exc, RuntimeError):
                     logging.exception("off-card preparation failed %s", key)
@@ -1879,8 +1889,9 @@ class Router:
                     True,
                 )
                 continue
-            self._prep_results[key] = res
-            self._prep_retry_at.pop(key, None)
+            with self._prep_lock:
+                self._prep_results[key] = res
+                self._prep_retry_at.pop(key, None)
             if current.get("ready_at") is None:
                 now = time.time()
                 self.state.update(key, ready_at=now, queued_at=now)
@@ -1931,7 +1942,7 @@ class Router:
 
     def _apply_cli_dispatch_timeout(self, key, case, run):
         requested_min = max(1, int(case["execution_timeout_seconds"]) // 60)
-        cc_timeout = self.state.read().get(key, {}).get("cli_effective_timeout_minute")
+        cc_timeout = (self.state.get(key) or {}).get("cli_effective_timeout_minute")
         if type(cc_timeout) is int and 1 <= cc_timeout <= CLI_MAX_TIMEOUT_MINUTES:
             effective_min = min(requested_min, cc_timeout)
         else:
@@ -1958,7 +1969,7 @@ class Router:
         return updated
 
     def work(self, key, case, lease, cancel, preflight):
-        r = self.state.read()[key]
+        r = self.state.get(key)
         item = r["item"]
         run = r["run"]
         launched = False
@@ -2233,14 +2244,16 @@ class Router:
             return self.work(*args)
 
     def _complete_active(self):
-        for key, (future, event, runid) in list(self.active.items()):
+        with self._active_lock:
+            items = list(self.active.items())
+        for key, (future, event, runid) in items:
             if future.done():
                 retry = future.result()
                 if retry:
                     if event.is_set():
                         self.finish(key, "CANCELLED", 130, ["Cancelled before launch"])
                     else:
-                        current = self.state.read()[key]
+                        current = self.state.get(key)
                         self.state.update(
                             key,
                             phase="QUEUED",
@@ -2255,7 +2268,8 @@ class Router:
                             ]
                             + [retry],
                         )
-                del self.active[key]
+                with self._active_lock:
+                    self.active.pop(key, None)
                 self.preflight.pop(key, None)
 
     def _build_runtime_case(self, item, record):
@@ -2264,15 +2278,35 @@ class Router:
             case["plan_image"] = record["plan_image"]
         return case
 
+    def _apply_pending_cancels(self):
+        if not isinstance(getattr(self, "_pending_cancels", None), dict):
+            return
+        with self._cancel_lock:
+            pending_cancels = list(self._pending_cancels.items())
+            self._pending_cancels.clear()
+        for key, reason in pending_cancels:
+            with self._active_lock:
+                entry = self.active.get(key)
+            if entry is not None:
+                entry[1].set()
+                continue
+            current = self.state.get(key)
+            if current and current.get("phase") == "QUEUED":
+                self.finish(key, "CANCELLED", 130, [reason])
+
     def pump(self):
         self._complete_active()
         self._reap_preparations()
         self._reap_post_tasks()
-        records = self.state.read()
+        self._apply_pending_cancels()
+        records = self.state.read_active()
         blocked_pools = set()
         # Before launch, a leased Smoke can still return to the head of its pool.
         for key in self.active:
-            item = records[key]["item"]
+            rec = records.get(key)
+            if rec is None:
+                continue
+            item = rec["item"]
             if (
                 item["kind"] == "npu_smoke"
                 and item["target_pool"]
@@ -2285,12 +2319,13 @@ class Router:
             for k, r in records.items()
             if r.get("phase") in {"QUEUED", "RESERVED", "STAGING", "RUNNING"}
         }
-        for stale_key in list(self._prep_results):
-            if stale_key not in active_or_queued:
-                self._prep_results.pop(stale_key, None)
-        for stale_key in list(self._prep_retry_at):
-            if stale_key not in active_or_queued:
-                self._prep_retry_at.pop(stale_key, None)
+        with self._prep_lock:
+            for stale_key in list(self._prep_results):
+                if stale_key not in active_or_queued:
+                    self._prep_results.pop(stale_key, None)
+            for stale_key in list(self._prep_retry_at):
+                if stale_key not in active_or_queued:
+                    self._prep_retry_at.pop(stale_key, None)
         for key, r in queued:
             item = r["item"]
             pool = item["target_pool"]
@@ -2326,9 +2361,11 @@ class Router:
                     if pool and is_smoke and r.get("ready_at") is not None:
                         blocked_pools.add(queue)
                     continue
-                if self._prep_retry_at.get(key, 0) > time.time():
+                with self._prep_lock:
+                    retry_until = self._prep_retry_at.get(key, 0)
+                    prep = self._prep_results.get(key)
+                if retry_until > time.time():
                     continue
-                prep = self._prep_results.get(key)
                 if prep is None:
                     try:
                         prep_case = self._build_runtime_case(item, r)
@@ -2360,6 +2397,7 @@ class Router:
                 (records[k]["item"]["kind"] in {"worker_probe", *LIFECYCLE_KINDS})
                 == light
                 for k in self.active
+                if k in records
             )
             if count >= (1 if light else 4):
                 if pool:
@@ -2431,7 +2469,8 @@ class Router:
                 future = (self.light if light else self.training).submit(
                     self._run_after_handoff, handoff, key, case, lease, event, preflight
                 )
-                self.active[key] = (future, event, r["run"]["id"])
+                with self._active_lock:
+                    self.active[key] = (future, event, r["run"]["id"])
                 self.preflight[key] = preflight
                 future.add_done_callback(lambda _: self._notify_wake())
                 handoff.set_result(True)
@@ -2440,7 +2479,8 @@ class Router:
             except BaseException as exc:
                 if handoff.done():
                     raise
-                self.active.pop(key, None)
+                with self._active_lock:
+                    self.active.pop(key, None)
                 self.preflight.pop(key, None)
                 handoff.set_result(False)
                 clean = True
@@ -2466,6 +2506,12 @@ class Router:
                     clean,
                 )
 
+    def has_pending_reports(self):
+        return self.state.has_pending_reports()
+
+    def has_queued_work(self):
+        return self.state.has_queued()
+
     def flush(self):
         import random
         from email.utils import parsedate_to_datetime
@@ -2473,84 +2519,89 @@ class Router:
 
         from ci_core.egress_policy import Deferred
 
-        cache = {}
-        for key, r in self.state.read().items():
-            if (
-                r.get("phase") not in {"PENDING_REPORT", "VERIFY_REPORT"}
-                or r.get("next_retry_at", 0) > time.time()
-            ):
-                continue
-            try:
-                if getattr(self, "_broker_active", False) is True:
-                    self.broker.post_terminal_report(
-                        r["run"],
-                        r["item"],
-                        r["digest"],
-                        r["report"],
-                        verify_only=r.get("phase") == "VERIFY_REPORT",
-                        retry=bool(r.get("send_attempts")),
-                    )
-                else:
-                    post(
-                        self.client_for(r["run"]),
-                        r["run"],
-                        r["item"],
-                        r["report"],
-                        os.environ.get(
-                            "LITE_ACTIONS_GITCODE_RESULT_AUTHOR", self.author
+        lock = getattr(self, "_flush_lock", None)
+        with lock if lock is not None else ExitStack():
+            cache = {}
+            pending = self.state.read_active(
+                phases={"PENDING_REPORT", "VERIFY_REPORT"}, include_quarantined=False
+            )
+            for key, r in pending.items():
+                if (
+                    r.get("phase") not in {"PENDING_REPORT", "VERIFY_REPORT"}
+                    or r.get("next_retry_at", 0) > time.time()
+                ):
+                    continue
+                try:
+                    if getattr(self, "_broker_active", False) is True:
+                        self.broker.post_terminal_report(
+                            r["run"],
+                            r["item"],
+                            r["digest"],
+                            r["report"],
+                            verify_only=r.get("phase") == "VERIFY_REPORT",
+                            retry=bool(r.get("send_attempts")),
                         )
-                        if r["run"].get("_ci_provider") == "gitcode"
-                        else self.author,
-                        local_worker=self.worker,
-                        cache=cache,
-                        verify_only=r.get("phase") == "VERIFY_REPORT",
-                        retry=bool(r.get("send_attempts")),
-                    )
-                self.state.update(key, phase="REPORTED", published_at=time.time())
-            except Deferred:
-                self.state.update(key, next_retry_at=time.time() + 30)
-            except Exception as exc:
-                n = r.get("send_attempts", 0) + 1
-                permanent = isinstance(exc, ValueError)
-                delay = random.uniform(0.85, 1) * min(900, 30 * 2 ** min(n - 1, 5))
-                if isinstance(exc, HTTPError):
-                    header = exc.headers.get("Retry-After", "")
-                    permanent = exc.code in (400, 401, 404, 422)
-                    if header.isdigit():
-                        delay = max(delay, int(header))
-                    elif header:
-                        try:
-                            delay = max(
-                                delay,
-                                parsedate_to_datetime(header).timestamp() - time.time(),
+                    else:
+                        post(
+                            self.client_for(r["run"]),
+                            r["run"],
+                            r["item"],
+                            r["report"],
+                            os.environ.get(
+                                "LITE_ACTIONS_GITCODE_RESULT_AUTHOR", self.author
                             )
-                        except (ValueError, TypeError, OverflowError):
-                            pass
-                self.state.update(
-                    key,
-                    phase="REPORT_BLOCKED"
-                    if permanent or r.get("phase") == "VERIFY_REPORT"
-                    else ("VERIFY_REPORT" if n >= 8 else "PENDING_REPORT"),
-                    send_attempts=n,
-                    next_retry_at=time.time() + delay,
-                )
-                logging.warning("result remains pending: %s", key)
+                            if r["run"].get("_ci_provider") == "gitcode"
+                            else self.author,
+                            local_worker=self.worker,
+                            cache=cache,
+                            verify_only=r.get("phase") == "VERIFY_REPORT",
+                            retry=bool(r.get("send_attempts")),
+                        )
+                    self.state.update(key, phase="REPORTED", published_at=time.time())
+                except Deferred:
+                    self.state.update(key, next_retry_at=time.time() + 30)
+                except Exception as exc:
+                    n = r.get("send_attempts", 0) + 1
+                    permanent = isinstance(exc, ValueError)
+                    delay = random.uniform(0.85, 1) * min(900, 30 * 2 ** min(n - 1, 5))
+                    if isinstance(exc, HTTPError):
+                        header = exc.headers.get("Retry-After", "")
+                        permanent = exc.code in (400, 401, 404, 422)
+                        if header.isdigit():
+                            delay = max(delay, int(header))
+                        elif header:
+                            try:
+                                delay = max(
+                                    delay,
+                                    parsedate_to_datetime(header).timestamp()
+                                    - time.time(),
+                                )
+                            except (ValueError, TypeError, OverflowError):
+                                pass
+                    self.state.update(
+                        key,
+                        phase="REPORT_BLOCKED"
+                        if permanent or r.get("phase") == "VERIFY_REPORT"
+                        else ("VERIFY_REPORT" if n >= 8 else "PENDING_REPORT"),
+                        send_attempts=n,
+                        next_retry_at=time.time() + delay,
+                    )
+                    logging.warning("result remains pending: %s", key)
 
-    def tick(self):
+    def poll_external(self):
+        """Run external platform polling/discovery off the low-latency pump() path."""
         if self.release_logs and time.monotonic() >= self.next_expiry:
             self.next_expiry = time.monotonic() + 3600
             try:
                 self.release_logs.expire()
             except Exception as exc:
                 logging.warning("Blue log retention deferred (%s)", type(exc).__name__)
-        # Outbox survives completed GitHub Runs; never depend on an active-run listing.
-        self.flush()
         active_phases = {"QUEUED", "RESERVED", "STAGING", "RUNNING", "CLEANING"}
-        active_records = [
-            (key, r)
-            for key, r in self.state.read().items()
-            if r.get("phase") in active_phases
-        ]
+        active_records = list(
+            self.state.read_active(
+                phases=active_phases, include_quarantined=False
+            ).items()
+        )
         unique_runs = {}
         for _, r in active_records:
             run = r["run"]
@@ -2587,13 +2638,13 @@ class Router:
                 return None, False
 
         statuses = {}
-        self.unavailable_runs = set()
+        new_unavailable = set()
         if len(unique_runs) == 1:
             ident, run = next(iter(unique_runs.items()))
             current, ok = _check_one(run)
             statuses[ident] = current
             if not ok:
-                self.unavailable_runs.add(ident)
+                new_unavailable.add(ident)
         elif len(unique_runs) > 1:
             with ThreadPoolExecutor(max_workers=min(8, len(unique_runs))) as pool:
                 futures = {
@@ -2604,7 +2655,8 @@ class Router:
                     current, ok = future.result()
                     statuses[ident] = current
                     if not ok:
-                        self.unavailable_runs.add(ident)
+                        new_unavailable.add(ident)
+        self.unavailable_runs = new_unavailable
 
         for key, r in active_records:
             run = r["run"]
@@ -2616,15 +2668,29 @@ class Router:
                 "run"
             ].get("run_attempt", 1)
             if current.get("status") == "completed" or superseded:
-                if key in self.active:
-                    self.active[key][1].set()
+                active_lock = getattr(self, "_active_lock", None)
+                with (
+                    active_lock
+                    if isinstance(active_lock, type(threading.Lock()))
+                    else ExitStack()
+                ):
+                    entry = self.active.get(key)
+                if entry is not None:
+                    entry[1].set()
                 elif r["phase"] == "QUEUED":
-                    self.finish(
-                        key,
-                        "CANCELLED",
-                        130,
-                        ["CI Run ended or source changed before launch"],
-                    )
+                    if isinstance(getattr(self, "_pending_cancels", None), dict):
+                        with self._cancel_lock:
+                            self._pending_cancels[key] = (
+                                "CI Run ended or source changed before launch"
+                            )
+                    else:
+                        self.finish(
+                            key,
+                            "CANCELLED",
+                            130,
+                            ["CI Run ended or source changed before launch"],
+                        )
+                    self._notify_wake()
             elif (
                 Router._zone_name(self) == "yellow"
                 and run.get("_ci_provider") != CLI_PROVIDER
@@ -2637,10 +2703,12 @@ class Router:
                 )
             ):
                 self.maybe_ack(key, r)
-        self.consume_control()
         # Limit only external discovery on Yellow. Broker-backed Test Workers read
         # the Main Worker's in-memory run cache over Unix socket with zero HTTP calls.
         now = time.monotonic()
+        closing = getattr(self, "_closing", None)
+        if isinstance(closing, threading.Event) and closing.is_set():
+            return
         if (
             Router._zone_name(self) != "yellow"
             or getattr(self, "_broker_active", False) is True
@@ -2648,6 +2716,8 @@ class Router:
         ):
             self.next_discovery = now + 60
             discovered = self.client.running_workflows()
+            if isinstance(closing, threading.Event) and closing.is_set():
+                return
             if getattr(self, "_supervisor_active", False) is True:
                 self.supervisor.update_cached_runs(discovered)
             self.receive(discovered)
@@ -2672,23 +2742,35 @@ class Router:
                     self.coordinator.reconcile_quarantined_leases()
             except Exception:
                 logging.warning("lease reconciliation tick failed", exc_info=True)
+
+    def tick(self):
+        # Outbox survives completed GitHub Runs; never depend on an active-run listing.
+        self.flush()
+        Router.poll_external(self)
+        Router._apply_pending_cancels(self)
+        self.consume_control()
         self.pump()
         self.flush()
 
     def has_active_work(self):
         with self._post_lock:
             has_post = bool(self._post_futures)
+        with self._active_lock:
+            has_active = bool(self.active)
         return bool(
-            self.active
+            has_active
             or has_post
             or (self.supervisor and self.supervisor.has_test_workers())
         )
 
     def close(self):
+        self._closing.set()
         if self.config_executor:
             self.config_executor.shutdown(wait=False, cancel_futures=True)
         self._complete_active()
-        for future, event, _ in self.active.values():
+        with self._active_lock:
+            entries = list(self.active.values())
+        for future, event, _ in entries:
             if not future.done():
                 event.set()
         self.prep_pool.shutdown(wait=False, cancel_futures=True)
@@ -2699,3 +2781,5 @@ class Router:
         self._complete_active()
         self._reap_post_tasks()
         self.flush()
+        if hasattr(self.state, "close"):
+            self.state.close()

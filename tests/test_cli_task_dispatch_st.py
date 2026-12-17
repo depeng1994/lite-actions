@@ -599,13 +599,24 @@ class CliTaskDispatchST(unittest.TestCase):
                 self.assertEqual(active_leases[0]["state"], "ACTIVE")
                 self.assertEqual(active_leases[0]["agent_task_id"], task1["task_id"])
                 saved_lease = copy.deepcopy(active_leases[0])
-                saved_state = (root / "state/unified-jobs.json").read_text()
+                saved_db = root / "saved-unified-jobs.sqlite"
+                import sqlite3
+
+                with (
+                    sqlite3.connect(str(old_router.state.path)) as src_conn,
+                    sqlite3.connect(str(saved_db)) as dst_conn,
+                ):
+                    src_conn.backup(dst_conn)
 
                 release_old_run.set()
                 old_router.close()
 
             # Restore crashed on-disk state (RUNNING job + ACTIVE lease, locks released as after SIGKILL).
-            (root / "state/unified-jobs.json").write_text(saved_state)
+            for suffix in ("", "-wal", "-shm"):
+                Path(f"{root / 'state/unified-jobs.sqlite'}{suffix}").unlink(
+                    missing_ok=True
+                )
+            (root / "state/unified-jobs.sqlite").write_bytes(saved_db.read_bytes())
             (lock_root / "active-leases").mkdir(parents=True, exist_ok=True)
             (lock_root / "active-leases" / f"{lease_id}.json").write_text(
                 json.dumps(saved_lease)

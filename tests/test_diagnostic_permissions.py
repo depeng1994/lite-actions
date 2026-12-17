@@ -152,12 +152,21 @@ class DiagnosticPermissionsTest(unittest.TestCase):
                 finally:
                     os.umask(previous)
                 self.assertEqual(stat.S_IMODE(updates.parent.stat().st_mode), 0o755)
+                wal_files = [
+                    p
+                    for p in (
+                        jobs.path,
+                        Path(f"{jobs.path}-wal"),
+                        Path(f"{jobs.path}-shm"),
+                    )
+                    if p.exists()
+                ]
                 self.assert_readable(
                     ready,
                     state / "control-outbox.json",
                     policy.path,
                     probe.state_path,
-                    jobs.path,
+                    *wal_files,
                     supervisor.ledger_path,
                     updates,
                 )
