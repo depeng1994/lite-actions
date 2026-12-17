@@ -42,10 +42,12 @@ export function resolveEffectiveTimeoutLimitMin(
     return DEFAULT_TIMEOUT_LIMIT_MINUTE;
   }
   if (startH === endH) return dayMin;
-  // Asia/Shanghai (UTC+8, no DST) — matches qrun-next's effective_runtime_limit_seconds().
-  const bjHour = (((Math.floor(nowSec / 3600) + 8) % 24) + 24) % 24;
-  const isNight = startH < endH ? (bjHour >= startH && bjHour < endH) : (bjHour >= startH || bjHour < endH);
-  return isNight ? nightMin : dayMin;
+  // Asia/Shanghai (UTC+8, no DST): idle = daily [startH, endH) and all day Sunday.
+  const bjDate = new Date((nowSec + 8 * 3600) * 1000);
+  if (bjDate.getUTCDay() === 0) return nightMin;
+  const bjHour = bjDate.getUTCHours();
+  const isIdle = startH < endH ? (bjHour >= startH && bjHour < endH) : (bjHour >= startH || bjHour < endH);
+  return isIdle ? nightMin : dayMin;
 }
 
 async function clampTaskTimeoutMinute(
@@ -455,10 +457,9 @@ export async function submitCliTask(context: Context, input: Record<string, unkn
     : null;
 
   const db = context.env.DB;
-  const timeoutMinute = await clampTaskTimeoutMinute(db, pool, requestedTimeout, context.now);
   const {created, row} = await insertQueuedCliTask(db, {
     explicitTaskId, versionId, userId, taskName, pool,
-    nnodes, ngpusPerNode, timeoutMinute,
+    nnodes, ngpusPerNode, timeoutMinute: requestedTimeout,
     imageRef, imageDigest, giteaRepo, gitRef, gitCommit,
     commandsJson, envJson, assetsGroup, stageTimingsJson,
   }, context.now);
@@ -605,7 +606,6 @@ export async function resubmitCliTask(context: Context, idOrVersion: string, inp
     : source.pool;
   if (!pool) invalid("pool");
 
-  const timeoutMinute = await clampTaskTimeoutMinute(db, pool, source.timeout_minute, context.now);
   const {created, row} = await insertQueuedCliTask(db, {
     explicitTaskId,
     versionId: source.version_id,
@@ -614,7 +614,7 @@ export async function resubmitCliTask(context: Context, idOrVersion: string, inp
     pool,
     nnodes: source.nnodes,
     ngpusPerNode: source.ngpus_per_node,
-    timeoutMinute,
+    timeoutMinute: source.timeout_minute,
     imageRef: source.image_ref,
     imageDigest: source.image_digest,
     giteaRepo: source.gitea_repo,
@@ -732,6 +732,9 @@ export async function reportWorkerCliTask(context: Context, taskId: string, inpu
     }
 
     const enteringRunning = task.status === "queued" && RUNNING_STATUSES.has(nextStatus);
+    const nextTimeoutMinute = enteringRunning
+      ? await clampTaskTimeoutMinute(db, task.pool, task.timeout_minute, context.now)
+      : task.timeout_minute;
     const nextStartedAt = startedAtInput !== null
       ? (task.started_at ?? startedAtInput)
       : (RUNNING_STATUSES.has(nextStatus) && task.started_at === null ? context.now : task.started_at);
@@ -752,11 +755,12 @@ export async function reportWorkerCliTask(context: Context, taskId: string, inpu
       : "";
     const updateResult = await db.prepare(`
       UPDATE cli_tasks
-      SET status=?, allocated_nodes_json=?, exit_codes_json=?, result_dir=?, assets_group=?, stage_timings_json=?,
+      SET status=?, timeout_minute=?, allocated_nodes_json=?, exit_codes_json=?, result_dir=?, assets_group=?, stage_timings_json=?,
           started_at=?, finished_at=?, updated_at=?
       WHERE task_id=? AND status=?${runningCapClause}
     `).bind(
       nextStatus,
+      nextTimeoutMinute,
       nextAllocatedNodesJson,
       nextExitCodesJson,
       nextResultDir,
@@ -771,7 +775,12 @@ export async function reportWorkerCliTask(context: Context, taskId: string, inpu
     ).run();
 
     if (updateResult.meta.changes === 1) {
-      return {ok: true, status: nextStatus, cancel_requested: nextStatus === "cancelling"};
+      return {
+        ok: true,
+        status: nextStatus,
+        cancel_requested: nextStatus === "cancelling",
+        timeout_minute: nextTimeoutMinute,
+      };
     }
 
     const latest = await db.prepare("SELECT status FROM cli_tasks WHERE task_id=?").bind(id).first<{status: CliTaskStatus}>();

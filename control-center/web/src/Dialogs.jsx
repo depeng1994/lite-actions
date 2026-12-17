@@ -630,7 +630,7 @@ export function QrunPolicyDialog({ target, currentPolicy, close, save }) {
   const [dayTimeoutMin, setDayTimeoutMin] = useState(String(currentPolicy?.day_timeout_min ?? 30));
   const [nightTimeoutMin, setNightTimeoutMin] = useState(String(currentPolicy?.night_timeout_min ?? 120));
   const [nightStartHour, setNightStartHour] = useState(String(currentPolicy?.night_start_hour ?? 22));
-  const [nightEndHour, setNightEndHour] = useState(String(currentPolicy?.night_end_hour ?? 8));
+  const [nightEndHour, setNightEndHour] = useState(String(currentPolicy?.night_end_hour ?? 9));
   const [error, setError] = useState("");
 
   const parseIntField = (raw, label, min, max) => {
@@ -646,13 +646,13 @@ export function QrunPolicyDialog({ target, currentPolicy, close, save }) {
   return <Dialog title="配置超时策略" subtitle={`${target.worker} / ${target.pool}${target.node ? ` · ${target.label}` : "（Pool 默认策略）"}`} close={close}>
     <form onSubmit={(event) => {
       event.preventDefault();
-      const day = parseIntField(dayTimeoutMin, "白天超时（分钟）", 1, 1440);
+      const day = parseIntField(dayTimeoutMin, "忙时超时（分钟）", 1, 1440);
       if (day.error) return setError(day.error);
-      const night = parseIntField(nightTimeoutMin, "夜间超时（分钟）", 1, 1440);
+      const night = parseIntField(nightTimeoutMin, "闲时超时（分钟）", 1, 1440);
       if (night.error) return setError(night.error);
-      const start = parseIntField(nightStartHour, "夜间开始整点", 0, 23);
+      const start = parseIntField(nightStartHour, "闲时开始整点", 0, 23);
       if (start.error) return setError(start.error);
-      const end = parseIntField(nightEndHour, "夜间结束整点", 0, 23);
+      const end = parseIntField(nightEndHour, "闲时结束整点", 0, 23);
       if (end.error) return setError(end.error);
       save(target, {
         day_timeout_min: day.value,
@@ -662,23 +662,23 @@ export function QrunPolicyDialog({ target, currentPolicy, close, save }) {
       });
     }}>
       <div className="form-fields form-grid">
-        <label>白天超时（分钟）
+        <label>忙时超时（分钟）
           <input type="number" min={1} max={1440} step={1} required value={dayTimeoutMin}
             onChange={(event) => { setDayTimeoutMin(event.target.value); setError(""); }} />
         </label>
-        <label>夜间超时（分钟）
+        <label>闲时超时（分钟）
           <input type="number" min={1} max={1440} step={1} required value={nightTimeoutMin}
             onChange={(event) => { setNightTimeoutMin(event.target.value); setError(""); }} />
         </label>
-        <label>夜间开始整点（0–23）
+        <label>闲时开始整点（0–23）
           <input type="number" min={0} max={23} step={1} required value={nightStartHour}
             onChange={(event) => { setNightStartHour(event.target.value); setError(""); }} />
         </label>
-        <label>夜间结束整点（0–23）
+        <label>闲时结束整点（0–23）
           <input type="number" min={0} max={23} step={1} required value={nightEndHour}
             onChange={(event) => { setNightEndHour(event.target.value); setError(""); }} />
         </label>
-        <p className="subtle span-two">按北京时间（Asia/Shanghai）整点自动切换；若开始与结束整点相同，则全天使用白天超时。单任务默认 15 分钟，超过当前生效上限时按上限截断执行。</p>
+        <p className="subtle span-two">按北京时间（Asia/Shanghai）自动切换：每日闲时时段（默认 22:00–次日 9:00）及每周日全天为闲时，其余时间（周一至周六 9:00–22:00）为忙时；若起止整点相同，则全周使用忙时超时。单任务默认 15 分钟，按调度执行时的生效上限截断。</p>
         {error && <p role="alert" className="form-error span-two">{error}</p>}
       </div>
       <DialogActions close={close}><button className="button primary" type="submit">保存策略</button></DialogActions>

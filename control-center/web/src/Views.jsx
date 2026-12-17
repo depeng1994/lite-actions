@@ -674,7 +674,7 @@ export function formatClusterOperationDetail(op) {
   if (!op.pool) return "";
   const target = `${op.pool}${op.host_id ? ` / ${op.host_id}` : " · 整池"}`;
   if (op.op === "SET_QRUN_ONLY") return `qrun only ${op.qrun_only ? "开始" : "暂停"}（${target}）`;
-  if (op.op === "SET_QRUN_POLICY") return `qrun 超时策略（${target}）`;
+  if (op.op === "SET_QRUN_POLICY") return `超时策略（${target}）`;
   if (op.op === "SET_SCHEDULING_MODE") {
     const migration = op.migrate_from_pool && op.migrate_to_pool
       ? `，迁移 ${op.migrate_from_pool}→${op.migrate_to_pool}`
@@ -786,9 +786,19 @@ function effectiveTimeoutMinFromPolicy(policy, nowMs = Date.now()) {
   if (!policy) return 30;
   const { day_timeout_min: dayMin, night_timeout_min: nightMin, night_start_hour: startH, night_end_hour: endH } = policy;
   if (startH === endH) return dayMin;
-  const bjHour = (((Math.floor(nowMs / 3_600_000) + 8) % 24) + 24) % 24;
-  const isNight = startH < endH ? (bjHour >= startH && bjHour < endH) : (bjHour >= startH || bjHour < endH);
-  return isNight ? nightMin : dayMin;
+  const bjDate = new Date(nowMs + 8 * 3_600_000);
+  if (bjDate.getUTCDay() === 0) return nightMin;
+  const bjHour = bjDate.getUTCHours();
+  const isIdle = startH < endH ? (bjHour >= startH && bjHour < endH) : (bjHour >= startH || bjHour < endH);
+  return isIdle ? nightMin : dayMin;
+}
+
+function formatPolicyRule(policy) {
+  if (!policy) return "默认 30m";
+  if (policy.night_start_hour === policy.night_end_hour) {
+    return `忙 ${policy.day_timeout_min}m（全周）`;
+  }
+  return `忙 ${policy.day_timeout_min}m / 闲 ${policy.night_start_hour}:00-${policy.night_end_hour}:00及周日 ${policy.night_timeout_min}m`;
 }
 
 export function formatQrunPolicySummary(policy, runtime, options = {}) {
@@ -797,9 +807,7 @@ export function formatQrunPolicySummary(policy, runtime, options = {}) {
     ? Math.round(runtime.effective_timeout_sec / 60)
     : (options.computeEffective ? effectiveTimeoutMinFromPolicy(activePolicy) : null);
   const effectiveText = effectiveMin != null ? `当前生效 ${effectiveMin}min` : "未上报实时超时";
-  const ruleText = activePolicy
-    ? `日 ${activePolicy.day_timeout_min}m / 夜 ${activePolicy.night_start_hour}:00-${activePolicy.night_end_hour}:00 ${activePolicy.night_timeout_min}m`
-    : "默认 30m";
+  const ruleText = formatPolicyRule(activePolicy);
   const syncing = !options.computeEffective
     && Boolean(policy && (!runtime?.applied_policy || !sameQrunPolicy(policy, runtime.applied_policy)));
   return `${effectiveText}（${ruleText}）${syncing ? " · 同步中…" : ""}`;
@@ -822,9 +830,7 @@ function poolQrunDisplay(poolPolicy, members) {
   }
   const effectiveText = `当前生效 ${effectiveSecs.map((sec) => `${Math.round(sec / 60)}min`).join(" / ")}`;
   const activePolicy = poolPolicy || fallbackApplied;
-  const ruleText = activePolicy
-    ? `日 ${activePolicy.day_timeout_min}m / 夜 ${activePolicy.night_start_hour}:00-${activePolicy.night_end_hour}:00 ${activePolicy.night_timeout_min}m`
-    : "默认 30m";
+  const ruleText = formatPolicyRule(activePolicy);
   return `${effectiveText}（${ruleText}）${poolPolicy && !allSynced ? " · 同步中…" : ""}`;
 }
 

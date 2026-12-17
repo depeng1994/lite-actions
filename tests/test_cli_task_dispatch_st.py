@@ -91,7 +91,11 @@ def _sample_cli_task(
 
 
 def _configure_pools(
-    root: Path, *, assets_groups: tuple[str, str], runtime_env: dict | None = None
+    root: Path,
+    *,
+    assets_groups: tuple[str, str],
+    runtime_env: dict | None = None,
+    qrun_policy: dict | None = None,
 ) -> list[dict]:
     write_workspace(root)
     pool_path = root / "config/pools.json"
@@ -100,6 +104,8 @@ def _configure_pools(
     pool.update(type="ascend-a5", process_indexing="card")
     if runtime_env:
         pool["runtime_env"] = runtime_env
+    if qrun_policy is not None:
+        pool["qrun_policy"] = qrun_policy
     for idx, node in enumerate(pool["nodes"]):
         node.update(
             device_ids=list(range(8)),
@@ -448,3 +454,57 @@ class CliTaskDispatchST(unittest.TestCase):
             final_body = server.reports[-1][1]
             self.assertEqual(final_body["status"], "failed")
             self.assertEqual(final_body["exit_codes"], {"0": 125, "1": 125})
+
+    def test_cli_task_timeout_clamped_at_dispatch_time_not_submit_time(self) -> None:
+        """Task queued with 118m during idle must be clamped to busy limit when dispatched."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy = {
+                "day_timeout_min": 15,
+                "night_timeout_min": 120,
+                "night_start_hour": 22,
+                "night_end_hour": 9,
+            }
+            _configure_pools(root, assets_groups=("209", "209"), qrun_policy=policy)
+            task = {
+                **_sample_cli_task(task_id="20261217-034746-a00888888"),
+                "timeout_minute": 118,
+            }
+            server = FakeControlServer([task])
+            seen_prepare_timeouts: list[int] = []
+            seen_run_timeouts: list[int] = []
+
+            def fake_run(host, script, timeout=90, check=True, stdin=None):
+                action, payload = _parse_agent_cmd(script)
+                if action == "prepare":
+                    seen_prepare_timeouts.append(payload["timeout_seconds"])
+                    return _ssh_json({"stage_a_ms": 100})
+                if action == "run":
+                    seen_run_timeouts.append(payload["timeout_seconds"])
+                    return _ssh_json({"stage_b_ms": 100})
+                if action == "finalize":
+                    return _ssh_json(
+                        {
+                            "lease_released": True,
+                            "stage_c_ms": 100,
+                            "result_dir": f"/tmp/out/node{payload['rank']}",
+                        }
+                    )
+                raise AssertionError(f"unexpected action {action}")
+
+            # 2026-12-17 09:22 +08:00 (Thursday busy hour -> 15m ceiling).
+            busy_ts = 1797470520.0
+            with (
+                patch.dict(
+                    os.environ,
+                    {"LITE_ACTIONS_RESOURCE_LOCK_ROOT": str(root / "locks")},
+                ),
+                patch("ci_core.transport.run", side_effect=fake_run),
+                patch("ci_core.config.time.time", return_value=busy_ts),
+            ):
+                router = _make_router(root, server)
+                rec = _drive_until_reported(router)
+
+            self.assertEqual(rec["report"]["status"], "PASS")
+            self.assertEqual(seen_prepare_timeouts, [15 * 60 + 780, 15 * 60 + 780])
+            self.assertEqual(seen_run_timeouts, [15 * 60, 15 * 60])
