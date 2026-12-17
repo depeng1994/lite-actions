@@ -41,6 +41,7 @@ from ci_core.config import (
 )
 from ci_core.contract import CLI_IMAGE_REF, PRELAUNCH_BUSY_EXIT, RANK_DISPATCH_MARKER
 from ci_core.contract import REPO as MODEL_REPO
+from ci_core.contract import digest as canonical_digest
 from ci_core.logs import sanitized_lines
 from ci_core.registry import SELECTOR
 from ci_core.scheduler import validate_allocation
@@ -423,6 +424,7 @@ class OffCardImageResolver:
             if not ref:
                 raise RuntimeError("ERROR: no plan.image or default_image_ref")
             return {"image_ref": ref, "status": "DEFAULT"}
+        bkey = (*bkey, canonical_digest(plan_image))
         if (hit := self.peek(bkey)) is not None:
             return hit
         with self._lock:

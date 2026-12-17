@@ -52,12 +52,15 @@ class _Fake:
                 if isinstance(input, bytes)
                 else CP([], 255, "", "ssh reset")
             )
-        out = json.dumps({"ok": True, "status": "HIT", "image_ref": REF})
+        out = json.dumps({"ok": True, "status": "HIT", "image_ref": self.ref_for(pl)})
         return (
             CP([], 0, out.encode(), b"")
             if isinstance(input, bytes)
             else CP([], 0, out, "")
         )
+
+    def ref_for(self, pl):
+        return REF
 
     def ssh(self, host, cmd, **_kw):
         if "lite-actions-agent" not in cmd:
@@ -121,7 +124,11 @@ def _env(specs, *, fake=None, sel=None, ssh_fn=None, w="blue", sr=None, ctx=".")
         svc = Service(defs, root)
         with tarfile.open(svc.archive, "r:gz") as orig:
             cat = orig.extractfile(".ci/lite-actions.json").read()
-        entries = [(".ci/lite-actions.json", cat), (".ci/a5.dockerfile", b"FROM b\n")]
+        entries = [
+            (".ci/lite-actions.json", cat),
+            (".ci/a5.dockerfile", b"FROM b\n"),
+            (".ci/a3.dockerfile", b"FROM a3\n"),
+        ]
         entries += [("deps/n.txt", b"t\n"), ("docker/keep", b"")]
         with tarfile.open(svc.archive, "w:gz") as tf:
             for nm, b in entries:
@@ -152,6 +159,27 @@ def _drive(router, svc, n, hook=None):
             return svc.results()
         time.sleep(0.02)
     raise AssertionError(f"timeout waiting {n} results, got {svc.results()}")
+
+
+def _broker(root, svc, pools, workers, wid, *, code_dir=None, tag=""):
+    coord = PhysicalResourceCoordinator(root / f"locks{tag}")
+    broker = TestBrokerServer(
+        coordinator=coord,
+        execution_code_dir=code_dir or root,
+        socket_path=root / f"b{tag}.sock",
+        worker_id=wid,
+        main_root=root,
+        state_dir=root / f"bs{tag}",
+        pools_path=root / "config/pools.json",
+        pools=pools,
+        pools_revision=1,
+        workers=workers,
+        author="reporter",
+        address="127.0.0.1",
+        release_sha="a" * 40,
+        client=svc,
+    )
+    return coord, broker
 
 
 class TestCIAgentRuntime(unittest.TestCase):
@@ -258,12 +286,7 @@ class TestCIAgentRuntime(unittest.TestCase):
         fake, wid = _Fake(delay=0.08), "blue-test-id77a1"
         sp = [("case_a", 1), ("case_b", 1)]
         with _env(sp, fake=fake, w=wid) as (root, svc, _, pl, wk):
-            coord = PhysicalResourceCoordinator(root / "locks")
-            kw = dict(socket_path=root / "b.sock", worker_id=wid, main_root=root)
-            kw.update(state_dir=root / "bs", pools_path=root / "config/pools.json")
-            kw.update(pools=pl, pools_revision=1, workers=wk, author="reporter")
-            kw.update(address="127.0.0.1", release_sha="a" * 40, client=svc)
-            broker = TestBrokerServer(coordinator=coord, execution_code_dir=root, **kw)
+            _, broker = _broker(root, svc, pl, wk, wid)
 
             def _req(i, k):
                 p = svc.plans[20]
@@ -301,14 +324,7 @@ class TestCIAgentRuntime(unittest.TestCase):
                 "    )\n"
                 "    os._exit(9)\n"
             )
-            coord = PhysicalResourceCoordinator(root / "locks")
-            kw = dict(socket_path=root / "b.sock", worker_id=wid, main_root=root)
-            kw.update(state_dir=root / "bs", pools_path=root / "config/pools.json")
-            kw.update(pools=pl, pools_revision=1, workers=wk, author="reporter")
-            kw.update(address="127.0.0.1", release_sha="a" * 40, client=svc)
-            broker = TestBrokerServer(
-                coordinator=coord, execution_code_dir=code_dir, **kw
-            )
+            coord, broker = _broker(root, svc, pl, wk, wid, code_dir=code_dir)
             revoked_leases: list[dict] = []
 
             def fake_revoke(lease_doc, **kwargs):
@@ -335,3 +351,78 @@ class TestCIAgentRuntime(unittest.TestCase):
             self.assertEqual(revoked_leases[0]["agent_task_id"], "ci-proxy-crash-task")
             self.assertEqual(revoked_leases[0]["remote_nodes"][0]["position"], 0)
             self.assertEqual(coord.all_active_leases(), [])
+
+    def test_case_level_image_override_and_cache_isolation(self) -> None:
+        img_a3 = {"dockerfile": ".ci/a3.dockerfile", "context": ".", "dependencies": []}
+        ref_a3 = "registry.internal:5000/ci/torchtitan-npu@sha256:" + "b" * 64
+        fake = _Fake()
+        fake.ref_for = lambda pl: (
+            ref_a3 if pl["dockerfile"] == ".ci/a3.dockerfile" else REF
+        )
+
+        # Contract guards: disallow image on non-train/smoke kinds or bound docker.
+        probe = definition("probe_case")
+        probe.ci_kind, probe.nnodes, probe.ngpu, probe.image = (
+            "worker_probe",
+            0,
+            0,
+            img_a3,
+        )
+        probe.ci_overrides = {"worker": "blue"}
+        self.assertRaises(ValueError, normalize, probe, DEFAULTS, 0)
+        bound = definition("bound_case")
+        bound.ci_overrides = {"worker": "blue", "docker": "fixed_ctr"}
+        bound.image = img_a3
+        self.assertRaises(ValueError, normalize, bound, DEFAULTS, 0)
+
+        with _env([("case_a", 1), ("case_b", 1)], fake=fake) as (
+            root,
+            svc,
+            _,
+            pl,
+            wk,
+        ):
+            svc.definitions[0].image = img_a3
+            _plan(svc, 20, att=1, w="blue")
+            with closing(Router(root, "blue", svc, "reporter")) as router:
+                res = _drive(router, svc, 2)
+            self.assertEqual([r["status"] for r in res], ["PASS", "PASS"])
+            built_dfs = sorted(pl_doc["dockerfile"] for _, _, pl_doc, _ in fake.builds)
+            self.assertEqual(built_dfs, [".ci/a3.dockerfile", ".ci/a5.dockerfile"])
+            used_refs = sorted(
+                p["image_ref"] for _, act, p in fake.actions if act == "prepare"
+            )
+            self.assertEqual(used_refs, sorted([REF, ref_a3]))
+
+            # Broker: item["image"] overrides payload["plan_image"], distinct Dockerfiles
+            # isolate cache in the same plan/pool, and explicit "image": None fails closed.
+            wid = "blue-test-id78a1"
+            _, broker = _broker(root, svc, pl, wk, wid, tag="2")
+            _plan(svc, 20, att=2, w=wid)
+            b_plan = svc.plans[20]
+            before = len(fake.actions)
+            for idx, key in ((0, "k-case-img"), (1, "k-plan-img")):
+                req = dict(
+                    key=key,
+                    run=svc.runs[20],
+                    item=b_plan["cases"][idx],
+                    plan_image=IMG,
+                    digest=b_plan["plan_digest"],
+                    defaults=b_plan["defaults"],
+                )
+                self.assertEqual(broker._handle_request_run(req)["status"], "PASS")
+            broker_refs = [
+                p["image_ref"]
+                for _, act, p in fake.actions[before:]
+                if act == "prepare"
+            ]
+            self.assertEqual(broker_refs, [ref_a3, REF])
+            bad_req = dict(
+                key="k-none-img",
+                run=svc.runs[20],
+                item={**b_plan["cases"][1], "image": None},
+                plan_image=IMG,
+                digest=b_plan["plan_digest"],
+                defaults=b_plan["defaults"],
+            )
+            self.assertRaises(ValueError, broker._handle_request_run, bad_req)
