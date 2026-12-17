@@ -1354,7 +1354,9 @@ def revoke_remote_lease(
             {
                 **node,
                 "host_id": node.get("host_id") or node["ssh"],
-                "position": int(node["position"]) if "position" in node else idx,
+                "position": int(node["position"])
+                if node.get("position") is not None
+                else idx,
             }
             for idx, node in enumerate(nodes)
             if isinstance(node, dict) and node.get("ssh")

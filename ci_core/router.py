@@ -402,6 +402,8 @@ class Router:
             lease_cleanup = self.coordinator.recover_owner_leases(
                 self.worker, infer_agent_task_id=_infer_agent_task_id
             )
+            if any(not ok for ok in lease_cleanup.values()):
+                self._next_quarantine_reconcile = time.monotonic() + 30.0
         # Record interrupted work as needing recovery without quarantining hardware.
         for key, r in records.items():
             if r.get("phase") in {"RESERVED", "STAGING", "RUNNING", "CLEANING"}:
