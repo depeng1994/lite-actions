@@ -252,11 +252,13 @@ class CoordinatedLease:
         remote_nodes: list[dict] | None = None,
         *,
         remote_hosts: Iterable[str] | None = None,
+        agent_task_id: str | None = None,
     ) -> dict:
         doc = self._coordinator.mark_launching(
             self.lease_id,
             remote_nodes=remote_nodes,
             remote_hosts=remote_hosts,
+            agent_task_id=agent_task_id,
         )
         self.state = doc["state"]
         self.remote_nodes = list(doc.get("remote_nodes") or [])
@@ -683,6 +685,7 @@ class PhysicalResourceCoordinator:
         *,
         remote_nodes: list[dict] | None = None,
         remote_hosts: Iterable[str] | None = None,
+        agent_task_id: str | None = None,
     ) -> dict:
         import time
 
@@ -710,6 +713,8 @@ class PhysicalResourceCoordinator:
             doc["state"] = "LAUNCHING"
             doc["remote_nodes"] = nodes
             doc["remote_hosts"] = hosts
+            if agent_task_id is not None:
+                doc["agent_task_id"] = agent_task_id
             doc["updated_at"] = time.time()
             self._write_json(path, doc)
             return doc
@@ -768,6 +773,104 @@ class PhysicalResourceCoordinator:
                 )
             path.unlink(missing_ok=True)
 
+    @staticmethod
+    def _indexed_remote_nodes(remote_nodes: list) -> list[dict]:
+        return [
+            {**n, "position": n["position"] if "position" in n else idx}
+            for idx, n in enumerate(remote_nodes)
+            if isinstance(n, dict)
+        ]
+
+    def recover_owner_leases(
+        self,
+        owner_worker: str,
+        *,
+        infer_agent_task_id=None,
+        revoke_fn=None,
+    ) -> dict[str, bool]:
+        """Revoke and release orphaned leases left behind by a restarted worker."""
+        import logging
+        from concurrent.futures import ThreadPoolExecutor
+
+        if revoke_fn is None:
+            from ci_core.ssh_runner import revoke_remote_lease as revoke_fn
+
+        outcomes: dict[str, bool] = {}
+        to_recover: list[dict] = []
+        with self._locked():
+            for doc in self._active_leases_unlocked():
+                if doc.get("owner_worker") != owner_worker or not doc.get("lease_id"):
+                    continue
+                changed = False
+                indexed = self._indexed_remote_nodes(
+                    list(doc.get("remote_nodes") or ())
+                )
+                if indexed != list(doc.get("remote_nodes") or ()):
+                    doc["remote_nodes"] = indexed
+                    changed = True
+                if not doc.get("agent_task_id") and infer_agent_task_id is not None:
+                    inferred = infer_agent_task_id(doc)
+                    if isinstance(inferred, str) and inferred.strip():
+                        doc["agent_task_id"] = inferred.strip()
+                        changed = True
+                if changed:
+                    self._write_json(self.active_dir / f"{doc['lease_id']}.json", doc)
+                if doc.get("state") == "REVOKE_FAILED":
+                    if task_key := doc.get("task_key"):
+                        outcomes[task_key] = False
+                    continue
+                to_recover.append(dict(doc))
+
+        def _revoke_one(doc: dict) -> tuple[dict, set[str]]:
+            if not doc.get("remote_hosts"):
+                return doc, set()
+            payload = {
+                **doc,
+                "revoke_reason": "worker_restart_recovery",
+                "revoke_timeout": 20,
+                "revoke_retries": 1,
+            }
+            try:
+                return doc, set(revoke_fn(payload, check_npu=False))
+            except Exception:
+                logging.warning(
+                    "startup lease revocation failed for %s",
+                    doc["lease_id"],
+                    exc_info=True,
+                )
+                return doc, set()
+
+        if len(to_recover) <= 1:
+            results = [_revoke_one(doc) for doc in to_recover]
+        else:
+            with ThreadPoolExecutor(max_workers=len(to_recover)) as pool:
+                results = list(pool.map(_revoke_one, to_recover))
+
+        for doc, revoked_hosts in results:
+            lease_id = doc["lease_id"]
+            allow_unlaunched = doc.get("state") == "RESERVED" and not doc.get(
+                "remote_hosts"
+            )
+            verified = True
+            try:
+                self.release(
+                    lease_id,
+                    remote_revoked_hosts=revoked_hosts,
+                    allow_unlaunched=allow_unlaunched,
+                )
+                logging.info(
+                    "recovered orphaned lease %s for worker %s", lease_id, owner_worker
+                )
+            except UnverifiedRemoteRevoke:
+                verified = False
+                logging.warning(
+                    "orphaned lease %s deferred to REVOKE_FAILED reconciliation",
+                    lease_id,
+                )
+            if task_key := doc.get("task_key"):
+                outcomes[task_key] = outcomes.get(task_key, True) and verified
+        return outcomes
+
     def reconcile_quarantined_leases(self, *, revoke_fn=None) -> list[str]:
         """Re-verify REVOKE_FAILED leases and automatically clear recovered quarantines."""
         import logging
@@ -801,31 +904,27 @@ class PhysicalResourceCoordinator:
         recovered: list[str] = []
         for doc in failed_leases:
             lease_id = doc["lease_id"]
-            remote_nodes = list(doc.get("remote_nodes") or [])
+            indexed_nodes = self._indexed_remote_nodes(
+                list(doc.get("remote_nodes") or ())
+            )
             missing = set(doc.get("missing_revoked_hosts") or ())
             required = set(doc.get("remote_hosts") or ())
             if not missing and required:
                 missing = set(required)
-            pending_nodes = [
-                n
-                for n in remote_nodes
-                if isinstance(n, dict) and n.get("ssh") in missing
-            ]
-            if not pending_nodes and remote_nodes and missing:
-                pending_nodes = remote_nodes
+            pending_nodes = [n for n in indexed_nodes if n.get("ssh") in missing]
+            if not pending_nodes and indexed_nodes and missing:
+                pending_nodes = indexed_nodes
             revoked: set[str] = set()
             if pending_nodes:
+                lease_payload = {
+                    "lease_id": lease_id,
+                    "remote_nodes": pending_nodes,
+                    "remote_lease_dir": doc.get("remote_lease_dir"),
+                }
+                if doc.get("agent_task_id"):
+                    lease_payload["agent_task_id"] = doc["agent_task_id"]
                 try:
-                    revoked = set(
-                        revoke_fn(
-                            {
-                                "lease_id": lease_id,
-                                "remote_nodes": pending_nodes,
-                                "remote_lease_dir": doc.get("remote_lease_dir"),
-                            },
-                            check_npu=False,
-                        )
-                    )
+                    revoked = set(revoke_fn(lease_payload, check_npu=False))
                 except Exception:
                     logging.warning(
                         "deferred quarantine reconcile retry failed for lease %s",
