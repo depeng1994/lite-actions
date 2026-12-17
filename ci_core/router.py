@@ -374,6 +374,12 @@ class Router:
         self._prep_results = {}
         self._prep_retry_at = {}
         self._post_futures = {}
+        self._post_lock = threading.Lock()
+        self._progress_locks_guard = threading.Lock()
+        self._progress_locks = {}
+        self._prewarm_lock = threading.Lock()
+        self._prewarm_inflight = {}
+        self._prewarm_done = {}
         self._image_resolver = OffCardImageResolver()
         self.unavailable_runs = set()
         clear = [
@@ -552,12 +558,18 @@ class Router:
                             }
                         )
                     devices.append(entry)
-        telemetry_records = {
-            key: record
-            for key, record in records.items()
-            if record.get("run", {}).get("_ci_provider") != CLI_PROVIDER
-            and not (record.get("phase") == "QUEUED" and record.get("ready_at") is None)
-        }
+        telemetry_records = {}
+        for key, record in records.items():
+            if record.get("run", {}).get("_ci_provider") == CLI_PROVIDER:
+                continue
+            phase = record.get("phase")
+            if phase == "QUEUED" and record.get("ready_at") is None:
+                continue
+            if phase == "FINALIZING":
+                # Keep the task in-flight as RUNNING (no CLEANING timestamp) so
+                # snapshot reconciliation never marks it INFRA_ERROR before TF.
+                record = {**record, "phase": "RUNNING"}
+            telemetry_records[key] = record
         return {
             "records": telemetry_records,
             "sha": self.release_sha or os.environ.get("LITE_ACTIONS_RELEASE_SHA", ""),
@@ -811,56 +823,79 @@ class Router:
             return False
         return True
 
-    def _deliver_progress(self, key, phase):
-        r = self.state.read().get(key)
-        if not r or r.get("last_sent_phase") == phase:
-            return
-        is_cli = r["run"].get("_ci_provider") == CLI_PROVIDER
-        try:
-            extra_state = {}
-            if getattr(self, "_broker_active", False) is True:
-                ident = self.broker.post_progress(
-                    r["run"],
-                    r["item"],
-                    r["digest"],
-                    phase,
-                    r.get("progress_id"),
-                )
-            elif is_cli:
-                allocation = r.get("allocation")
-                nodes = (
-                    [a["host_id"] for a in allocation]
-                    if allocation is not None
-                    else None
-                )
-                resp = self.client_for(r["run"]).send_progress(
-                    str(r["run"]["id"]), phase, allocation=nodes
-                )
-                if resp is None:
+    def _progress_key_lock(self, key):
+        guard = getattr(self, "_progress_locks_guard", None)
+        if guard is None:
+            return None
+        with guard:
+            lock = self._progress_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._progress_locks[key] = lock
+            return lock
+
+    def _deliver_progress(self, key, phase, *, async_delivery=False):
+        lock = self._progress_key_lock(key)
+        with lock if lock is not None else ExitStack():
+            r = self.state.read().get(key)
+            if not r or r.get("last_sent_phase") == phase:
+                return
+            if async_delivery and r.get("phase") != phase:
+                return
+            is_cli = r["run"].get("_ci_provider") == CLI_PROVIDER
+            try:
+                extra_state = {}
+                if getattr(self, "_broker_active", False) is True:
+                    ident = self.broker.post_progress(
+                        r["run"],
+                        r["item"],
+                        r["digest"],
+                        phase,
+                        r.get("progress_id"),
+                    )
+                elif is_cli:
+                    allocation = r.get("allocation")
+                    nodes = (
+                        [a["host_id"] for a in allocation]
+                        if allocation is not None
+                        else None
+                    )
+                    resp = self.client_for(r["run"]).send_progress(
+                        str(r["run"]["id"]), phase, allocation=nodes
+                    )
+                    if resp is None:
+                        return
+                    ident = r.get("progress_id") or f"cli:{r['run']['id']}"
+                    if isinstance(resp, dict):
+                        cc_to = resp.get("timeout_minute")
+                        if type(cc_to) is int and 1 <= cc_to <= CLI_MAX_TIMEOUT_MINUTES:
+                            extra_state["cli_effective_timeout_minute"] = cc_to
+                else:
+                    ident = progress(
+                        self.client_for(r["run"]),
+                        r["run"],
+                        r["item"],
+                        r["digest"],
+                        phase,
+                        r.get("progress_id"),
+                    )
+                latest = self.state.read().get(key)
+                if not latest:
                     return
-                ident = r.get("progress_id") or f"cli:{r['run']['id']}"
-                if isinstance(resp, dict):
-                    cc_to = resp.get("timeout_minute")
-                    if type(cc_to) is int and 1 <= cc_to <= CLI_MAX_TIMEOUT_MINUTES:
-                        extra_state["cli_effective_timeout_minute"] = cc_to
-            else:
-                ident = progress(
-                    self.client_for(r["run"]),
-                    r["run"],
-                    r["item"],
-                    r["digest"],
-                    phase,
-                    r.get("progress_id"),
-                )
-            self.state.update(
-                key, progress_id=ident, last_sent_phase=phase, **extra_state
-            )
-        except urllib.error.HTTPError as exc:
-            if is_cli and exc.code == 409:
-                raise
-            logging.warning("progress pending for %s", key)
-        except Exception:
-            logging.warning("progress pending for %s", key)
+                updates = {}
+                if ident and (not async_delivery or not latest.get("progress_id")):
+                    updates["progress_id"] = ident
+                if not async_delivery or latest.get("phase") == phase:
+                    updates["last_sent_phase"] = phase
+                    updates.update(extra_state)
+                if updates:
+                    self.state.update(key, **updates)
+            except urllib.error.HTTPError as exc:
+                if is_cli and exc.code == 409 and not async_delivery:
+                    raise
+                logging.warning("progress pending for %s", key)
+            except Exception:
+                logging.warning("progress pending for %s", key)
 
     def transition(self, key, phase, **fields):
         self.state.update(key, phase=phase, **fields)
@@ -881,11 +916,13 @@ class Router:
         )
         if async_ok:
             try:
-                self._progress_pool.submit(self._deliver_progress, key, phase)
+                self._progress_pool.submit(
+                    self._deliver_progress, key, phase, async_delivery=True
+                )
                 return
             except RuntimeError:
                 return
-        self._deliver_progress(key, phase)
+        self._deliver_progress(key, phase, async_delivery=False)
 
     def maybe_ack(self, key, r):
         """Persist intent before POST. A retry confirms uncertain delivery before writing."""
@@ -1200,6 +1237,62 @@ class Router:
                 self.plans[cleanup_identity] = cleanup_plan
             self._admit_plan({**run, "_ci_plan_stage": "cleanup"}, cleanup_plan)
 
+    def _snapshot_busy(self, pool, records, blocked, *, phases=("RESERVED", "RUNNING")):
+        coord_active = getattr(self, "_coordinator_active", False) is True
+        draining = set(self.draining)
+        active_allocs = []
+        seen_ids: set[str] = set()
+        if coord_active:
+            draining.update(self.coordinator.all_draining_resources())
+            for doc in self.coordinator.all_active_leases():
+                alloc = doc.get("allocation") or []
+                if not alloc:
+                    continue
+                active_allocs.append(alloc)
+                if doc.get("lease_id"):
+                    seen_ids.add(f"lease:{doc['lease_id']}")
+                if doc.get("task_key"):
+                    seen_ids.add(f"task:{doc['task_key']}")
+        for rec_key, r in records.items():
+            if r.get("phase") not in phases:
+                continue
+            alloc = r.get("allocation") or []
+            if not alloc:
+                continue
+            lease_id = (r.get("runtime") or {}).get("lease_id")
+            if (lease_id and f"lease:{lease_id}" in seen_ids) or (
+                f"task:{rec_key}" in seen_ids
+            ):
+                continue
+            active_allocs.append(alloc)
+        return draining, busy_resources_for_pool(
+            pool, active_allocs, extra_busy=draining | blocked
+        )
+
+    def _pool_has_free_slot(self, case, records):
+        pool_name = case["pool"]
+        pool = self.pools.get(pool_name)
+        if not pool:
+            return False
+        try:
+            target_pools, _ = _filter_pool_nodes(
+                case, {pool_name: pool}, include_paused=False, limit=1
+            )
+        except ValueError:
+            return False
+        blocked = set()
+        if self.quarantine_enabled:
+            for r in records.values():
+                if r.get("quarantined"):
+                    blocked.update(resource_keys(r.get("allocation") or []))
+        _, busy = self._snapshot_busy(
+            target_pools[pool_name],
+            records,
+            blocked,
+            phases=("RESERVED", "STAGING", "RUNNING", "CLEANING"),
+        )
+        return bool(candidates(case, target_pools, exclude_resources=busy, limit=1))
+
     def claim(self, case, *, key=None, preferred_hosts=None):
         target_pools, _ = _filter_pool_nodes(
             case, self.pools, include_paused=True, limit=1
@@ -1213,35 +1306,7 @@ class Router:
                 blocked.update(resource_keys(r.get("allocation") or []))
 
         def snapshot_busy():
-            draining = set(self.draining)
-            active_allocs = []
-            seen_ids: set[str] = set()
-            if coord_active:
-                draining.update(self.coordinator.all_draining_resources())
-                for doc in self.coordinator.all_active_leases():
-                    alloc = doc.get("allocation") or []
-                    if not alloc:
-                        continue
-                    active_allocs.append(alloc)
-                    if doc.get("lease_id"):
-                        seen_ids.add(f"lease:{doc['lease_id']}")
-                    if doc.get("task_key"):
-                        seen_ids.add(f"task:{doc['task_key']}")
-            for rec_key, r in records.items():
-                if r.get("phase") not in {"RESERVED", "RUNNING"}:
-                    continue
-                alloc = r.get("allocation") or []
-                if not alloc:
-                    continue
-                lease_id = (r.get("runtime") or {}).get("lease_id")
-                if (lease_id and f"lease:{lease_id}" in seen_ids) or (
-                    f"task:{rec_key}" in seen_ids
-                ):
-                    continue
-                active_allocs.append(alloc)
-            return draining, busy_resources_for_pool(
-                pool, active_allocs, extra_busy=draining | blocked
-            )
+            return self._snapshot_busy(pool, records, blocked)
 
         now = time.time()
         temp_unavailable = {
@@ -1406,6 +1471,10 @@ class Router:
             self._prep_results.pop(key, None)
         if hasattr(self, "_prep_retry_at"):
             self._prep_retry_at.pop(key, None)
+        guard = getattr(self, "_progress_locks_guard", None)
+        if guard is not None:
+            with guard:
+                self._progress_locks.pop(key, None)
         if getattr(self, "_coordinator_active", False) is True:
             self.coordinator.clear_production_waiter(key)
         r = self.state.read()[key]
@@ -1546,10 +1615,10 @@ class Router:
             **extra_fields,
         )
 
-    def _approved_env(self, run, item, r, case, *, archive=None):
+    def _approved_env(self, run, item, r, case, *, archive=None, validated=False):
         if "env_vars" in item:
             raw_env = item["env_vars"]
-            if run.get("_ci_provider") == "gitcode":
+            if not validated and run.get("_ci_provider") == "gitcode":
                 self.client_for(run).validate_current(run)
         else:
             source_repo = run.get("_ci_repo", REPO)
@@ -1565,7 +1634,7 @@ class Router:
                     definition = verify_definition(
                         resolved, item, r["defaults"], repo=source_repo
                     )
-            if run.get("_ci_provider") == "gitcode":
+            if not validated and run.get("_ci_provider") == "gitcode":
                 self.client_for(run).validate_current(run)
             raw_env = definition["env_vars"]
         from ci_core.registry import approve_case_environment
@@ -1607,12 +1676,47 @@ class Router:
                     return nodes
         return nodes
 
+    def _prewarm_once(self, dedup_key, fn):
+        """Coalesce concurrent prewarms of the same artifact/image on the same node."""
+        now = time.monotonic()
+        with self._prewarm_lock:
+            cached = self._prewarm_done.get(dedup_key)
+            if cached is not None and now - cached[0] < 300.0:
+                return cached[1]
+            inflight = self._prewarm_inflight.get(dedup_key)
+            if inflight is None:
+                inflight = threading.Event()
+                self._prewarm_inflight[dedup_key] = inflight
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            inflight.wait(timeout=300.0)
+            with self._prewarm_lock:
+                cached = self._prewarm_done.get(dedup_key)
+                return cached[1] if cached is not None else False
+        ok = False
+        try:
+            ok = bool(fn())
+            return ok
+        finally:
+            with self._prewarm_lock:
+                if ok:
+                    self._prewarm_done[dedup_key] = (time.monotonic(), True)
+                self._prewarm_inflight.pop(dedup_key, None)
+            inflight.set()
+
     def _prewarm_nodes(
         self, case, pool_snapshot, *, image_ref=None, archive=None, sha=None
     ):
         nodes = self._candidate_nodes_for_prewarm(case, pool_snapshot)
         if not nodes or (not image_ref and archive is None):
             return set()
+        checksum = (
+            hashlib.sha256(archive.read_bytes()).hexdigest()
+            if archive is not None and sha
+            else None
+        )
 
         def _warm_one(node):
             ok = True
@@ -1629,10 +1733,24 @@ class Router:
                         if not cid:
                             return None
                         target = {**node, "ssh": f"{node['ssh']}/{cid}"}
-                    ok = prewarm_archive_cache(target, sroot, archive, sha) and ok
+                    ok = (
+                        self._prewarm_once(
+                            ("archive", target["ssh"], sroot, sha, checksum),
+                            lambda: prewarm_archive_cache(
+                                target, sroot, archive, sha, checksum=checksum
+                            ),
+                        )
+                        and ok
+                    )
                 if image_ref:
-                    ok = agent_prewarm(node, image_ref) and ok
-            except (Exception, AssertionError):
+                    ok = (
+                        self._prewarm_once(
+                            ("image", node["ssh"], image_ref),
+                            lambda: agent_prewarm(node, image_ref),
+                        )
+                        and ok
+                    )
+            except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
                 return None
             return node["host_id"] if ok else None
 
@@ -1681,7 +1799,7 @@ class Router:
             )
             res["resolved_image_ref"] = resolved["image_ref"]
         if "env_vars" in item:
-            res["verified_env"] = self._approved_env(run, item, r, case)
+            res["verified_env"] = self._approved_env(run, item, r, case, validated=True)
         sha = run.get("_ci_execution_sha", run["head_sha"])
         with tempfile.TemporaryDirectory(prefix="lite-offcard-prep-") as tmp:
             archive = resolve_run_archive(
@@ -1689,7 +1807,7 @@ class Router:
             )
             if "verified_env" not in res:
                 res["verified_env"] = self._approved_env(
-                    run, item, r, case, archive=archive
+                    run, item, r, case, archive=archive, validated=True
                 )
             tmp_resolved = Path(tmp).resolve()
             arc_resolved = Path(archive).resolve()
@@ -1729,23 +1847,30 @@ class Router:
                     ["CI Run ended or source changed before launch"],
                 )
                 continue
-            except (urllib.error.URLError, OSError, TimeoutError):
-                self._prep_retry_at[key] = time.time() + 15
-                continue
-            except RuntimeError as exc:
-                if "temporarily unavailable" in str(exc).lower():
+            except urllib.error.HTTPError as exc:
+                if exc.code == 429 or exc.code >= 500:
                     self._prep_retry_at[key] = time.time() + 15
                     continue
                 self.finish(
                     key,
                     "INFRA_ERROR",
                     125,
-                    [f"{type(exc).__name__}: {str(exc)[:240]}"],
+                    [f"HTTPError: {exc.code}"],
                     True,
                 )
                 continue
+            except (urllib.error.URLError, OSError):
+                self._prep_retry_at[key] = time.time() + 15
+                continue
             except Exception as exc:
-                logging.exception("off-card preparation failed %s", key)
+                if (
+                    isinstance(exc, RuntimeError)
+                    and "temporarily unavailable" in str(exc).lower()
+                ):
+                    self._prep_retry_at[key] = time.time() + 15
+                    continue
+                if not isinstance(exc, RuntimeError):
+                    logging.exception("off-card preparation failed %s", key)
                 self.finish(
                     key,
                     "INFRA_ERROR",
@@ -1761,16 +1886,19 @@ class Router:
                 self.state.update(key, ready_at=now, queued_at=now)
 
     def _reap_post_tasks(self):
-        for key, fut in list(self._post_futures.items()):
-            if not fut.done():
-                continue
-            self._post_futures.pop(key, None)
+        with self._post_lock:
+            done = [
+                (key, self._post_futures.pop(key))
+                for key, fut in list(self._post_futures.items())
+                if fut.done()
+            ]
+        for key, fut in done:
             try:
                 fut.result()
             except Exception:
                 logging.exception("post-finalize failed for %s", key)
 
-    def _finish_execution(self, key, item, execution, cancel):
+    def _finish_execution(self, key, item, execution, cancelled):
         is_cli = item["kind"] == "cli"
         if is_cli:
             valid = True
@@ -1780,7 +1908,7 @@ class Router:
             valid = case_passed(execution.log, item["test_id"])
         status = (
             "CANCELLED"
-            if cancel.is_set() or execution.exit_code == 130
+            if cancelled or execution.exit_code == 130
             else "TIMED_OUT"
             if execution.exit_code == 124
             else "INFRA_ERROR"
@@ -2020,11 +2148,12 @@ class Router:
                     lease = None
                 self.state.update(key, phase="FINALIZING")
                 post_fn = execution.post_finalize
+                was_cancelled = cancel.is_set() or execution.exit_code == 130
 
                 def _run_post():
                     try:
                         final_exec = post_fn()
-                        self._finish_execution(key, item, final_exec, cancel)
+                        self._finish_execution(key, item, final_exec, was_cancelled)
                     except Exception as exc:
                         logging.exception("async finalize failed for %s", key)
                         self.finish(
@@ -2036,13 +2165,14 @@ class Router:
                             finished_at=execution.npu_finished_at,
                         )
 
-                post_fut = self.post_pool.submit(_run_post)
-                self._post_futures[key] = post_fut
+                with self._post_lock:
+                    post_fut = self.post_pool.submit(_run_post)
+                    self._post_futures[key] = post_fut
                 post_fut.add_done_callback(lambda _: self._notify_wake())
                 self._notify_wake()
                 return
             self.transition(key, "CLEANING")
-            self._finish_execution(key, item, execution, cancel)
+            self._finish_execution(key, item, execution, cancel.is_set())
         except (ExternalNpuOccupancy, StageDiskLow) as exc:
             if launched:
                 self.finish(
@@ -2128,6 +2258,12 @@ class Router:
                 del self.active[key]
                 self.preflight.pop(key, None)
 
+    def _build_runtime_case(self, item, record):
+        case = runtime_case(item, self.pools, self.worker)
+        if record.get("plan_image"):
+            case["plan_image"] = record["plan_image"]
+        return case
+
     def pump(self):
         self._complete_active()
         self._reap_preparations()
@@ -2184,17 +2320,18 @@ class Router:
             broker_active = getattr(self, "_broker_active", False) is True
             # Off-card CPU preparation runs asynchronously even when the pool is
             # currently busy, and never adds to blocked_pools.
+            prep = None
             if not light and not broker_active:
                 if key in self._prep_futures:
+                    if pool and is_smoke and r.get("ready_at") is not None:
+                        blocked_pools.add(queue)
                     continue
                 if self._prep_retry_at.get(key, 0) > time.time():
                     continue
                 prep = self._prep_results.get(key)
                 if prep is None:
                     try:
-                        prep_case = runtime_case(item, self.pools, self.worker)
-                        if r.get("plan_image"):
-                            prep_case["plan_image"] = r["plan_image"]
+                        prep_case = self._build_runtime_case(item, r)
                         pool_snapshot = deepcopy(self.pools[prep_case["pool"]])
                     except Exception as exc:
                         self.finish(
@@ -2217,21 +2354,6 @@ class Router:
                     self._prep_futures[key] = fut
                     fut.add_done_callback(lambda _: self._notify_wake())
                     continue
-                needs_fresh = r["run"].get("_ci_provider") == "gitcode" or bool(
-                    r["run"].get("_ci_source")
-                )
-                if (
-                    needs_fresh
-                    and time.monotonic() - prep["checked_at"] > FRESHNESS_TTL_SECONDS
-                ):
-                    fut = self.prep_pool.submit(
-                        self._refresh_freshness, deepcopy(r), dict(prep)
-                    )
-                    self._prep_futures[key] = fut
-                    fut.add_done_callback(lambda _: self._notify_wake())
-                    if pool and is_smoke and r.get("ready_at") is not None:
-                        blocked_pools.add(queue)
-                    continue
             if queue in blocked_pools:
                 continue
             count = sum(
@@ -2249,11 +2371,27 @@ class Router:
             try:
                 case = None
                 if not light:
-                    case = runtime_case(item, self.pools, self.worker)
-                    if r.get("plan_image"):
-                        case["plan_image"] = r["plan_image"]
-                    prep = self._prep_results.get(key) if not broker_active else None
+                    case = self._build_runtime_case(item, r)
                     if prep is not None:
+                        needs_fresh = r["run"].get("_ci_provider") == "gitcode" or bool(
+                            r["run"].get("_ci_source")
+                        )
+                        if (
+                            needs_fresh
+                            and time.monotonic() - prep["checked_at"]
+                            > FRESHNESS_TTL_SECONDS
+                        ):
+                            if not self._pool_has_free_slot(case, records):
+                                blocked_pools.add(queue)
+                                continue
+                            fut = self.prep_pool.submit(
+                                self._refresh_freshness, deepcopy(r), dict(prep)
+                            )
+                            self._prep_futures[key] = fut
+                            fut.add_done_callback(lambda _: self._notify_wake())
+                            if pool and is_smoke:
+                                blocked_pools.add(queue)
+                            continue
                         if prep.get("resolved_image_ref"):
                             case["resolved_image_ref"] = prep["resolved_image_ref"]
                         if "verified_env" in prep:
@@ -2538,9 +2676,11 @@ class Router:
         self.flush()
 
     def has_active_work(self):
+        with self._post_lock:
+            has_post = bool(self._post_futures)
         return bool(
             self.active
-            or self._post_futures
+            or has_post
             or (self.supervisor and self.supervisor.has_test_workers())
         )
 

@@ -177,7 +177,11 @@ def ordered_queued(records):
         if not any("queue_rank" in record for _, record in members):
             continue
         ranked = sorted(
-            members, key=lambda member: member[1].get("queue_rank", float("inf"))
+            members,
+            key=lambda member: (
+                0 if member[1].get("ready_at") is not None else 1,
+                member[1].get("queue_rank", float("inf")),
+            ),
         )
         for pos, member in zip(positions, ranked):
             schedule[pos] = member
@@ -319,7 +323,11 @@ class JobState:
                     seq += 1
                 ranks = {}
                 for key, record in current.items():
-                    if key != _META and "queue_rank" in record:
+                    if (
+                        key != _META
+                        and record.get("phase") == "QUEUED"
+                        and "queue_rank" in record
+                    ):
                         queue = queue_identity(record)
                         ranks[queue] = max(ranks.get(queue, 0), record["queue_rank"])
                 inserted = []
@@ -334,7 +342,11 @@ class JobState:
                     current[key] = {"admission_seq": seq}
                     _apply_fields(current[key], fields)
                     queue = queue_identity(fields)
-                    if queue in ranks and "queue_rank" not in current[key]:
+                    if (
+                        queue in ranks
+                        and fields.get("item", {}).get("kind") != "cli"
+                        and "queue_rank" not in current[key]
+                    ):
                         ranks[queue] += 1
                         current[key]["queue_rank"] = ranks[queue]
                     inserted.append(key)

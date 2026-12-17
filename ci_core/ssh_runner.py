@@ -1037,39 +1037,42 @@ def stage(
     return dest
 
 
-def prewarm_archive_cache(node: dict, stage_root: str, archive: Path, sha: str) -> bool:
+def prewarm_archive_cache(
+    node: dict,
+    stage_root: str,
+    archive: Path,
+    sha: str,
+    *,
+    checksum: str | None = None,
+) -> bool:
     """Populate node `.archive-cache` off-card so on-card `stage()` hits locally."""
     host = node["ssh"]
     cache_dir = f"{stage_root}/.archive-cache"
-    checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
-    cache_file = f"{cache_dir}/{sha}.{checksum[:12]}.tar.gz"
+    digest = checksum or hashlib.sha256(archive.read_bytes()).hexdigest()
+    cache_file = f"{cache_dir}/{sha}.{digest[:12]}.tar.gz"
     hit = ssh(
         host,
         f"test -f {q(cache_file)} && "
-        f"test {q(checksum)} = \"$(sha256sum {q(cache_file)} | cut -d ' ' -f1)\"",
+        f"test {q(digest)} = \"$(sha256sum {q(cache_file)} | cut -d ' ' -f1)\"",
         timeout=60,
         check=False,
     )
     if hit.returncode == 0:
         return True
     cache_tmp = f"{cache_dir}/.{sha}.{os.getpid()}.{threading.get_ident()}.prewarm.tmp"
-    ssh(host, f"mkdir -p -- {q(cache_dir)}", timeout=60)
+    upload_cmd = (
+        f"mkdir -p -- {q(cache_dir)} && "
+        f"trap 'rm -f -- {q(cache_tmp)}' EXIT && "
+        f"cat > {q(cache_tmp)} && "
+        f"test {q(digest)} = \"$(sha256sum {q(cache_tmp)} | cut -d ' ' -f1)\" && "
+        f"mv -f -- {q(cache_tmp)} {q(cache_file)} && "
+        f"{{ (ls -1t {q(cache_dir)}/*.tar.gz 2>/dev/null | tail -n +11 | xargs -r rm -f) >/dev/null 2>&1 || true; }}"
+    )
     from ci_core.transport import run as transport_run
 
     with archive.open("rb") as source:
-        transport_run(host, f"cat > {q(cache_tmp)}", stdin=source, timeout=900)
-    promote = ssh(
-        host,
-        f"test {q(checksum)} = \"$(sha256sum {q(cache_tmp)} | cut -d ' ' -f1)\" && "
-        f"mv -f -- {q(cache_tmp)} {q(cache_file)} && "
-        f"(ls -1t {q(cache_dir)}/*.tar.gz 2>/dev/null | tail -n +11 | xargs -r rm -f) >/dev/null 2>&1 || true",
-        timeout=60,
-        check=False,
-    )
-    if promote.returncode != 0:
-        ssh(host, f"rm -f -- {q(cache_tmp)}", timeout=30, check=False)
-        return False
-    return True
+        res = transport_run(host, upload_cmd, stdin=source, timeout=900, check=False)
+    return res.returncode == 0
 
 
 def remote_command(

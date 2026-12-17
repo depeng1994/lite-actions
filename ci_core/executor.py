@@ -1633,27 +1633,11 @@ def _execute_via_agent(case: dict, run: dict, *, root: Path = BASE) -> Execution
                 npu_done_at = int(time.time())
 
                 def _post_finalize() -> Execution:
-                    try:
-                        with logfile.open("a", encoding="utf-8") as post_stream:
-                            return _run_finalize(
-                                post_stream,
-                                notify_cleaning=False,
-                                npu_done_at=npu_done_at,
-                            )
-                    except Exception as exc:
-                        logging.exception(
-                            "unexpected %s post-finalize failure task=%s",
-                            label,
-                            task_id,
-                        )
-                        return _done(
-                            rc or 125,
-                            [
-                                f"{label} finalize error: {type(exc).__name__}: {str(exc)[:180]}"
-                            ],
-                            release_verified=True,
-                            infra_error=status == "PASS",
-                            npu_finished_at=npu_done_at,
+                    with logfile.open("a", encoding="utf-8") as post_stream:
+                        return _run_finalize(
+                            post_stream,
+                            notify_cleaning=False,
+                            npu_done_at=npu_done_at,
                         )
 
                 return _done(
@@ -2019,7 +2003,9 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                 release_verified = True
             stream.flush()
 
-    def _collect_legacy(npu_done_at: int | None = None) -> Execution:
+    def _collect_legacy(
+        npu_done_at: int | None = None, *, was_cancelled: bool = False
+    ) -> Execution:
         cur_rc = rc
         try:
             from ci_core.config import execution_node
@@ -2071,7 +2057,7 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
             excerpt.append(f"Log collection failed: {type(exc).__name__}")
             if cur_rc == 0:
                 cur_rc = 125
-        if cancel is not None and cancel.is_set() and cur_rc == 0:
+        if was_cancelled and cur_rc == 0:
             cur_rc = 130
         if locator is None and "_ci_worker_address" in run:
             locator = {"host": run["_ci_worker_address"], "path": str(logfile)}
@@ -2086,6 +2072,7 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
             npu_finished_at=npu_done_at,
         )
 
+    was_cancelled = cancel is not None and cancel.is_set()
     if release_verified and not prelaunch_busy and run.get("_ci_async_finalize"):
         npu_done_at = int(time.time())
         return Execution(
@@ -2095,6 +2082,8 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
             True,
             prelaunch_busy=False,
             npu_finished_at=npu_done_at,
-            post_finalize=lambda: _collect_legacy(npu_done_at),
+            post_finalize=lambda: _collect_legacy(
+                npu_done_at, was_cancelled=was_cancelled
+            ),
         )
-    return _collect_legacy()
+    return _collect_legacy(was_cancelled=was_cancelled)
