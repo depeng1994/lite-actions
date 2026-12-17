@@ -723,6 +723,16 @@ def _bound_host_command(pid, devices, fingerprint, indexing, coverage_devices):
     )
 
 
+def _for_each_node(nodes, fn):
+    if not nodes:
+        return
+    if len(nodes) == 1:
+        fn(nodes[0])
+        return
+    with ThreadPoolExecutor(max_workers=len(nodes)) as pool:
+        list(pool.map(fn, nodes))
+
+
 def _container_event_sink(evidence):
     """Publish complete lines even when multi-node preparation runs concurrently."""
     if evidence is None:
@@ -1371,9 +1381,12 @@ def _execute_via_agent(case: dict, run: dict, *, root: Path = BASE) -> Execution
                 stage = "stage"
                 min_gb = pool.get("stage_min_free_gb", 0)
                 ret_d = pool.get("stage_retention_days", DEFAULT_STAGE_RETENTION_DAYS)
-                for n in nodes if min_gb > 0 else ():
-                    sr.check_stage_disk(
-                        n["ssh"], stage_root_for(pool, n), min_gb, ret_d
+                if min_gb > 0:
+                    _for_each_node(
+                        nodes,
+                        lambda n: sr.check_stage_disk(
+                            n["ssh"], stage_root_for(pool, n), min_gb, ret_d
+                        ),
                     )
                 stage_errors: dict[str, str] = {}
                 with tempfile.TemporaryDirectory(prefix="lite-ci-agent-") as tmp:
@@ -1780,8 +1793,9 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                             if ranks_dispatching
                             else 600,
                         )
+                    poll_wait = 0.5 if not ranks_dispatching else 5.0
                     try:
-                        rc = proc.wait(timeout=min(5.0, remaining))
+                        rc = proc.wait(timeout=min(poll_wait, remaining))
                         break
                     except subprocess.TimeoutExpired:
                         pass
@@ -1843,19 +1857,26 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                 from ci_core.ssh_runner import cancel as cancel_owned
 
                 pool_cfg = pools[case["pool"]]
+                alloc_nodes = (
+                    allocations(case, pools)
+                    if child_started and not prelaunch_busy
+                    else []
+                )
+                task_dir_name = remote_task_name(run) if alloc_nodes else ""
                 all_revoked_hosts: set[str] = set()
                 for attempt in range(3):
                     try:
                         revoke_errors: dict[str, str] = {}
                         revoke_ok = True
-                        if child_started and not prelaunch_busy:
-                            for node in allocations(case, pools):
-                                destination = (
-                                    f"{stage_root_for(pool_cfg, node)}/"
-                                    f"{remote_task_name(run)}"
-                                    f"/node{node['position']}"
-                                )
-                                cancel_owned(node, destination, log_dir.name)
+                        if alloc_nodes:
+                            _for_each_node(
+                                alloc_nodes,
+                                lambda node: cancel_owned(
+                                    node,
+                                    f"{stage_root_for(pool_cfg, node)}/{task_dir_name}/node{node['position']}",
+                                    log_dir.name,
+                                ),
+                            )
                         if launched_lease:
                             nodes_for_revoke = remote_nodes_meta or [
                                 {
@@ -1891,17 +1912,15 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                             if lease_obj is not None:
                                 lease_obj.set_remote_revoked_hosts(all_revoked_hosts)
                             revoke_ok = expected_hosts.issubset(all_revoked_hosts)
-                        if (
-                            child_started
-                            and not prelaunch_busy
-                            and (ranks_dispatching or not launched_lease)
-                        ):
-                            for node in allocations(case, pools):
-                                destination = (
-                                    f"{stage_root_for(pool_cfg, node)}/"
-                                    f"{remote_task_name(run)}/node{node['position']}"
-                                )
-                                owned_processes_gone(node, destination, log_dir.name)
+                        if alloc_nodes and (ranks_dispatching or not launched_lease):
+                            _for_each_node(
+                                alloc_nodes,
+                                lambda node: owned_processes_gone(
+                                    node,
+                                    f"{stage_root_for(pool_cfg, node)}/{task_dir_name}/node{node['position']}",
+                                    log_dir.name,
+                                ),
+                            )
                         if launched_lease and not revoke_ok:
                             for host, detail in sorted(revoke_errors.items()):
                                 stream.write(

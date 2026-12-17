@@ -129,6 +129,7 @@ def main():
         else nullcontext()
     )
     with single_agent(lock_path), work_lock as activity:
+        wake = threading.Event()
         if broker_client is not None:
             router = Router(
                 ROOT,
@@ -138,7 +139,7 @@ def main():
                 deployment_config=cfg,
                 broker_client=broker_client,
             )
-            wake = threading.Event()
+            router.wake = wake
             control = BrokerControlAdapter(broker_client, wake, router.control_view)
             router.control = control
             control.start()
@@ -192,8 +193,8 @@ def main():
                 os.environ.get("LITE_ACTIONS_RESULT_AUTHOR"),
                 deployment_config=cfg,
             )
+            router.wake = wake
             control = None
-            wake = threading.Event()
             if cfg.get("control_center"):
                 from ci_core.control_client import ControlClient
 
@@ -228,10 +229,14 @@ def main():
                         "control center startup deferred (%s)", type(exc).__name__
                     )
         ready_published = False
-        default_poll = "15" if broker_client is not None else "60"
-        min_poll = 15 if broker_client is not None else 60
+        min_poll = (
+            15
+            if broker_client is not None
+            or parse_worker_identity(a.worker_id)["zone"] != "yellow"
+            else 60
+        )
         poll_seconds = max(
-            min_poll, int(os.environ.get("LITE_ACTIONS_POLL_SECONDS", default_poll))
+            min_poll, int(os.environ.get("LITE_ACTIONS_POLL_SECONDS", str(min_poll)))
         )
         next_poll = 0
         try:
@@ -240,19 +245,23 @@ def main():
                     wake.wait(1)
                     wake.clear()
                     continue
+                wake.clear()
                 tick_succeeded = False
+                retry_delay = None
                 try:
                     if time.monotonic() >= next_poll:
                         next_poll = time.monotonic() + poll_seconds
                         router.tick()
-                        if broker_client is not None and control is not None:
-                            control.flush_snapshot()
                         router.control_healthy = True
                         tick_succeeded = True
-                    elif control:
-                        router.consume_control()
+                    else:
+                        if control:
+                            router.consume_control()
                         router.pump()
                         router.flush()
+                    if broker_client is not None and control is not None:
+                        control.flush_snapshot()
+                    retry_delay = router.next_wake_delay()
                 except Exception:
                     router.control_healthy = False
                     logging.exception("worker poll failed")
@@ -281,8 +290,10 @@ def main():
                     fcntl.flock(activity.fileno(), fcntl.LOCK_UN)
                 if a.once:
                     break
-                if wake.wait(max(0, next_poll - time.monotonic())):
-                    wake.clear()
+                wait_seconds = max(0.0, next_poll - time.monotonic())
+                if retry_delay is not None:
+                    wait_seconds = min(wait_seconds, retry_delay)
+                wake.wait(wait_seconds)
         except KeyboardInterrupt:
             pass
         finally:

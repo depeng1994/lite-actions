@@ -260,11 +260,13 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
                 # reclaim loop. It must also requeue, not emit a false FAIL.
                 persistent = True
                 router.state.update(key, unavailable=[])
+                router._external_busy_until.clear()
                 assert_requeued(pump())
                 self.assertEqual(len(dispatcher_calls), 1)
                 self.assertEqual(kills.count((hosts[1], 234567)), 4)
                 persistent = False
                 router.state.update(key, unavailable=[])
+                router._external_busy_until.clear()
                 record = pump()
                 router.flush()
                 self.assertEqual(record["report"]["status"], "PASS")
