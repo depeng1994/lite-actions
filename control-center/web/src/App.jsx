@@ -5,7 +5,7 @@ import { ClusterView, formatClusterOperationDetail, PoolsView, schedulingModeLab
 import { QueueView } from "./QueueView.jsx";
 import { EfficiencyView } from "./EfficiencyView.jsx";
 import {
-  AddNodeDialog, buildClusterOperation, buildScopedOperation, CancelDialog, CancellationReceipt, CaseDialog, CliTaskCancelDialog, ConfigDialog, DeleteUserDialog, ExpediteDialog,
+  AddNodeDialog, buildClusterOperation, buildScopedOperation, CancelDialog, CancellationReceipt, CaseDialog, CliTaskCancelDialog, CliTaskTimelineDetail, ConfigDialog, DeleteUserDialog, ExpediteDialog,
   HistoryDialog, LoginForm, NewUserDialog, PriorityReceipt, QrunPolicyDialog, ResourceDetail, ResetUserKeyDialog, UserKeyDialog,
 } from "./Dialogs.jsx";
 import { dateTimeSecondFormatter, initialCases, initialNodes, initialQueueOrder, poolId, repositories, runs, timelineRuns, workflowKey } from "./formal-data.js";
@@ -647,10 +647,12 @@ export function App() {
   const selectedCliTask = modal?.taskId && cliTasks.find(({ task_id }) => task_id === modal.taskId);
   const dialogProps = { ...viewProps, nodes: route.page === "cluster" ? clusterNodes : nodes, close };
   const renderResourceDetail = (detail) => <ResourceDetail {...detail} cases={cases} config={config} go={go} />;
+  const renderCliTaskDetail = (detail) => <CliTaskTimelineDetail key={detail.taskId} {...detail}
+    cases={cases} config={config} access={access} live={viewProps.live} go={go} locateCliTask={locateCliTask} />;
 
   return <>
     <Header page={route.page} open={open} session={session} theme={theme} setTheme={setTheme} logout={logout} live={dataMode === "live"} />
-    {route.page === "pools" && <PoolsView {...viewProps} renderResourceDetail={renderResourceDetail} renderTimelineDetail={(selected, selectedRun, closeDetail) => {
+    {route.page === "pools" && <PoolsView {...viewProps} cliTasks={cliTasks} renderResourceDetail={renderResourceDetail} renderCliTaskDetail={renderCliTaskDetail} renderTimelineDetail={(selected, selectedRun, closeDetail) => {
       const panelProps = {item: selected, run: selectedRun, access, live: viewProps.live, close: closeDetail, inline: true};
       return selected.historyId
         ? <HistoryDialog key={selected.id} {...panelProps} nodes={nodes} />

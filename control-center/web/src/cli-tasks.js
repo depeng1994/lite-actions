@@ -11,6 +11,23 @@ export const CLI_STATUS_LABEL = {
   cancelled: "已取消",
 };
 
+const LA_CONTAINER_TASK_RE = /^la-([A-Za-z0-9_-]{1,128})-n\d+$/;
+
+export function extractCliTaskIdFromContainer(containerName) {
+  if (typeof containerName !== "string") return null;
+  const match = LA_CONTAINER_TASK_RE.exec(containerName.trim());
+  return match ? match[1] : null;
+}
+
+export function extractCliTaskIdFromOccupants(occupants) {
+  if (!Array.isArray(occupants)) return null;
+  for (const occ of occupants) {
+    const taskId = extractCliTaskIdFromContainer(occ?.container_name);
+    if (taskId) return taskId;
+  }
+  return null;
+}
+
 export const ACTIVE_CLI_STATUSES = new Set(["queued", "staging", "running", "cancelling"]);
 export const IN_FLIGHT_CLI_STATUSES = new Set(["staging", "running", "cancelling"]);
 

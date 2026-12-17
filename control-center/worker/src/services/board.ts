@@ -490,13 +490,30 @@ export async function timeline(context: Context): Promise<Timeline> {
   const occupancyRows = (results[7]?.results ?? []) as unknown as Array<OccupancyBlock & {
     worker_id: WorkerId; pool_name: string; host_id: string; devices_json: string; occupants_json?: string | null;
   }>;
-  const occupancy = new Map<string, OccupancyBlock[]>();
+  const UNOBSERVED_COALESCE_MAX_GAP_SEC = 90;
+  const occupancy = new Map<string, Array<{block: OccupancyBlock; rawOccupants: string | null}>>();
   for (const {worker_id, pool_name, host_id, devices_json, occupants_json, ...block} of occupancyRows) {
     const key = JSON.stringify([worker_id, pool_name, host_id, devices_json]);
-    const blocks = occupancy.get(key) ?? [];
+    const list = occupancy.get(key) ?? [];
     const occupants = parseOccupants(occupants_json);
-    blocks.push({...block, ...(occupants.length ? {occupants} : {})});
-    occupancy.set(key, blocks);
+    const next: OccupancyBlock = {...block, ...(occupants.length ? {occupants} : {})};
+    const prev = list.at(-1);
+    if (
+      prev
+      && prev.block.close_reason === "unobserved"
+      && prev.block.ended_at == null
+      && prev.rawOccupants
+      && prev.rawOccupants === (occupants_json ?? null)
+      && next.started_at >= prev.block.last_busy_at
+      && next.started_at - prev.block.last_busy_at <= UNOBSERVED_COALESCE_MAX_GAP_SEC
+    ) {
+      prev.block.last_busy_at = Math.max(prev.block.last_busy_at, next.last_busy_at);
+      prev.block.ended_at = next.ended_at;
+      prev.block.close_reason = next.close_reason;
+    } else {
+      list.push({block: next, rawOccupants: occupants_json ?? null});
+    }
+    occupancy.set(key, list);
   }
   const latest = versions.at(-1)?.revision ?? 0;
   const latestPools = JSON.parse(versions.at(-1)?.config_json ?? "{}") as Pools;
@@ -547,7 +564,7 @@ export async function timeline(context: Context): Promise<Timeline> {
           const display = projectDevice(context.now, {
             worker, pool, node, group, observation, leased: activeForGroup.length > 0, draining: groupDraining,
           });
-          if (historyHours > 0) display.occupancy_blocks = occupancy.get(groupKey) ?? [];
+          if (historyHours > 0) display.occupancy_blocks = (occupancy.get(groupKey) ?? []).map(item => item.block);
           let release_at = context.now;
           let uncertain = false;
           for (const {task, detail} of activeForGroup) {

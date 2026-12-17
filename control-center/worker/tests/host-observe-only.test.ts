@@ -233,3 +233,114 @@ test("regular admin can toggle qrun_only on observe-only pool/node with audit lo
   expect(clusterAfterResume.config.private_obs_pool.nodes.find((item: any) => item.host_id === host)?.qrun_only).toBeNull();
   expect(clusterAfterResume.history[0].operation).toEqual({op: "SET_QRUN_ONLY", pool: "private_obs_pool", scope: "pool", qrun_only: true});
 });
+
+test("worker leased IP refresh and snapshot do not split host-reported occupancy on lite-actions share pool", async () => {
+  const cookie = sessionCookie(await signIn("super", "test-super-secret"));
+  const shareHost = "198.51.100.75:10275";
+  const clusterBefore = await (await request("/admin/cluster", {cookie, now: now + 100}, config)).json<{revision: number}>();
+  await publishOp(cookie, clusterBefore.revision, {
+    op: "ADD_POOL",
+    pool: "share_la_pool",
+    value: {
+      owner: "yellow",
+      type: "ascend-a5",
+      enabled: true,
+      visibility: "authenticated",
+      process_indexing: "card",
+      scheduling_mode: "lite-actions",
+      nodes: [{
+        host_id: shareHost,
+        ssh: shareHost,
+        node_ip: "176.176.3.75",
+        network_interface: "enp34s0f1",
+        machine_fingerprint: "3".repeat(64),
+        scheduling_mode: "lite-actions",
+        device_ids: [0, 1, 2, 3, 4, 5, 6, 7],
+        allocation_groups: [{devices: [0, 1, 2, 3, 4, 5, 6, 7], verified: true}],
+      }],
+    },
+  }, now + 100);
+
+  const taskId = "20261217-095520-u001-8e9d";
+  const digest = "sha256:ade25af20123456789abcdef0123456789abcdef0123456789abcdef01234567";
+  expect((await request("/tasks", {
+    headers: {Authorization: `Bearer ${hostToken}`, "X-Lite-User-Id": "u001"},
+    data: {
+      task_id: taskId, version_id: "a1b2c3d4e5f6", task_name: "k3-long-eval", pool: "share_la_pool",
+      nnodes: 2, ngpus_per_node: 8, timeout_minute: 30,
+      image_ref: `10.200.0.209:5000/u001/vllm@${digest}`, image_digest: digest,
+      gitea_repo: "u001/vllm", git_ref: `refs/runs/${taskId}`, git_commit: "a".repeat(40),
+      commands: {"0": "bash run.sh", "1": "bash run.sh"}, env: {global: {MODE: "eval"}},
+    },
+    now: now + 101,
+  }, config)).status).toBe(201);
+
+  const busyCards = Array.from({length: 8}, (_, d) => ({
+    d, st: "busy", occupants: [{u: "u001", c: `la-${taskId}-n0`, p: "python3", m: 24000}],
+  }));
+  const postShareHb = (ts: number) => request("/host/heartbeat", {
+    data: {pool: "share_la_pool", host_id: shareHost, samples: [{ts, cards: busyCards}]},
+    headers: {Authorization: `Bearer ${hostToken}`},
+    now: ts,
+  }, config);
+
+  // Host collector reports continuous busy occupancy, interrupted at T+900s by worker IP(sk=1) refresh + snapshot.
+  const t0 = now + 110;
+  expect((await postShareHb(t0)).status).toBe(200);
+  expect((await postShareHb(t0 + 60)).status).toBe(200);
+  expect((await request("/worker/events", {
+    data: {w: "yellow", i: "abcd1234", ev: [
+      {s: 2, t: "IP", ts: t0 + 75, pool: "share_la_pool", h: shareHost, d: [0, 1, 2, 3, 4, 5, 6, 7], sk: 1, qu: 1, v: 0, mc: 0, lo: t0 + 75, pr: 2},
+    ]},
+    headers: {Authorization: `Bearer ${yellowToken}`},
+    now: t0 + 75,
+  }, config)).status).toBe(200);
+  expect((await postShareHb(t0 + 90)).status).toBe(200);
+  expect((await request("/worker/snapshots", {
+    data: {w: "yellow", i: "abcd1234", sid: "aa11bb22cc", p: 1, n: 1, seq: 2, kind: "device", items: []},
+    headers: {Authorization: `Bearer ${yellowToken}`},
+    now: t0 + 95,
+  }, config)).status).toBe(200);
+
+  // Timeline must keep a single gap-free interval and preserve host occupancy + worker quarantine.
+  const latestRev = (await (await request("/admin/cluster", {cookie, now: t0 + 95}, config)).json<{revision: number}>()).revision;
+  await db.prepare("UPDATE workers SET applied_rev=? WHERE worker_id='yellow'").bind(latestRev).run();
+  const tl = await (await request("/admin/timeline?history_hours=72", {cookie, now: t0 + 100}, config)).json<Timeline>();
+  const group = tl.workers.find(w => w.worker_id === "yellow")?.pools.find(p => p.pool_name === "share_la_pool")?.nodes[0]?.device_groups[0];
+  expect(group?.quarantined).toBe(true);
+  expect(group?.occupancy_blocks).toEqual([{
+    started_at: t0,
+    last_busy_at: t0 + 90,
+    ended_at: null,
+    close_reason: null,
+    occupants: [{username: "u001", container_name: `la-${taskId}-n0`, cards: [0, 1, 2, 3, 4, 5, 6, 7]}],
+  }]);
+
+  // Pre-existing short (<=90s) unobserved split with identical occupants is coalesced on timeline read,
+  // while genuine idle gaps stay separate.
+  const occJson = JSON.stringify([{username: "u001", container_name: `la-${taskId}-n0`, cards: [0, 1, 2, 3, 4, 5, 6, 7]}]);
+  const histStart = t0 - 1200;
+  await db.batch([
+    db.prepare(`INSERT INTO device_occupancy_intervals(worker_id,pool_name,host_id,devices_json,started_at,last_busy_at,ended_at,close_reason,occupants_json)
+      VALUES ('yellow','share_la_pool',?,'[0,1,2,3,4,5,6,7]',?,?,NULL,'unobserved',?)`).bind(shareHost, histStart, histStart + 900, occJson),
+    db.prepare(`INSERT INTO device_occupancy_intervals(worker_id,pool_name,host_id,devices_json,started_at,last_busy_at,ended_at,close_reason,occupants_json)
+      VALUES ('yellow','share_la_pool',?,'[0,1,2,3,4,5,6,7]',?,?,?,'idle',?)`).bind(shareHost, histStart + 935, histStart + 1050, histStart + 1060, occJson),
+  ]);
+  const tlCoalesced = await (await request("/admin/timeline?history_hours=72", {cookie, now: t0 + 105}, config)).json<Timeline>();
+  const mergedBlocks = tlCoalesced.workers.find(w => w.worker_id === "yellow")?.pools.find(p => p.pool_name === "share_la_pool")?.nodes[0]?.device_groups[0]?.occupancy_blocks;
+  expect(mergedBlocks).toHaveLength(2);
+  expect(mergedBlocks?.[0]).toMatchObject({
+    started_at: histStart,
+    last_busy_at: histStart + 1050,
+    ended_at: histStart + 1060,
+    close_reason: "idle",
+  });
+
+  // Public single CLI task detail endpoint masks commands/env; admin endpoint exposes them.
+  const pubTask = await (await request(`/public/cli-tasks/${taskId}`, {now: t0 + 105}, config)).json<any>();
+  expect(pubTask).toMatchObject({task_id: taskId, task_name: "k3-long-eval", nnodes: 2, ngpus_per_node: 8});
+  expect(pubTask.commands).toBeUndefined();
+  expect(pubTask.env).toBeUndefined();
+  const adminTask = await (await request(`/tasks/${taskId}`, {cookie, now: t0 + 105}, config)).json<any>();
+  expect(adminTask).toMatchObject({task_id: taskId, task_name: "k3-long-eval", commands: {"0": "bash run.sh", "1": "bash run.sh"}});
+});
