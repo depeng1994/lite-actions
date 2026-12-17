@@ -123,7 +123,7 @@
       "day_timeout_min": 30,
       "night_timeout_min": 120,
       "night_start_hour": 22,
-      "night_end_hour": 8
+      "night_end_hour": 9
     },
     "notes": "faster-rsi A5 private nodes (a5-290..294, a5-299) and A5 400G qrun nodes (a5-271..274, a5-276..282, a5-284..286). Observe-only via host npu-collector; switching a node to lite-actions automatically drains and migrates it into a5-share-blue.",
     "nodes": [
@@ -479,7 +479,7 @@
       "day_timeout_min": 30,
       "night_timeout_min": 120,
       "night_start_hour": 22,
-      "night_end_hour": 8
+      "night_end_hour": 9
     },
     "stage_min_free_gb": 50,
     "runtime_env": {

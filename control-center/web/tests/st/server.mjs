@@ -33,7 +33,7 @@ const node = (host_id, devices) => ({
 const observePool = "private_observe_blue";
 const observeHostIdle = "192.0.2.10:10290";
 const observeHostBusy = "192.0.2.11:10291";
-const qrunPolicy = { day_timeout_min: 30, night_timeout_min: 120, night_start_hour: 22, night_end_hour: 8 };
+const qrunPolicy = { day_timeout_min: 30, night_timeout_min: 120, night_start_hour: 22, night_end_hour: 9 };
 const pools = {
   [pool]: { owner: "blue", enabled: true, type: "ascend-a3", process_indexing: "card-die", nodes: [node(host, groups), node(blueHost2, [[0, 1], [10, 11]]), node("192.0.2.3:22", [])] },
   [observePool]: {

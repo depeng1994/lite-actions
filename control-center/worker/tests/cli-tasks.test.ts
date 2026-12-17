@@ -196,7 +196,7 @@ test("E07 cancel transitions queued immediately and keeps running in cancelling 
     data: {status: "running"},
     now: BASE_NOW + 4,
   }, envConfig);
-  expect(await midReport.json()).toEqual({ok: true, status: "cancelling", cancel_requested: true});
+  expect(await midReport.json()).toEqual({ok: true, status: "cancelling", cancel_requested: true, timeout_minute: 30});
 
   // Terminal worker report completes cancellation.
   const finalReport = await request("/worker/tasks/t-cancel-r/report", {
@@ -204,7 +204,7 @@ test("E07 cancel transitions queued immediately and keeps running in cancelling 
     data: {status: "cancelled", exit_codes: {"0": 130, "1": 130}},
     now: BASE_NOW + 5,
   }, envConfig);
-  expect(await finalReport.json()).toEqual({ok: true, status: "cancelled", cancel_requested: false});
+  expect(await finalReport.json()).toEqual({ok: true, status: "cancelled", cancel_requested: false, timeout_minute: 30});
 });
 
 test("E15 admin move-up swaps adjacent queued tasks and returns NOOP at queue head", async () => {
@@ -360,72 +360,99 @@ test("moveCliTaskUp conflict leaves zero partial writes and no duplicate queue_p
   ]);
 });
 
-test("cli task submit and resubmit enforce pool day/night timeout ceiling (default 15m, clamped to policy)", async () => {
-  const policy = {day_timeout_min: 30, night_timeout_min: 120, night_start_hour: 22, night_end_hour: 8};
-  const dayNow = Math.floor(Date.parse("2026-12-15T14:00:00+08:00") / 1000);
-  const nightNow = Math.floor(Date.parse("2026-12-15T23:00:00+08:00") / 1000);
-  expect(resolveEffectiveTimeoutLimitMin(policy, dayNow)).toBe(30);
-  expect(resolveEffectiveTimeoutLimitMin(policy, nightNow)).toBe(120);
-  expect(resolveEffectiveTimeoutLimitMin({...policy, night_start_hour: 8, night_end_hour: 8}, nightNow)).toBe(30);
+test("cli task timeout clamps at dispatch time by busy/idle policy (22:00-09:00 & Sunday idle)", async () => {
+  const policy = {day_timeout_min: 30, night_timeout_min: 120, night_start_hour: 22, night_end_hour: 9};
+  const busyNow = Math.floor(Date.parse("2026-12-17T09:22:00+08:00") / 1000); // Thursday 09:22 (busy)
+  const idleMorning = Math.floor(Date.parse("2026-12-17T08:30:00+08:00") / 1000); // Thursday 08:30 (idle)
+  const idleNight = Math.floor(Date.parse("2026-12-17T22:05:00+08:00") / 1000); // Thursday 22:05 (idle)
+  const idleSunday = Math.floor(Date.parse("2026-12-20T14:00:00+08:00") / 1000); // Sunday 14:00 (all-day idle)
+  expect(resolveEffectiveTimeoutLimitMin(policy, busyNow)).toBe(30);
+  expect(resolveEffectiveTimeoutLimitMin(policy, idleMorning)).toBe(120);
+  expect(resolveEffectiveTimeoutLimitMin(policy, idleNight)).toBe(120);
+  expect(resolveEffectiveTimeoutLimitMin(policy, idleSunday)).toBe(120);
+  expect(resolveEffectiveTimeoutLimitMin({...policy, night_start_hour: 9, night_end_hour: 9}, idleSunday)).toBe(30);
 
   await db.prepare(
     "INSERT INTO pools_configs (revision, sha256, config_json, created_by, created_at) VALUES (2, 'sha-pol', ?, 'admin', ?)",
   ).bind(
     JSON.stringify({"a5-share-blue": {...DEFAULT_POOLS_CONFIG["a5-share-blue"], qrun_policy: policy}}),
-    dayNow,
+    idleMorning,
   ).run();
 
-  // Omitted timeout_minute defaults to 15m.
-  const defPayload = makePayload({task_id: "t-to-def"});
-  delete (defPayload as Record<string, unknown>).timeout_minute;
-  const defResp = await request("/tasks", {
-    method: "POST", headers: hostHeaders("u_to1"), data: defPayload, now: dayNow,
+  // Submitted during idle (08:30) with 118m, kept as 118m while queued, then clamped to 30m when dispatched during busy (09:22).
+  const subIdle = await request("/tasks", {
+    method: "POST", headers: hostHeaders("u_to1"), data: makePayload({task_id: "t-idle-to-busy", timeout_minute: 118}), now: idleMorning,
   }, envConfig);
-  expect(defResp.status).toBe(201);
-  expect((await defResp.json<CliTaskView>()).timeout_minute).toBe(15);
+  expect(subIdle.status).toBe(201);
+  expect((await subIdle.json<CliTaskView>()).timeout_minute).toBe(118);
 
-  // Daytime 90m request clamped to day_timeout_min=30.
-  const dayResp = await request("/tasks", {
-    method: "POST", headers: hostHeaders("u_to1"), data: makePayload({task_id: "t-to-day", timeout_minute: 90}), now: dayNow,
+  const dispatchBusy = await request("/worker/tasks/t-idle-to-busy/report", {
+    method: "POST", headers: workerHeaders("blue"), data: {status: "staging"}, now: busyNow,
   }, envConfig);
-  expect(dayResp.status).toBe(201);
-  expect((await dayResp.json<CliTaskView>()).timeout_minute).toBe(30);
+  expect(dispatchBusy.status).toBe(200);
+  expect((await dispatchBusy.json<{timeout_minute: number}>()).timeout_minute).toBe(30);
+  const afterBusy = await request("/tasks/t-idle-to-busy", {headers: hostHeaders("u_to1"), now: busyNow}, envConfig);
+  expect((await afterBusy.json<CliTaskView>()).timeout_minute).toBe(30);
 
-  // Nighttime 90m request honored (< night_timeout_min=120); 300m clamped to 120.
-  const nightResp = await request("/tasks", {
-    method: "POST", headers: hostHeaders("u_to2"), data: makePayload({task_id: "t-to-night", timeout_minute: 90}), now: nightNow,
-  }, envConfig);
-  expect(nightResp.status).toBe(201);
-  expect((await nightResp.json<CliTaskView>()).timeout_minute).toBe(90);
-
-  const nightClampResp = await request("/tasks", {
-    method: "POST", headers: hostHeaders("u_to2"), data: makePayload({task_id: "t-to-nclamp", timeout_minute: 300}), now: nightNow,
-  }, envConfig);
-  expect(nightClampResp.status).toBe(201);
-  expect((await nightClampResp.json<CliTaskView>()).timeout_minute).toBe(120);
-
-  // Resubmitting nighttime 90m task during daytime clamps to 30m.
-  const resubResp = await request("/tasks/t-to-night/resubmit", {
-    method: "POST", headers: hostHeaders("u_to2"), data: {task_id: "t-to-resub"}, now: dayNow,
+  // Resubmitting a busy-clamped task preserves original requested_timeout_minute (118m) and honors 118m on Sunday dispatch.
+  const resubResp = await request("/tasks/t-idle-to-busy/resubmit", {
+    method: "POST", headers: hostHeaders("u_to1"), data: {task_id: "t-resub-sun"}, now: busyNow,
   }, envConfig);
   expect(resubResp.status).toBe(201);
-  expect((await resubResp.json<CliTaskView>()).timeout_minute).toBe(30);
+  expect((await resubResp.json<CliTaskView>()).timeout_minute).toBe(118);
+  const dispatchResub = await request("/worker/tasks/t-resub-sun/report", {
+    method: "POST", headers: workerHeaders("blue"), data: {status: "staging"}, now: idleSunday,
+  }, envConfig);
+  expect(dispatchResub.status).toBe(200);
+  expect((await dispatchResub.json<{timeout_minute: number}>()).timeout_minute).toBe(118);
 
-  // Pool day_timeout_min < 15 also clamps omitted default (15m -> 10m), and /public/cluster exposes qrun_policy.
-  const tightPolicy = {day_timeout_min: 10, night_timeout_min: 60, night_start_hour: 22, night_end_hour: 8};
+  // Returning a clamped staging task back to queued restores requested_timeout_minute (118m).
+  const requeueBusy = await request("/worker/tasks/t-idle-to-busy/report", {
+    method: "POST", headers: workerHeaders("blue"), data: {status: "queued"}, now: busyNow + 1,
+  }, envConfig);
+  expect(requeueBusy.status).toBe(200);
+  expect((await requeueBusy.json<{timeout_minute: number}>()).timeout_minute).toBe(118);
+
+  // Submitted during busy (09:22) with 90m is NOT prematurely clamped, and honors 90m when dispatched on Sunday afternoon.
+  const subBusy = await request("/tasks", {
+    method: "POST", headers: hostHeaders("u_to2"), data: makePayload({task_id: "t-busy-to-sun", timeout_minute: 90}), now: busyNow,
+  }, envConfig);
+  expect(subBusy.status).toBe(201);
+  expect((await subBusy.json<CliTaskView>()).timeout_minute).toBe(90);
+
+  const dispatchSun = await request("/worker/tasks/t-busy-to-sun/report", {
+    method: "POST", headers: workerHeaders("blue"), data: {status: "staging"}, now: idleSunday,
+  }, envConfig);
+  expect(dispatchSun.status).toBe(200);
+  expect((await dispatchSun.json<{timeout_minute: number}>()).timeout_minute).toBe(90);
+
+  // 300m request dispatched during idle clamps to idle ceiling (120m).
+  await request("/tasks", {
+    method: "POST", headers: hostHeaders("u_to3"), data: makePayload({task_id: "t-idle-clamp", timeout_minute: 300}), now: busyNow,
+  }, envConfig);
+  const dispatchIdle = await request("/worker/tasks/t-idle-clamp/report", {
+    method: "POST", headers: workerHeaders("blue"), data: {status: "staging"}, now: idleNight,
+  }, envConfig);
+  expect((await dispatchIdle.json<{timeout_minute: number}>()).timeout_minute).toBe(120);
+
+  // Omitted timeout defaults to 15m; if pool busy ceiling is 10m, dispatch clamps default 15m -> 10m; /public/cluster exposes qrun_policy.
+  const tightPolicy = {day_timeout_min: 10, night_timeout_min: 60, night_start_hour: 22, night_end_hour: 9};
   await db.prepare(
     "INSERT INTO pools_configs (revision, sha256, config_json, created_by, created_at) VALUES (3, 'sha-pol3', ?, 'admin', ?)",
   ).bind(
     JSON.stringify({"a5-share-blue": {...DEFAULT_POOLS_CONFIG["a5-share-blue"], qrun_policy: tightPolicy}}),
-    dayNow + 1,
+    busyNow + 1,
   ).run();
-  const tightPayload = makePayload({task_id: "t-to-tight"});
-  delete (tightPayload as Record<string, unknown>).timeout_minute;
-  const tightResp = await request("/tasks", {
-    method: "POST", headers: hostHeaders("u_to3"), data: tightPayload, now: dayNow + 1,
+  const defPayload = makePayload({task_id: "t-to-tight"});
+  delete (defPayload as Record<string, unknown>).timeout_minute;
+  const tightSub = await request("/tasks", {
+    method: "POST", headers: hostHeaders("u_to4"), data: defPayload, now: busyNow + 1,
   }, envConfig);
-  expect(tightResp.status).toBe(201);
-  expect((await tightResp.json<CliTaskView>()).timeout_minute).toBe(10);
+  expect((await tightSub.json<CliTaskView>()).timeout_minute).toBe(15);
+  const tightDispatch = await request("/worker/tasks/t-to-tight/report", {
+    method: "POST", headers: workerHeaders("blue"), data: {status: "staging"}, now: busyNow + 2,
+  }, envConfig);
+  expect((await tightDispatch.json<{timeout_minute: number}>()).timeout_minute).toBe(10);
 
   const pubResp = await request("/public/cluster", {headers: hostHeaders()}, envConfig);
   expect(pubResp.status).toBe(200);

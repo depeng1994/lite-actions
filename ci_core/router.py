@@ -20,11 +20,13 @@ from pathlib import Path
 from ci_core.config import (
     DEFAULT_NODE_CAPABILITIES,
     PoolDefaultError,
+    effective_timeout_limit_minutes,
     load_active_pools,
     runtime_case,
     summarize_allocation_assets_group,
 )
 from ci_core.contract import (
+    CLI_MAX_TIMEOUT_MINUTES,
     CLI_PROVIDER,
     LIFECYCLE_KINDS,
     PR_SMOKE_WORKFLOW,
@@ -753,6 +755,7 @@ class Router:
         if r.get("last_sent_phase") == phase:
             return
         try:
+            extra_state = {}
             if getattr(self, "_broker_active", False) is True:
                 ident = self.broker.post_progress(
                     r["run"],
@@ -761,6 +764,23 @@ class Router:
                     phase,
                     r.get("progress_id"),
                 )
+            elif is_cli:
+                allocation = r.get("allocation")
+                nodes = (
+                    [a["host_id"] for a in allocation]
+                    if allocation is not None
+                    else None
+                )
+                resp = self.client_for(r["run"]).send_progress(
+                    str(r["run"]["id"]), phase, allocation=nodes
+                )
+                if resp is None:
+                    return
+                ident = r.get("progress_id") or f"cli:{r['run']['id']}"
+                if isinstance(resp, dict):
+                    cc_to = resp.get("timeout_minute")
+                    if type(cc_to) is int and 1 <= cc_to <= CLI_MAX_TIMEOUT_MINUTES:
+                        extra_state["cli_effective_timeout_minute"] = cc_to
             else:
                 ident = progress(
                     self.client_for(r["run"]),
@@ -769,9 +789,10 @@ class Router:
                     r["digest"],
                     phase,
                     r.get("progress_id"),
-                    allocation=r.get("allocation") if is_cli else None,
                 )
-            self.state.update(key, progress_id=ident, last_sent_phase=phase)
+            self.state.update(
+                key, progress_id=ident, last_sent_phase=phase, **extra_state
+            )
         except urllib.error.HTTPError as exc:
             if is_cli and exc.code == 409:
                 raise
@@ -1457,6 +1478,34 @@ class Router:
                     f"{type(exc).__name__}: {str(exc)[:240]}"
                 )
 
+    def _apply_cli_dispatch_timeout(self, key, case, run):
+        requested_min = max(1, int(case["execution_timeout_seconds"]) // 60)
+        cc_timeout = self.state.read().get(key, {}).get("cli_effective_timeout_minute")
+        if type(cc_timeout) is int and 1 <= cc_timeout <= CLI_MAX_TIMEOUT_MINUTES:
+            effective_min = min(requested_min, cc_timeout)
+        else:
+            with self.config_lock:
+                pool_policy = (self.pools.get(case["pool"]) or {}).get("qrun_policy")
+            limit_min = effective_timeout_limit_minutes(pool_policy)
+            effective_min = min(requested_min, limit_min)
+        effective_seconds = effective_min * 60
+        if effective_seconds == case["execution_timeout_seconds"]:
+            return case
+        logging.info(
+            "clamped CLI task %s timeout %dm -> %dm at dispatch",
+            run["id"],
+            requested_min,
+            effective_min,
+        )
+        updated = {
+            **case,
+            "execution_timeout_seconds": effective_seconds,
+            "timeout_seconds": effective_seconds + 780,
+            "cli": {**case["cli"], "timeout_minute": effective_min},
+        }
+        self.state.update(key, runtime=updated)
+        return updated
+
     def work(self, key, case, lease, cancel, preflight):
         r = self.state.read()[key]
         item = r["item"]
@@ -1600,7 +1649,9 @@ class Router:
                     locator=locator,
                 )
                 return
-            if item["kind"] != "cli":
+            if item["kind"] == "cli":
+                case = self._apply_cli_dispatch_timeout(key, case, run)
+            else:
                 case = {**case, "verified_env": self._approved_env(run, item, r, case)}
             if r.get("plan_image") and "plan_image" not in case:
                 case = {**case, "plan_image": r["plan_image"]}
@@ -1743,6 +1794,8 @@ class Router:
                             phase="QUEUED",
                             allocation=[],
                             quarantined=False,
+                            last_sent_phase=None,
+                            cli_effective_timeout_minute=None,
                             unavailable=[
                                 row
                                 for row in current.get("unavailable", [])

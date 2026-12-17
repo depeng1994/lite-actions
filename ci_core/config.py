@@ -1,11 +1,13 @@
 """Trusted worker ownership, canonical nodes, and existing-container bindings."""
 
+import datetime as dt
 import hashlib
 import json
 import logging
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 
 from ci_core.contract import (
@@ -235,6 +237,10 @@ def _validate_agent_runtime(raw, context):
         )
 
 
+DEFAULT_TIMEOUT_LIMIT_MINUTES = 30
+MAX_TIMEOUT_MINUTES = 1440
+
+
 def _validate_qrun_policy(policy, context):
     if not isinstance(policy, dict) or set(policy) - {
         "day_timeout_min",
@@ -253,12 +259,50 @@ def _validate_qrun_policy(policy, context):
         raise ValueError(f"incomplete {context} qrun_policy")
     for key in ("day_timeout_min", "night_timeout_min"):
         val = policy[key]
-        if type(val) is not int or not 1 <= val <= 1440:
+        if type(val) is not int or not 1 <= val <= MAX_TIMEOUT_MINUTES:
             raise ValueError(f"invalid {context} qrun_policy {key}")
     for key in ("night_start_hour", "night_end_hour"):
         val = policy[key]
         if type(val) is not int or not 0 <= val <= 23:
             raise ValueError(f"invalid {context} qrun_policy {key}")
+
+
+def effective_timeout_limit_minutes(policy, now=None) -> int:
+    """Resolve effective busy/idle timeout ceiling (minutes) in Asia/Shanghai (UTC+8).
+
+    Idle window: daily [night_start_hour, night_end_hour) and all day Sunday.
+    If night_start_hour == night_end_hour, full week uses busy timeout (day_timeout_min).
+    """
+    if not isinstance(policy, dict):
+        return DEFAULT_TIMEOUT_LIMIT_MINUTES
+    day_min = policy.get("day_timeout_min")
+    night_min = policy.get("night_timeout_min")
+    start_h = policy.get("night_start_hour")
+    end_h = policy.get("night_end_hour")
+    if (
+        type(day_min) is not int
+        or not 1 <= day_min <= MAX_TIMEOUT_MINUTES
+        or type(night_min) is not int
+        or not 1 <= night_min <= MAX_TIMEOUT_MINUTES
+        or type(start_h) is not int
+        or not 0 <= start_h <= 23
+        or type(end_h) is not int
+        or not 0 <= end_h <= 23
+    ):
+        return DEFAULT_TIMEOUT_LIMIT_MINUTES
+    if start_h == end_h:
+        return day_min
+    ts = time.time() if now is None else float(now)
+    current = dt.datetime.fromtimestamp(ts, dt.timezone(dt.timedelta(hours=8)))
+    if current.weekday() == 6:
+        return night_min
+    hour = current.hour
+    is_idle = (
+        start_h <= hour < end_h
+        if start_h < end_h
+        else (hour >= start_h or hour < end_h)
+    )
+    return night_min if is_idle else day_min
 
 
 ASSETS_GROUP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
