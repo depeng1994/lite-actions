@@ -19,7 +19,7 @@ from ci_core.control_tasks import ControlCenterTaskClient
 from ci_core.egress_policy import Egress
 from ci_core.gitcode import MultiPlatformClient
 from ci_core.router import Router
-from tests.scenarios import write_workspace
+from tests.scenarios import pump_ready, write_workspace
 
 SHA = "a" * 40
 DIGEST = "b" * 64
@@ -233,6 +233,8 @@ class CliTaskDispatchST(unittest.TestCase):
                 def fake_run(host, script, timeout=90, check=True, stdin=None):
                     action, payload = _parse_agent_cmd(script)
                     calls.append((host, action, payload))
+                    if action == "prewarm":
+                        return _ssh_json({"ok": True})
                     if action == "prepare":
                         if host == hosts[1]:
                             raise RuntimeError("disk I/O error during prepare")
@@ -279,6 +281,8 @@ class CliTaskDispatchST(unittest.TestCase):
             def fake_run(host, script, timeout=90, check=True, stdin=None):
                 action, _payload = _parse_agent_cmd(script)
                 actions_by_host[host].append(action)
+                if action == "prewarm":
+                    return _ssh_json({"ok": True})
                 if action == "prepare":
                     return _ssh_json({"stage_a_ms": 800})
                 if action == "run":
@@ -300,6 +304,7 @@ class CliTaskDispatchST(unittest.TestCase):
             ):
                 router = _make_router(root, server)
                 router.tick()
+                pump_ready(router)
                 self.assertTrue(running_started.wait(3))
                 server.request_cancel(task["task_id"])
                 rec = _drive_until_reported(router)
@@ -329,6 +334,8 @@ class CliTaskDispatchST(unittest.TestCase):
 
             def fake_run(host, script, timeout=90, check=True, stdin=None):
                 action, payload = _parse_agent_cmd(script)
+                if action == "prewarm":
+                    return _ssh_json({"ok": True})
                 if action == "prepare":
                     prepare_payloads[payload["rank"]] = payload
                     return _ssh_json({"stage_a_ms": 1400})
@@ -442,6 +449,8 @@ class CliTaskDispatchST(unittest.TestCase):
 
             def fake_run(host, script, timeout=90, check=True, stdin=None):
                 action, _payload = _parse_agent_cmd(script)
+                if action == "prewarm":
+                    return _ssh_json({"ok": True})
                 if action == "prepare":
                     return _ssh_json({"stage_a_ms": 500})
                 if action == "cancel":
@@ -494,6 +503,8 @@ class CliTaskDispatchST(unittest.TestCase):
 
                 def fake_run(host, script, timeout=90, check=True, stdin=None):
                     action, payload = _parse_agent_cmd(script)
+                    if action == "prewarm":
+                        return _ssh_json({"ok": True})
                     if action == "prepare":
                         seen_prepare_timeouts.append(payload["timeout_seconds"])
                         return _ssh_json({"stage_a_ms": 100})
@@ -605,6 +616,8 @@ class CliTaskDispatchST(unittest.TestCase):
 
             def phase2_run(host, script, timeout=90, check=True, stdin=None):
                 action, payload = _parse_agent_cmd(script)
+                if action == "prewarm":
+                    return _ssh_json({"ok": True})
                 if action == "cancel":
                     cancel_calls.append((host, payload))
                     return _ssh_json({"lease_released": True})

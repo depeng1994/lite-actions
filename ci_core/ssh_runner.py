@@ -130,7 +130,11 @@ def ssh(
 
 
 AGENT_BIN = "lite-actions-agent"
-AGENT_ACTIONS = frozenset({"prepare", "run", "finalize", "cancel", "ensure-ci-image"})
+AGENT_ACTIONS = frozenset(
+    {"prewarm", "prepare", "run", "finalize", "cancel", "ensure-ci-image"}
+)
+_PREWARM_UNSUPPORTED_HOSTS: set[str] = set()
+_PREWARM_UNSUPPORTED_LOCK = threading.Lock()
 _CI_REPO_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")
 _NO_FAILOVER_IMG = frozenset(
     "E_INVALID_PARAM E_UNSAFE_PATH E_UNDECLARED_BUILD_FILE "
@@ -206,6 +210,26 @@ def agent_invoke(
     out = getattr(proc, "stdout", "") or ""
     err = getattr(proc, "stderr", "") or ""
     return rc, parse_agent_json(out), out, err
+
+
+def agent_prewarm(
+    node: dict, image_ref: str, *, timeout: int = 180, execute=None
+) -> bool:
+    """Best-effort off-card image prewarm on a candidate host; degrades silently on older agents."""
+    host = node["ssh"]
+    with _PREWARM_UNSUPPORTED_LOCK:
+        if host in _PREWARM_UNSUPPORTED_HOSTS:
+            return False
+    rc, data, out, err = agent_invoke(
+        node, "prewarm", {"image_ref": image_ref}, timeout=timeout, execute=execute
+    )
+    if rc == 0 and data.get("ok") is True:
+        return True
+    combined = f"{out}\n{err}".lower()
+    if "invalid choice" in combined or "unrecognized arguments" in combined:
+        with _PREWARM_UNSUPPORTED_LOCK:
+            _PREWARM_UNSUPPORTED_HOSTS.add(host)
+    return False
 
 
 def _norm_rel(raw: str) -> str:
@@ -1011,6 +1035,44 @@ def stage(
         )
     print(f"STAGED: {node['host_id']} SHA={sha[:12]} dir={dest}", flush=True)
     return dest
+
+
+def prewarm_archive_cache(
+    node: dict,
+    stage_root: str,
+    archive: Path,
+    sha: str,
+    *,
+    checksum: str | None = None,
+) -> bool:
+    """Populate node `.archive-cache` off-card so on-card `stage()` hits locally."""
+    host = node["ssh"]
+    cache_dir = f"{stage_root}/.archive-cache"
+    digest = checksum or hashlib.sha256(archive.read_bytes()).hexdigest()
+    cache_file = f"{cache_dir}/{sha}.{digest[:12]}.tar.gz"
+    hit = ssh(
+        host,
+        f"test -f {q(cache_file)} && "
+        f"test {q(digest)} = \"$(sha256sum {q(cache_file)} | cut -d ' ' -f1)\"",
+        timeout=60,
+        check=False,
+    )
+    if hit.returncode == 0:
+        return True
+    cache_tmp = f"{cache_dir}/.{sha}.{os.getpid()}.{threading.get_ident()}.prewarm.tmp"
+    upload_cmd = (
+        f"mkdir -p -- {q(cache_dir)} && "
+        f"trap 'rm -f -- {q(cache_tmp)}' EXIT && "
+        f"cat > {q(cache_tmp)} && "
+        f"test {q(digest)} = \"$(sha256sum {q(cache_tmp)} | cut -d ' ' -f1)\" && "
+        f"mv -f -- {q(cache_tmp)} {q(cache_file)} && "
+        f"{{ (ls -1t {q(cache_dir)}/*.tar.gz 2>/dev/null | tail -n +11 | xargs -r rm -f) >/dev/null 2>&1 || true; }}"
+    )
+    from ci_core.transport import run as transport_run
+
+    with archive.open("rb") as source:
+        res = transport_run(host, upload_cmd, stdin=source, timeout=900, check=False)
+    return res.returncode == 0
 
 
 def remote_command(

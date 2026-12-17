@@ -20,6 +20,7 @@ from tests.scenarios import (
     Service,
     completed_execution,
     definition,
+    pump_ready,
     write_workspace,
 )
 
@@ -107,7 +108,7 @@ class SmokeQueueTests(unittest.TestCase):
                         side_effect=RuntimeError("unavailable"),
                     ):
                         router.receive([github.runs[20]])
-                        router.pump()
+                        pump_ready(router)
                         router.flush()
                     self.assertEqual(github.results()[0]["status"], "INFRA_ERROR")
                     github.add_run(21)
@@ -119,7 +120,7 @@ class SmokeQueueTests(unittest.TestCase):
                     ):
                         router.receive([github.runs[21]])
                         for _ in range(10):
-                            router.pump()
+                            pump_ready(router)
                             for future, _, _ in list(router.active.values()):
                                 future.result(10)
                             router.flush()
@@ -238,7 +239,7 @@ class SmokeQueueTests(unittest.TestCase):
                     self.assertEqual(
                         [state[key]["admission_seq"] for key in keys], [1, 2, 3, 4, 5]
                     )
-                    router.pump()
+                    pump_ready(router)
                     self.assertTrue(first_entered.wait(10))
                     state = router.state.read()
                     for item in plan["cases"][1:]:
@@ -252,7 +253,7 @@ class SmokeQueueTests(unittest.TestCase):
                     for _ in range(20):
                         for future, _, _ in list(router.active.values()):
                             future.result(10)
-                        router.pump()
+                        pump_ready(router)
                         router.flush()
                         if not router.active and all(
                             x["phase"] == "REPORTED"

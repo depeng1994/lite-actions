@@ -19,7 +19,7 @@ from ci_core.reporting import body_for, progress_body, report
 from ci_core.router import Router, task_key
 from ci_core.self_smoke import prepare, wait
 from tests.integration_tests.tools.lite_actions import entrypoint
-from tests.scenarios import Service, definition, write_workspace
+from tests.scenarios import Service, definition, pump_ready, write_workspace
 
 A3_DIVIDER = "+---------------------------+---------------+----------------------------------------------------------------------+\n"
 A3_FOOTER = "+===========================+===============+======================================================================+\n"
@@ -234,8 +234,10 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
                 key = task_key(service.runs[20], service.plans[20]["cases"][0])
 
                 def pump():
-                    router.pump()
+                    pump_ready(router)
                     for future, _, _ in list(router.active.values()):
+                        future.result(10)
+                    for future in list(router._post_futures.values()):
                         future.result(10)
                     router.pump()
                     return router.state.read()[key]

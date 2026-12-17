@@ -78,6 +78,8 @@ class _Fake:
             while self.hold.is_set():
                 time.sleep(0.02)
             return CP([], 0, '{"ok":true,"exit_code":0}', "")
+        if act == "prewarm":
+            return CP([], 0, '{"ok":true}', "")
         self.hold.clear()
         return CP([], 0, '{"ok":true,"lease_released":true}', "")
 

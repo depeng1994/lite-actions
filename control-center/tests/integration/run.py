@@ -96,6 +96,7 @@ def seed_case(state, zone, index, *, phase="QUEUED"):
                     "digest": "b" * 64,
                     "defaults": defaults,
                     "queued_at": time.time(),
+                    "ready_at": time.time(),
                 },
             )
         ]
@@ -220,6 +221,21 @@ def worker(zone, root, proxy):
             patch.object(unified_router, "GitHubClient", return_value=Platform())
         )
         stack.enter_context(patch("ci_core.router.Router.claim", return_value=None))
+        stack.enter_context(
+            patch(
+                "ci_core.router.Router._prepare_off_card",
+                side_effect=lambda *a, **kw: {
+                    "checked_at": time.monotonic(),
+                    "prewarmed_hosts": set(),
+                },
+            )
+        )
+        stack.enter_context(
+            patch(
+                "ci_core.router.Router._refresh_freshness",
+                side_effect=lambda _r, prev: {**prev, "checked_at": time.monotonic()},
+            )
+        )
         stack.enter_context(
             patch("ci_core.idle_probe.observe_health", side_effect=observe)
         )

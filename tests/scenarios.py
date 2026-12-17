@@ -279,3 +279,18 @@ def completed_execution(root, case, run, *, lines=None, rc=0, clean=True):
         f"CASE_RESULT {run['_ci_test_id']} {'PASS' if rc == 0 else 'FAIL'} {rc}\n"
     )
     return Execution(rc, lines or ["training completed"], log, clean)
+
+
+def pump_ready(router, *, timeout=10):
+    """Drive off-card preparation to completion and pump ready tasks into execution."""
+    router.pump()
+    for _ in range(8):
+        pending = list(router._prep_futures.values())
+        if not pending:
+            break
+        for fut in pending:
+            try:
+                fut.result(timeout)
+            except Exception:
+                pass
+        router.pump()
