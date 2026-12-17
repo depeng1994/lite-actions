@@ -301,8 +301,47 @@ class SourceProfileTests(unittest.TestCase):
         self.dual_sha_fixture()
         self.run["event"] = "Manual"
         self.assertEqual(self.client.running_workflows(), [])
-        self.run["event"] = "MR"
-        del self.run["pull_request_id"]
+        for event in ("MR", "Note"):
+            with self.subTest(event=event):
+                self.run["event"] = event
+                self.run.pop("pull_request_id", None)
+                self.assertEqual(self.client.running_workflows(), [])
+
+    def test_note_comment_run_with_base_sha_binds_and_reports_pr_head(self):
+        base, head = "b" * 40, "c" * 40
+        self.pr["base"]["sha"] = base
+        self.pr["head"]["sha"] = head
+        self.run["event"] = "Note"
+        self.run["head_sha"] = base
+        (run,) = self.client.running_workflows()
+        self.assertEqual((run["head_sha"], run["_ci_execution_sha"]), (base, head))
+        plan = self.client.ci_request(run)
+        self.assertEqual(plan["sha"], head)
+
+        # A plan hashed against the base SHA instead of the PR head is rejected.
+        bad_plan = dict(plan, sha=base)
+        bad_plan.pop("plan_digest", None)
+        bad_plan["plan_digest"] = digest(bad_plan)
+        router = self.router("yellow")
+        with (
+            patch.object(self.client, "ci_request", return_value=bad_plan),
+            self.assertRaisesRegex(ValueError, "plan identity mismatch"),
+        ):
+            router._receive_one(run)
+        self.assertEqual(router.state.read(), {})
+
+        # Moving PR head or mismatching run base SHA rejects / cancels cleanly.
+        router._receive_one(run)
+        self.pr["head"]["sha"] = "e" * 40
+        with patch.object(router, "pump"):
+            router.tick()
+        (row,) = router.state.read().values()
+        self.assertEqual(
+            (row["report"]["status"], row["report"]["sha"]), ("CANCELLED", head)
+        )
+
+        self.pr["head"]["sha"] = head
+        self.run["head_sha"] = "f" * 40
         self.assertEqual(self.client.running_workflows(), [])
 
     def test_dual_sha_refuses_a_rehashed_plan_for_the_run_sha(self):
