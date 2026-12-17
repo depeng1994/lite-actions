@@ -275,12 +275,12 @@ code, .mono { font-family: var(--mono); font-size: .94em; letter-spacing: -.25px
 .inline-detail-actions { display: flex; flex: none; align-items: center; gap: 8px; }
 .inline-detail-actions .icon-button { width: 30px; height: 30px; }
 .inline-detail-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 285px), 1fr)); gap: 16px 24px; padding: 13px 16px 16px; }
-.inline-detail-columns h3 { margin: 0 0 5px; font-size: 14px; }
+.inline-detail-columns h3, .inline-detail-footer h3 { margin: 0 0 5px; font-size: 14px; }
 .inline-detail-columns .details { font-size: 13px; }
 .inline-detail-columns .details > div { grid-template-columns: minmax(76px, 25%) minmax(0, 1fr); padding-block: 4px; }
 .inline-detail-columns .details > div:last-child { border-bottom: 0; }
+.inline-detail-footer { padding: 0 16px 16px; }
 .inline-occupancy { min-width: 0; }
-.inline-cards { grid-column: 1 / -1; }
 .inline-occupancy .table-scroll { max-height: 15rem; overflow: auto; }
 .inline-occupancy .data-table :is(th, td) { padding: 5px 8px; font-size: 12px; white-space: nowrap; }
 @media (min-width: 1040px) {
@@ -332,7 +332,6 @@ code, .mono { font-family: var(--mono); font-size: .94em; letter-spacing: -.25px
 .cli-tasks-grid { min-width: 1120px; line-height: 1.35; }
 .cli-tasks-grid > thead th, .cli-tasks-grid > tbody > tr > td { padding-inline: clamp(7px, 0.7vw, 12px); white-space: nowrap; }
 .cli-tasks-grid > tbody > tr > td { font-size: 14px; }
-.cli-result-dir { display: inline-block; max-width: 240px; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
 .workflow-count, .workflow-count-main { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
 .workflow-count { justify-content: space-between; margin-block: 12px 8px; font-size: 13px; }
 .workflow-count-main .text-button { font-size: 13px; }
@@ -562,6 +561,8 @@ th[aria-sort] .column-sort, th[aria-sort] .column-sort svg, .column-sort:hover {
 .cli-meta-card .details > div { grid-template-columns: minmax(76px, 24%) minmax(0, 1fr); padding-block: 4px; }
 .cli-meta-card .details > div:last-child { border-bottom: 0; }
 .cli-copy-inline { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; }
+.cli-copy-inline code { min-width: 0; overflow-wrap: anywhere; }
+.cli-copy-inline button { flex: none; }
 .cli-commands-preview { display: grid; gap: 6px; padding-top: 8px; border-top: 1px solid var(--line); font-size: 12.5px; }
 .cli-command-line { margin: 0; padding: 6px 9px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); overflow-x: auto; font-size: 12px; }
 .cli-commands-note { padding-top: 8px; border-top: 1px solid var(--line); font-size: 12.5px; }
