@@ -146,7 +146,7 @@ CASE_KEYS = {
     "docker",
     "execution_timeout_seconds",
 }
-OPTIONAL_CASE_KEYS = {"env_vars", "lifecycle", "cli"}
+OPTIONAL_CASE_KEYS = {"env_vars", "lifecycle", "cli", "image"}
 
 
 def parse_worker_identity(worker_id: object) -> dict:
@@ -312,7 +312,7 @@ def _validate_plan_relpath(raw, label: str, *, allow_dot: bool = False) -> str:
 
 
 def validate_plan_image(raw) -> dict:
-    """Validate optional top-level schema-3 `plan.image` descriptor."""
+    """Validate optional schema-3 `plan.image` or per-case `image` descriptor."""
     if not isinstance(raw, dict) or not raw or set(raw) - PLAN_IMAGE_KEYS:
         raise ValueError("invalid plan image")
     if "dockerfile" not in raw:
@@ -586,6 +586,13 @@ def normalize(test, defaults, order, *, run=None):
             timeout_seconds=timeout,
             run=run,
         )
+    raw_image = getattr(test, "image", None)
+    if raw_image is not None:
+        if kind not in {"train", "npu_smoke"}:
+            raise ValueError("image is not allowed for this case kind")
+        if docker is not None:
+            raise ValueError("case image cannot be combined with docker")
+        case["image"] = validate_plan_image(raw_image)
     raw_env = getattr(test, "env_vars", None)
     if raw_env is not None:
         if kind == "worker_probe":
@@ -743,11 +750,7 @@ def parse_plan(plan, run, workflow, *, repo=REPO):
             raise ValueError("invalid case order/ID")
         from types import SimpleNamespace
 
-        extra = {"env_vars": c["env_vars"]} if "env_vars" in c else {}
-        if "lifecycle" in c:
-            extra["lifecycle"] = c["lifecycle"]
-        if "cli" in c:
-            extra["cli"] = c["cli"]
+        extra = {k: c[k] for k in OPTIONAL_CASE_KEYS if k in c}
         if c["kind"] in LIFECYCLE_KINDS:
             if repo != SELF_REPO or workflow != PR_SMOKE_WORKFLOW:
                 raise ValueError("lifecycle requests are restricted to PR smoke")

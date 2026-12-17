@@ -92,6 +92,17 @@ def _is_pr_smoke(run):
     )
 
 
+def _effective_image(item, record=None, *, plan=None):
+    """Resolve effective CI image descriptor: case `image` overrides `plan.image`."""
+    if isinstance(item, dict) and item.get("image") is not None:
+        return item["image"]
+    if isinstance(record, dict) and record.get("plan_image") is not None:
+        return record["plan_image"]
+    if isinstance(plan, dict) and plan.get("image") is not None:
+        return plan["image"]
+    return None
+
+
 def task_key(run, item):
     provider = run.get("_ci_provider", "github")
     prefix = f"{provider}:" if provider != "github" else ""
@@ -1117,8 +1128,8 @@ class Router:
             )
             if is_light or getattr(self, "_broker_active", False) is True:
                 entry_record["ready_at"] = now
-            if "image" in plan:
-                entry_record["plan_image"] = plan["image"]
+            if (effective_image := _effective_image(item, plan=plan)) is not None:
+                entry_record["plan_image"] = effective_image
             if item.get("kind") == "cli":
                 raw_prio = (run.get("_ci_task") or {}).get("queue_priority")
                 if type(raw_prio) is int:
@@ -1800,7 +1811,7 @@ class Router:
                 bkey,
                 run,
                 pool_snapshot,
-                r.get("plan_image"),
+                _effective_image(item, r) or case.get("plan_image"),
                 default_repo=REPO,
             )
             res["resolved_image_ref"] = resolved["image_ref"]
@@ -1995,7 +2006,7 @@ class Router:
                     item=item,
                     digest=r["digest"],
                     defaults=r["defaults"],
-                    plan_image=r.get("plan_image"),
+                    plan_image=_effective_image(item, r),
                     use_instance_id=bool(
                         r.get("use_instance_id") or run.get("_ci_dispatch_id")
                     ),
@@ -2111,8 +2122,10 @@ class Router:
                 case = self._apply_cli_dispatch_timeout(key, case, run)
             elif "verified_env" not in case:
                 case = {**case, "verified_env": self._approved_env(run, item, r, case)}
-            if r.get("plan_image") and "plan_image" not in case:
-                case = {**case, "plan_image": r["plan_image"]}
+            if (
+                effective_image := _effective_image(item, r)
+            ) and "plan_image" not in case:
+                case = {**case, "plan_image": effective_image}
             if run.get("_ci_source"):
                 case = {**case, "native_source": run["_ci_source"]}
             subrun = {
@@ -2274,8 +2287,8 @@ class Router:
 
     def _build_runtime_case(self, item, record):
         case = runtime_case(item, self.pools, self.worker)
-        if record.get("plan_image"):
-            case["plan_image"] = record["plan_image"]
+        if (effective_image := _effective_image(item, record)) is not None:
+            case["plan_image"] = effective_image
         return case
 
     def _apply_pending_cancels(self):

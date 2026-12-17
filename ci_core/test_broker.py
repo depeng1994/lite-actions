@@ -1256,10 +1256,13 @@ class TestBrokerServer:
                     raise LeaseConfinementViolation("LEASE_CONFINEMENT_VIOLATION")
                 environment = self._resolve_verified_env(run, item, case, defaults)
                 case = {**case, "verified_env": environment}
-                raw_plan_image = payload.get("plan_image")
+                has_case_image = "image" in item
+                raw_plan_image = (
+                    item["image"] if has_case_image else payload.get("plan_image")
+                )
                 plan_image = (
                     validate_plan_image(raw_plan_image)
-                    if raw_plan_image is not None
+                    if (has_case_image or raw_plan_image is not None)
                     else None
                 )
                 if plan_image is not None:

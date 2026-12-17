@@ -19,6 +19,7 @@ def verify_definition(archive, item, defaults, *, repo=None):
         ci_kind=r["kind"],
         ci_overrides=r["ci_overrides"],
         timeout=r["timeout"],
+        image=item.get("image"),
     )
     expected = normalize(test, defaults, item["order"])
     ident = parse_worker_identity(item["worker"])
