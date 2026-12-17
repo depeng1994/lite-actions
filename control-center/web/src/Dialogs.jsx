@@ -101,11 +101,13 @@ export function LoginForm({ close, login }) {
   </Dialog>;
 }
 
-function RunDetails({ run, runUrl }) {
+function RunDetails({ run, runUrl, submittedAt }) {
   const link = runUrl || actionsUrl(run);
+  const submitted = submittedAt ?? (run.submitted == null ? null : run.submitted / 1000);
   return <Details entries={[
     ["平台", run.platform], ["仓库", `${run.repo} · ${run.owner}`], ["PR", run.pr ? `#${run.pr}` : "—"],
     ["PR 作者", run.author ? `@${run.author}` : "—"], ["触发来源", run.trigger], ["触发者", `@${run.actor}`],
+    ["提交时间", formatUnixTime(submitted)],
     ["Workflow", <a key="url" className="text-button" href={link} target="_blank" rel="noreferrer">{run.action} #{run.id} · 尝试 {run.attempt} <ArrowSquareOut size={13} /></a>],
   ]} />;
 }
@@ -181,7 +183,7 @@ export function CaseDialog({ item, run: suppliedRun, nodes, config, access = "pu
   const action = <button className="button" onClick={() => { close(); go("queue", run.model); }}>查看任务队列 <ArrowRight size={16} /></button>;
   return <TaskDetailFrame title={item.name} subtitle={`${run.action} #${run.id} · ${run.repo}`} status={item.status}
     close={close} inline={inline} action={action}>
-    <TaskDetailColumn title="Workflow"><RunDetails run={run} runUrl={detail?.run_url || item.runUrl} /></TaskDetailColumn>
+    <TaskDetailColumn title="Workflow"><RunDetails run={run} runUrl={detail?.run_url || item.runUrl} submittedAt={detail?.submitted_at} /></TaskDetailColumn>
     <TaskDetailColumn title="资源与排期">
       <Details entries={[
         ["申请资源", `${item.worker} / ${item.pool} · ${item.nodes} 节点 · ${item.cards} 卡`],
@@ -223,7 +225,7 @@ export function HistoryDialog({ run, item, nodes = [], access = "public", live =
     : allocEntries[0]?.devicesText || allocEntries[0]?.group || "—";
   const storageTier = detail?.storage_tier ?? item.storageTier;
   return <TaskDetailFrame title={item.name} subtitle={`历史用例 · Workflow #${run.id}`} status={item.status} close={close} inline={inline}>
-    <TaskDetailColumn title="Workflow"><RunDetails run={run} runUrl={detail?.run_url || item.runUrl} /></TaskDetailColumn>
+    <TaskDetailColumn title="Workflow"><RunDetails run={run} runUrl={detail?.run_url || item.runUrl} submittedAt={detail?.submitted_at} /></TaskDetailColumn>
     <TaskDetailColumn title="执行明细">
       <Details entries={[
         ["开始时间", start ? dateFormatter.format(start) : "—"], ["结束时间", end ? dateFormatter.format(end) : "—"],

@@ -241,6 +241,8 @@ test("clicking a CLI task occupancy bar on #/pools expands rich CLI task details
   await expect(detail).toContainText("ver-8e9d-16p");
   await expect(detail).toContainText(`/shared/results/${cliTaskId}`);
   await expect(detail).toContainText("rank 0: 0 · rank 1: 0");
+  await expect(detail).toContainText("提交时间");
+  await expect(detail).toContainText("2026-11-24 15:25:00");
   await expect(detail).toContainText("torchrun --nnodes=2 train.py");
 
   await detail.getByRole("button", { name: /在任务队列中查看/ }).click();
