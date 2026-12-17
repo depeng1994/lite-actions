@@ -169,3 +169,91 @@ test("admin can toggle qrun only switch with tooltip and record history and audi
   await expect(nodeSwitch).toHaveAttribute("aria-checked", "true");
   await expect(auditSection).toContainText("qrun only 开始（private_observe_blue / 192.0.2.11:10291）");
 });
+
+test("clicking a CLI task occupancy bar on #/pools expands rich CLI task details with name, ID, max cards, and queue jump", async ({ page }) => {
+  await loginAsSuper(page);
+  const nowSec = Math.floor(Date.parse("2026-11-24T08:00:00Z") / 1000);
+  const cliTaskId = "20261124-072500-x00806611-8e9d";
+  const cliTask = {
+    task_id: cliTaskId,
+    version_id: "ver-8e9d-16p",
+    user_id: "x00806611",
+    task_name: "k3-16p-hccl-bench",
+    pool: "private_observe_blue",
+    worker: "blue",
+    status: "passed",
+    nnodes: 2,
+    ngpus_per_node: 8,
+    timeout_minute: 30,
+    image_ref: "10.200.0.209:5000/x00806611/k3@sha256:" + "a".repeat(64),
+    image_digest: "sha256:" + "a".repeat(64),
+    gitea_repo: "x00806611/k3-bench",
+    git_ref: `refs/runs/${cliTaskId}`,
+    git_commit: "1234567890abcdef".repeat(2) + "12345678",
+    allocated_nodes: ["192.0.2.10:10290", "192.0.2.11:10291"],
+    exit_codes: { "0": 0, "1": 0 },
+    result_dir: `/shared/results/${cliTaskId}`,
+    assets_group: "209",
+    stage_timings: { submit_ms: 4200, stage_a_ms: 11800, stage_b_ms: 28500, stage_c_ms: 6100 },
+    commands: { "0": "torchrun --nnodes=2 train.py", "1": "torchrun --nnodes=2 train.py" },
+    env: { global: { HCCL_BUFFSIZE: "256" } },
+    queue_priority: 1,
+    queue_pos: null,
+    can_move_up: false,
+    cancel_requested: false,
+    can_start: false,
+    created_at: nowSec - 2100,
+    updated_at: nowSec - 120,
+    started_at: nowSec - 1200,
+    finished_at: nowSec - 120,
+  };
+
+  await page.route("**/api/v1/admin/timeline*", async (route) => {
+    const response = await route.fetch();
+    const payload = await response.json();
+    const pool = payload.workers.find((w) => w.worker_id === "blue")?.pools.find((p) => p.pool_name === "private_observe_blue");
+    const idleNode = pool?.nodes.find((n) => n.host_id === "192.0.2.10:10290");
+    if (idleNode?.device_groups?.[0]) {
+      idleNode.device_groups[0].occupancy_blocks = [{
+        started_at: nowSec - 1150,
+        last_busy_at: nowSec - 140,
+        ended_at: nowSec - 130,
+        close_reason: "idle",
+        occupants: [{ username: "x00806611", container_name: `la-${cliTaskId}-n0`, cards: [0, 1, 2, 3, 4, 5, 6, 7] }],
+      }];
+    }
+    await route.fulfill({ response, json: payload });
+  });
+  await page.route("**/api/v1/tasks?*", (route) => route.fulfill({ json: { tasks: [cliTask], now: nowSec } }));
+  await page.route(`**/api/v1/tasks/${cliTaskId}`, (route) => route.fulfill({ json: cliTask }));
+
+  await page.goto("/#/pools");
+  const cliBar = page.locator(".occupancy-history").filter({ hasText: `x00806611 · la-${cliTaskId}-n0 (8卡)` });
+  await expect(cliBar).toBeVisible();
+  await cliBar.click();
+
+  const detail = page.locator("#timeline-detail");
+  await expect(detail.getByRole("heading", { name: "k3-16p-hccl-bench" })).toBeVisible();
+  await expect(detail).toContainText(cliTaskId);
+  await expect(detail).toContainText("16 卡（2 节点 × 8 卡/节点）");
+  await expect(detail).toContainText("192.0.2.10:10290, 192.0.2.11:10291");
+  await expect(detail).toContainText("x00806611/k3-bench");
+  await expect(detail).toContainText("ver-8e9d-16p");
+  await expect(detail).toContainText(`/shared/results/${cliTaskId}`);
+  await expect(detail).toContainText("rank 0: 0 · rank 1: 0");
+  await expect(detail).toContainText("提交时间");
+  await expect(detail).toContainText("2026-11-24 15:25:00");
+  await expect(detail).toContainText("torchrun --nnodes=2 train.py");
+
+  await detail.getByRole("button", { name: /在任务队列中查看/ }).click();
+  await expect(page).toHaveURL(/#\/queue$/);
+  await expect(page.locator(".cli-expanded-panel")).toContainText("ver-8e9d-16p");
+
+  // Re-open on #/pools and log out: private-pool CLI detail must disappear immediately with no leaked host/commands.
+  await page.goto("/#/pools");
+  await page.locator(".occupancy-history").filter({ hasText: `x00806611 · la-${cliTaskId}-n0 (8卡)` }).click();
+  await expect(page.locator("#timeline-detail")).toContainText("torchrun --nnodes=2 train.py");
+  await page.getByRole("button", { name: "退出登录" }).click();
+  await expect(page.locator("#timeline-detail")).toHaveCount(0);
+  await expect(page.locator("body")).not.toContainText("torchrun --nnodes=2 train.py");
+});

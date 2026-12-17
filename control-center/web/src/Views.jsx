@@ -4,6 +4,7 @@ import { clusterNoteKey, dateFormatter, displayNodeHost, flagFor, plannedTime, p
 import { commandStatusLabel, commandStatusTone } from "./command-status.js";
 import { lastSeenDateTime, resourceHealth } from "./resource-health.js";
 import { measuredRange, rangeDuration, timelineSecondAt, timelineTicks } from "./timeline-viewport.js";
+import { cliMaxCards, extractCliTaskIdFromOccupants } from "./cli-tasks.js";
 import { computeElapsedMinutes } from "./workflows.js";
 
 export function Tag({ children, tone = "gray" }) {
@@ -135,7 +136,7 @@ function ResourceLabel({ row, folded, changeFold, config, selectScope, showResou
   </div>;
 }
 
-function OccupancyHistory({ row, clockState, showResource }) {
+function OccupancyHistory({ row, clockState, cliTaskById, selectedCliTaskId, onSelectCliTask, showResource }) {
   const { now, timelineStart, timelineEnd } = clockState;
   const width = timelineEnd - timelineStart;
   return (row.node?.occupancyBlocks?.[row.group] || []).map((block) => {
@@ -145,17 +146,32 @@ function OccupancyHistory({ row, clockState, showResource }) {
     if (start > end || (open && start === end)) return null;
     const summary = formatOccupantSummary(block.occupants);
     const detailText = formatOccupantsTooltip(block.occupants);
+    const cliTaskId = extractCliTaskIdFromOccupants(block.occupants);
+    const cliTask = cliTaskId ? cliTaskById?.get(cliTaskId) : null;
+    const selected = Boolean(cliTaskId && selectedCliTaskId === cliTaskId);
     const lastBusy = timelineLabel(block.last_busy_at / 60, true);
     const ending = block.ended_at == null
       ? `最后确认占用 ${lastBusy}，释放时间未知`
       : `最后确认占用 ${lastBusy}，首次确认空闲 ${timelineLabel(block.ended_at / 60, true)}`;
-    const title = `${row.label} · ${detailText ? `${detailText} · ` : `${externalOccupancyLabel} · `}首次发现 ${timelineLabel(block.started_at / 60, true)} · ${ending}`;
+    const taskLead = cliTask
+      ? `${cliTask.task_name || cliTask.task_id} (${cliTask.task_id}) · 最大 ${cliMaxCards(cliTask)} 卡 · `
+      : "";
+    const title = `${taskLead}${row.label} · ${detailText ? `${detailText} · ` : `${externalOccupancyLabel} · `}首次发现 ${timelineLabel(block.started_at / 60, true)} · ${ending}`;
     return <button key={block.started_at} type="button"
-      className={`occupancy-history occupancy-external${open ? " occupancy-history-open" : ""}${summary ? " occupancy-attributed" : ""}`}
+      className={`occupancy-history occupancy-external${open ? " occupancy-history-open" : ""}${summary ? " occupancy-attributed" : ""}${selected ? " occupancy-selected" : ""}`}
       style={{ left: `${(start - timelineStart) / width * 100}%`, width: `${(end - start) / width * 100}%`,
         top: row.top + row.height / 2 - 4 }}
       title={title} aria-label={title}
-      onClick={() => showResource(targetFor(row.node, row.group), block.started_at)}>
+      aria-pressed={selected || undefined}
+      aria-controls={selected ? "timeline-detail" : undefined}
+      onClick={() => {
+        const target = targetFor(row.node, row.group);
+        if (cliTaskId && onSelectCliTask) {
+          onSelectCliTask(cliTaskId, target, block.started_at);
+        } else {
+          showResource(target, block.started_at);
+        }
+      }}>
       {summary && <span className="occupancy-bar-label">{summary}</span>}
     </button>;
   });
@@ -329,7 +345,7 @@ function PoolsSplit({ selected, detail, queue, children }) {
   </div>;
 }
 
-export function PoolsView({ nodes, cases, timelineCases, config, go, live, renderTimelineDetail, renderResourceDetail }) {
+export function PoolsView({ nodes, cases, timelineCases, cliTasks = [], config, go, live, renderTimelineDetail, renderCliTaskDetail, renderResourceDetail }) {
   const [folded, setFolded] = useState({});
   const [queueScope, selectScope] = useState("");
   const [selected, setSelected] = useState(null);
@@ -373,13 +389,34 @@ export function PoolsView({ nodes, cases, timelineCases, config, go, live, rende
   const captionLeft = Math.max(visibleLeft + captionInset, Math.min(visibleRight - captionInset, (bandLeft + bandRight) / 2));
   const chartCases = timelineCases || cases;
   const runByKey = useMemo(() => new Map([...timelineRuns].reverse().map((run) => [workflowKey(run), run])), [chartCases]);
+  const cliTaskById = useMemo(() => new Map((cliTasks || []).map((task) => [task.task_id, task])), [cliTasks]);
   const selectedItem = selected?.caseId && chartCases.find((item) => item.id === selected.caseId);
   const selectedRun = selectedItem && runByKey.get(selectedItem.run);
+  const selectedNode = selected?.target
+    ? nodes.find((node) => node.id === selected.target.nodeId || node.id === selected.target.node) || null
+    : null;
+  const selectedOccupancyBlock = selected?.cliTaskId && selectedNode
+    ? (selectedNode.occupancyBlocks?.[selected.target.group] || []).find((block) => block.started_at === selected.blockStart) || null
+    : null;
   const closeDetail = () => setSelected(null);
   const selectCase = useCallback((caseId) => setSelected({ caseId }), []);
+  const selectCliTask = useCallback((cliTaskId, target, blockStart) => setSelected({ cliTaskId, target, blockStart }), []);
   const showResource = (target, blockStart) => setSelected({ target, blockStart });
   const detail = selectedRun ? renderTimelineDetail(selectedItem, selectedRun, closeDetail)
-    : selected?.target ? renderResourceDetail({ id: "timeline-detail", target: selected.target, blockStart: selected.blockStart, nodes, close: closeDetail }) : null;
+    : selected?.cliTaskId && selectedNode && renderCliTaskDetail
+      ? renderCliTaskDetail({
+          id: "timeline-detail",
+          taskId: selected.cliTaskId,
+          task: cliTaskById.get(selected.cliTaskId) || null,
+          target: selected.target,
+          block: selectedOccupancyBlock,
+          blockStart: selected.blockStart,
+          nodes,
+          close: closeDetail,
+        })
+      : selected?.target && selectedNode
+        ? renderResourceDetail({ id: "timeline-detail", target: selected.target, blockStart: selected.blockStart, nodes, close: closeDetail })
+        : null;
   const measureViewport = (scroll) => {
     const {scrollLeft, clientWidth} = scroll;
     setViewport((current) => current.left === scrollLeft && current.width === clientWidth
@@ -596,7 +633,9 @@ export function PoolsView({ nodes, cases, timelineCases, config, go, live, rende
               {rows.map((row) => <div key={row.key} className={`lane lane-${row.level} ${row.worker.toLowerCase()}`} style={{ height: row.height }} />)}
               <div className="chart-coordinates">
                 {ticks.map((minute) => <i key={minute} className="grid-line" style={{ left: marker(minute) }} />)}
-                {rows.map((row) => <OccupancyHistory key={row.key} row={row} clockState={clockState} showResource={showResource} />)}
+                {rows.map((row) => <OccupancyHistory key={row.key} row={row} clockState={clockState}
+                  cliTaskById={cliTaskById} selectedCliTaskId={selected?.cliTaskId}
+                  onSelectCliTask={selectCliTask} showResource={showResource} />)}
                 {rows.filter((row) => row.occupancy && row.occupancy !== "leased").map((row) => (
                   <button key={row.key} type="button" className={`occupancy-marker occupancy-${row.occupancy}`}
                     style={{ left: marker(timelineNow), top: row.top + row.height - 8 }}

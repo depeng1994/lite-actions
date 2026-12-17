@@ -418,6 +418,10 @@ export async function loadMoreHistory(access, {cursor, limit, filters, signal}) 
 export async function getTaskDetail(access = "public", taskUid) {
   return request(`/${access}/tasks/${encodeURIComponent(taskUid)}`);
 }
+export async function getCliTaskDetail(access = "public", taskId) {
+  const prefix = access === "admin" ? "/tasks" : "/public/cli-tasks";
+  return request(`${prefix}/${encodeURIComponent(taskId)}`);
+}
 export async function getSession() { try { return await request("/auth/me"); } catch { return {authenticated: false}; } }
 export async function login(username, secret) { return request("/auth/login", {method: "POST", body: {username, secret}}); }
 export async function logout() { return request("/auth/logout", {method: "POST"}); }
@@ -457,7 +461,7 @@ export async function resetUserKey(userId) { return request(`/admin/users/${enco
 export async function deleteUser(userId) { return request(`/admin/users/${encodeURIComponent(userId)}`, {method: "DELETE"}); }
 
 export const controlApi = {
-  request, getTaskDetail, getSession, login, logout, cancelWorkflow, cancellationDetail,
+  request, getTaskDetail, getCliTaskDetail, getSession, login, logout, cancelWorkflow, cancellationDetail,
   moveWorkflowUp, priorityOpDetail, getCliTaskTimings, cancelCliTask, moveCliTaskUp, listAudits,
   clusterPreview, clusterPublish, clusterRollback, clusterSetNote,
   listUsers, createUser, resetUserKey, deleteUser, loadMoreHistory,

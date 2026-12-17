@@ -2,7 +2,7 @@ import {installation, supportsCancel} from "./cancelPlatform";
 import {isPublicRepo, modelMap} from "../modelMap";
 import {type Context, HttpError} from "../router";
 import type {SqlStatement} from "../storage/sqlStore";
-import type {CaseKind, DeviceGroup, ModelRepo, ModelTab, OccupancyBlock, Phase, Projection, Provider, TaskDetail, TaskSummary, Timeline, WorkflowList, WorkflowResult, WorkflowRow, WorkerId} from "../types/api";
+import type {CaseKind, DeviceGroup, ModelRepo, ModelTab, OccupancyBlock, OccupancyOccupant, Phase, Projection, Provider, TaskDetail, TaskSummary, Timeline, WorkflowList, WorkflowResult, WorkflowRow, WorkerId} from "../types/api";
 import {pepper} from "./auth";
 import {aggregateHealth, type GroupRow, isPoolVisible, offline, overlaps, parseOccupants, type Pools, projectDevice, type RawAllocation, type WorkerRow, workerStatus} from "./deviceState";
 import {refreshWorkflowRuns, type WorkflowIdentity as IngestWorkflowIdentity} from "./ingest";
@@ -449,6 +449,17 @@ export async function taskDetail(context: Context): Promise<TaskDetail> {
     cleanup_verified: row.cleanup_verified == null ? null : row.cleanup_verified === 1};
 }
 
+function sameOccupants(left?: OccupancyOccupant[], right?: OccupancyOccupant[]): boolean {
+  if (!left?.length || !right?.length || left.length !== right.length) return false;
+  return left.every((entry, idx) => {
+    const other = right[idx];
+    return entry.username === other.username
+      && entry.container_name === other.container_name
+      && (entry.cards?.length ?? 0) === (other.cards?.length ?? 0)
+      && (entry.cards ?? []).every((card, cardIdx) => card === other.cards?.[cardIdx]);
+  });
+}
+
 export async function timeline(context: Context): Promise<Timeline> {
   const {DB: db} = context.env;
   const requestedHistoryHours = context.url.searchParams.get("history_hours");
@@ -490,12 +501,27 @@ export async function timeline(context: Context): Promise<Timeline> {
   const occupancyRows = (results[7]?.results ?? []) as unknown as Array<OccupancyBlock & {
     worker_id: WorkerId; pool_name: string; host_id: string; devices_json: string; occupants_json?: string | null;
   }>;
+  const UNOBSERVED_COALESCE_MAX_GAP_SEC = 90;
   const occupancy = new Map<string, OccupancyBlock[]>();
   for (const {worker_id, pool_name, host_id, devices_json, occupants_json, ...block} of occupancyRows) {
     const key = JSON.stringify([worker_id, pool_name, host_id, devices_json]);
     const blocks = occupancy.get(key) ?? [];
     const occupants = parseOccupants(occupants_json);
-    blocks.push({...block, ...(occupants.length ? {occupants} : {})});
+    const next: OccupancyBlock = {...block, ...(occupants.length ? {occupants} : {})};
+    const prev = blocks.at(-1);
+    if (
+      prev?.close_reason === "unobserved"
+      && prev.ended_at == null
+      && sameOccupants(prev.occupants, next.occupants)
+      && next.started_at >= prev.last_busy_at
+      && next.started_at - prev.last_busy_at <= UNOBSERVED_COALESCE_MAX_GAP_SEC
+    ) {
+      prev.last_busy_at = Math.max(prev.last_busy_at, next.last_busy_at);
+      prev.ended_at = next.ended_at;
+      prev.close_reason = next.close_reason;
+    } else {
+      blocks.push(next);
+    }
     occupancy.set(key, blocks);
   }
   const latest = versions.at(-1)?.revision ?? 0;

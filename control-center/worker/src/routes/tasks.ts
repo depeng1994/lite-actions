@@ -15,6 +15,8 @@ const TASK_BODY_LIMIT = 64 * 1024;
 export function taskRoutes(router: Router) {
   router.add("GET", "/api/v1/public/tasks", async context =>
     Response.json(await listCliTasks(context, {publicView: true})));
+  router.add("GET", "/api/v1/public/cli-tasks/:id", async context =>
+    Response.json(await getCliTask(context, context.params.id, {publicView: true})));
   router.add("GET", "/api/v1/public/task-timings", async context =>
     Response.json(await getCliTaskTimings(context)));
   router.add("POST", "/api/v1/admin/tasks/:id/move-up", async context =>

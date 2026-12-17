@@ -3,9 +3,22 @@ import { useEffect, useRef, useState } from "react";
 import { allocationEntries, clock, clusterNoteKey, dateFormatter, dateTimeSecondFormatter, displayNodeHost, flagFor, impactOf, plannedTime, runs, workflowKey } from "./formal-data.js";
 import { Details, DialogActions, DialogClose, formatOccupantsTooltip, formatQrunOnlySummary, formatQrunPolicySummary, formatSchedulingMode, ResourceStatus, Status, Tag } from "./Views.jsx";
 import { lastSeenDateTime, resourceHealth } from "./resource-health.js";
-import { clusterPreview, getTaskDetail } from "./control-api.js";
+import { clusterPreview, getCliTaskDetail, getTaskDetail } from "./control-api.js";
 import { commandStatusLabel, commandStatusTone } from "./command-status.js";
-import { cliStatusLabel, cliTaskShape } from "./cli-tasks.js";
+import {
+  STAGE_TIMING_SPECS,
+  cliCardHours,
+  cliDurationMinutes,
+  cliEnvCount,
+  cliMaxCards,
+  cliPoolDisplay,
+  cliStatusLabel,
+  cliTaskShape,
+  formatAllocatedNodes,
+  formatCliExitCodes,
+  formatStageDuration,
+  validStageTiming,
+} from "./cli-tasks.js";
 import { actionsUrl, computeElapsedMinutes } from "./workflows.js";
 
 export async function copyToClipboard(value) {
@@ -88,11 +101,13 @@ export function LoginForm({ close, login }) {
   </Dialog>;
 }
 
-function RunDetails({ run, runUrl }) {
+function RunDetails({ run, runUrl, submittedAt }) {
   const link = runUrl || actionsUrl(run);
+  const submitted = submittedAt ?? (run.submitted == null ? null : run.submitted / 1000);
   return <Details entries={[
     ["平台", run.platform], ["仓库", `${run.repo} · ${run.owner}`], ["PR", run.pr ? `#${run.pr}` : "—"],
     ["PR 作者", run.author ? `@${run.author}` : "—"], ["触发来源", run.trigger], ["触发者", `@${run.actor}`],
+    ["提交时间", formatUnixTime(submitted)],
     ["Workflow", <a key="url" className="text-button" href={link} target="_blank" rel="noreferrer">{run.action} #{run.id} · 尝试 {run.attempt} <ArrowSquareOut size={13} /></a>],
   ]} />;
 }
@@ -168,7 +183,7 @@ export function CaseDialog({ item, run: suppliedRun, nodes, config, access = "pu
   const action = <button className="button" onClick={() => { close(); go("queue", run.model); }}>查看任务队列 <ArrowRight size={16} /></button>;
   return <TaskDetailFrame title={item.name} subtitle={`${run.action} #${run.id} · ${run.repo}`} status={item.status}
     close={close} inline={inline} action={action}>
-    <TaskDetailColumn title="Workflow"><RunDetails run={run} runUrl={detail?.run_url || item.runUrl} /></TaskDetailColumn>
+    <TaskDetailColumn title="Workflow"><RunDetails run={run} runUrl={detail?.run_url || item.runUrl} submittedAt={detail?.submitted_at} /></TaskDetailColumn>
     <TaskDetailColumn title="资源与排期">
       <Details entries={[
         ["申请资源", `${item.worker} / ${item.pool} · ${item.nodes} 节点 · ${item.cards} 卡`],
@@ -210,7 +225,7 @@ export function HistoryDialog({ run, item, nodes = [], access = "public", live =
     : allocEntries[0]?.devicesText || allocEntries[0]?.group || "—";
   const storageTier = detail?.storage_tier ?? item.storageTier;
   return <TaskDetailFrame title={item.name} subtitle={`历史用例 · Workflow #${run.id}`} status={item.status} close={close} inline={inline}>
-    <TaskDetailColumn title="Workflow"><RunDetails run={run} runUrl={detail?.run_url || item.runUrl} /></TaskDetailColumn>
+    <TaskDetailColumn title="Workflow"><RunDetails run={run} runUrl={detail?.run_url || item.runUrl} submittedAt={detail?.submitted_at} /></TaskDetailColumn>
     <TaskDetailColumn title="执行明细">
       <Details entries={[
         ["开始时间", start ? dateFormatter.format(start) : "—"], ["结束时间", end ? dateFormatter.format(end) : "—"],
@@ -429,6 +444,147 @@ export function ConfigDialog({ target, action, operation, cases, nodes, config, 
     </div>
     <DialogActions close={close}><button disabled={blocked} className={`button ${action === "删除" ? "danger" : "primary"}`} onClick={() => confirm(serverPreview?.preview_hash)}>确认{action}</button></DialogActions>
   </Dialog>;
+}
+
+export function CopyCode({ value, className = "", title }) {
+  const [copied, setCopied] = useState(false);
+  if (!value) return "—";
+  return <span className="cli-copy-inline">
+    <code className={className || undefined} title={title}>{value}</code>
+    <button type="button" className="button small" onClick={async () => {
+      try {
+        await copyToClipboard(value);
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1600);
+      } catch {
+        // Clipboard unavailable; user can select manually.
+      }
+    }}><Copy size={13} />{copied ? "已复制" : "复制"}</button>
+  </span>;
+}
+
+export function CliCommandsPreview({ task, className = "", showNote = false }) {
+  const entries = Object.entries(task?.commands || {});
+  if (!entries.length) {
+    return showNote ? <p className="subtle cli-commands-note">执行命令与环境变量仅管理员登录后可见。</p> : null;
+  }
+  return <div className={`cli-commands-preview ${className}`.trim()} aria-label="执行命令">
+    <div className="subtle">执行命令（环境变量 {cliEnvCount(task.env)} 项）</div>
+    {entries.map(([rank, cmd]) => <pre key={rank} className="cli-command-line"><code>rank {rank}: {cmd}</code></pre>)}
+  </div>;
+}
+
+export function CliTaskTimelineDetail({
+  id = "timeline-detail",
+  taskId,
+  task: initialTask = null,
+  target,
+  block = null,
+  blockStart,
+  cases = [],
+  nodes = [],
+  config,
+  access = "public",
+  live = false,
+  close,
+  go,
+  locateCliTask,
+}) {
+  const fetchKey = taskId ? `${access}:${taskId}` : null;
+  const [remote, setRemote] = useState({ key: null, data: null, done: false });
+
+  useEffect(() => {
+    if (!live || !fetchKey) return undefined;
+    let cancelled = false;
+    getCliTaskDetail(access, taskId)
+      .then((data) => { if (!cancelled) setRemote({ key: fetchKey, data, done: true }); })
+      .catch(() => { if (!cancelled) setRemote({ key: fetchKey, data: null, done: true }); });
+    return () => { cancelled = true; };
+  }, [access, taskId, fetchKey, live]);
+
+  const task = (remote.key === fetchKey && remote.data) ? remote.data : initialTask;
+  if (!task) {
+    if (target && (!live || (remote.key === fetchKey && remote.done))) {
+      return <ResourceDetail id={id} target={target} blockStart={blockStart ?? block?.started_at}
+        cases={cases} nodes={nodes} config={config} close={close} go={go} />;
+    }
+    return <InlineDetail id={id} title={taskId || "CLI 任务"} subtitle={target ? `${target.worker} / ${target.pool} · ${target.label}` : "正在加载任务详情…"}
+      status={<Tag tone="blue">CLI</Tag>} close={close}
+      action={locateCliTask && taskId ? <button className="button" onClick={() => { close(); locateCliTask(taskId); }}>查看任务队列 <ArrowRight size={16} /></button> : null}>
+      <TaskDetailColumn title="任务信息">
+        <Details entries={[
+          ["任务 ID", <code key="tid">{taskId || "—"}</code>],
+          ...(block ? [["当前探测占用", <span key="occ" className="mono">{formatOccupantsTooltip(block.occupants) || "—"}</span>]] : []),
+        ]} />
+      </TaskDetailColumn>
+    </InlineDetail>;
+  }
+
+  const poolDisplay = cliPoolDisplay(task);
+  const maxCards = cliMaxCards(task);
+  const elapsed = cliDurationMinutes(task);
+  const cardHours = cliCardHours(task);
+  const durationParts = [
+    elapsed != null ? `${elapsed} 分钟` : null,
+    cardHours != null ? `${cardHours} 卡·时` : null,
+  ].filter(Boolean);
+  const stageRows = STAGE_TIMING_SPECS.map((spec) => {
+    const value = validStageTiming(task, spec.key);
+    return { ...spec, value, warn: value != null && value > spec.slaMs };
+  });
+  const totalOverhead = stageRows.reduce((sum, item) => sum + (item.value ?? 0), 0);
+  const action = <button className="button" onClick={() => { close(); locateCliTask ? locateCliTask(task.task_id) : go("queue"); }}>
+    {locateCliTask ? "在任务队列中查看" : "查看任务队列"} <ArrowRight size={16} />
+  </button>;
+
+  return <InlineDetail id={id} title={task.task_name || task.task_id}
+    subtitle={`CLI 任务 · ${task.task_id} · ${poolDisplay}`}
+    status={<><Tag tone="blue">CLI</Tag><Status value={cliStatusLabel(task.status)} /></>} close={close} action={action}>
+    <TaskDetailColumn title="任务信息">
+      <Details entries={[
+        ["任务名", task.task_name || "—"],
+        ["任务 ID", <CopyCode key="tid" value={task.task_id} />],
+        ["提交用户", <span key="user" className="mono">{task.user_id || "—"}</span>],
+        ["版本 ID", <code key="ver">{task.version_id || "—"}</code>],
+        ["代码仓", <span key="repo" className="mono">{task.gitea_repo || "—"}</span>],
+        ["Git Ref", <span key="ref" className="mono">{task.git_ref || "—"}</span>],
+        ["Commit", <code key="sha" title={task.git_commit || undefined}>{task.git_commit ? task.git_commit.slice(0, 12) : "—"}</code>],
+        ["容器镜像", <code key="img" className="cli-result-dir" title={task.image_ref || undefined}>{task.image_ref || "—"}</code>],
+        ["镜像摘要", <code key="dig" title={task.image_digest || undefined}>{task.image_digest ? task.image_digest.slice(0, 24) : "—"}</code>],
+      ]} />
+    </TaskDetailColumn>
+    <TaskDetailColumn title="资源与执行">
+      <Details entries={[
+        ["资源池", poolDisplay],
+        ["最大占用卡数", <span key="cards" className="mono">{maxCards} 卡（{task.nnodes ?? 1} 节点 × {task.ngpus_per_node ?? 8} 卡/节点）</span>],
+        ["分配节点", <span key="nodes" className="mono">{formatAllocatedNodes(task.allocated_nodes)}</span>],
+        ...(block ? [["当前探测占用", <span key="occ" className="mono">{formatOccupantsTooltip(block.occupants) || target?.label || "—"}</span>]] : []),
+        ["超时上限", <span key="to" className="mono">{task.timeout_minute != null ? `${task.timeout_minute} 分钟` : "—"}</span>],
+        ["资源组", <span key="ag" className="mono">{task.assets_group || "—"}</span>],
+        ["退出码", <span key="ec" className="mono">{formatCliExitCodes(task.exit_codes)}</span>],
+        ["产物目录", <CopyCode key="dir" value={task.result_dir} className="cli-result-dir" title={task.result_dir || undefined} />],
+      ]} />
+    </TaskDetailColumn>
+    <TaskDetailColumn title="时间与阶段耗时（北京时间）">
+      <Details entries={[
+        ["提交时间", formatUnixTime(task.created_at)],
+        ["开始时间", formatUnixTime(task.started_at)],
+        ["结束时间", formatUnixTime(task.finished_at)],
+        ...(block ? [["探测占用区间", <span key="span" className="mono">{formatUnixTime(block.started_at)} → {block.ended_at ? formatUnixTime(block.ended_at) : (block.close_reason == null ? "进行中" : `${formatUnixTime(block.last_busy_at)}（释放未知）`)}</span>]] : []),
+        ["耗时 / 卡·时", <span key="dur" className="mono">{durationParts.length ? durationParts.join(" · ") : "—"}</span>],
+        ...stageRows.map((spec) => [
+          `阶段 ${spec.short}（${spec.label}）`,
+          spec.value != null
+            ? <span key={spec.key} className={`mono ${spec.warn ? "stage-metric-warn" : ""}`}>
+                {formatStageDuration(spec.value)}{spec.warn ? "（超 SLA）" : ""}
+              </span>
+            : "—",
+        ]),
+        ...(totalOverhead > 0 ? [["四阶段累计开销", <span key="ov" className="mono">{formatStageDuration(totalOverhead)}</span>]] : []),
+      ]} />
+    </TaskDetailColumn>
+    <CliCommandsPreview task={task} className="inline-cards" />
+  </InlineDetail>;
 }
 
 export function ResourceDetail({ id, target, blockStart, cases, nodes, config, close, go }) {
