@@ -509,8 +509,7 @@ export function PoolsView({ nodes, cases, timelineCases, config, go, live, rende
           </label>
         </div>
         <div className="workflow-count-main">
-          <button className="text-button" onClick={() => go("tasks")}>查看 CLI 任务队列 <CaretRight size={16} weight="bold" /></button>
-          <button className="text-button" onClick={() => go("models")}>查看代码仓任务 <CaretRight size={16} weight="bold" /></button>
+          <button className="text-button" onClick={() => go("queue")}>查看任务队列 <CaretRight size={16} weight="bold" /></button>
         </div>
       </div>
       <div className="table-scroll">

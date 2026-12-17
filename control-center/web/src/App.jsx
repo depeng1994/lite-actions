@@ -2,8 +2,8 @@ import { Moon, Sun } from "@phosphor-icons/react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import liteActionsIcon from "./assets/lite-actions-icon.png";
 import { ClusterView, formatClusterOperationDetail, PoolsView, schedulingModeLabel, UsersView } from "./Views.jsx";
-import { ModelsView } from "./ModelsView.jsx";
-import { TasksView } from "./TasksView.jsx";
+import { QueueView } from "./QueueView.jsx";
+import { EfficiencyView } from "./EfficiencyView.jsx";
 import {
   AddNodeDialog, buildClusterOperation, buildScopedOperation, CancelDialog, CancellationReceipt, CaseDialog, CliTaskCancelDialog, ConfigDialog, DeleteUserDialog, ExpediteDialog,
   HistoryDialog, LoginForm, NewUserDialog, PriorityReceipt, QrunPolicyDialog, ResourceDetail, ResetUserKeyDialog, UserKeyDialog,
@@ -33,15 +33,32 @@ import {
   resetUserKey as apiResetUserKey,
 } from "./control-api.js";
 
-const pages = [["pools", "Pools任务看板"], ["models", "代码仓任务看板"], ["tasks", "CLI任务队列"], ["cluster", "集群管理"]];
+const pages = [["pools", "Pools任务看板"], ["queue", "任务队列"], ["efficiency", "任务效率分析"], ["cluster", "集群管理"]];
 const defaultModel = "";
 const initialConfig = { desired: 0, applied: {}, flags: {}, pending: null };
 
+function safeDecode(value) {
+  if (!value) return "";
+  try { return decodeURIComponent(value); } catch { return value; }
+}
+
 function readRoute() {
-  const [, page, model] = window.location.hash.split("/");
+  const [, rawPage, rawArg] = window.location.hash.split("/");
+  const arg = safeDecode(rawArg);
+  if (rawPage === "models" || rawPage === "queue") {
+    return { page: "queue", model: repositories.some(({ name }) => name === arg) ? arg : defaultModel, source: "", pool: "" };
+  }
+  if (rawPage === "tasks") {
+    return { page: "queue", model: defaultModel, source: "CLI", pool: "" };
+  }
+  if (rawPage === "efficiency") {
+    return { page: "efficiency", model: defaultModel, source: "", pool: arg };
+  }
   return {
-    page: [...pages.map(([id]) => id), "users"].includes(page) ? page : "pools",
-    model: repositories.some(({ name }) => name === model) ? model : defaultModel,
+    page: [...pages.map(([id]) => id), "users"].includes(rawPage) ? rawPage : "pools",
+    model: defaultModel,
+    source: "",
+    pool: "",
   };
 }
 
@@ -107,6 +124,7 @@ export function App() {
   const [cliTasks, setCliTasks] = useState([]);
   const [cliTasksError, setCliTasksError] = useState("");
   const [busyCliTaskId, setBusyCliTaskId] = useState(null);
+  const [locateTaskId, setLocateTaskId] = useState(null);
   const [timelineCases, setTimelineCases] = useState(initialCases);
   const [workflowOrder, setWorkflowOrder] = useState(initialQueueOrder);
   const [queueVersion, setQueueVersion] = useState(0);
@@ -167,7 +185,7 @@ export function App() {
   };
 
   const refreshHistoryHead = useEffectEvent(async () => {
-    if (route.page !== "models" || dataMode !== "live" || historyRequest.current || !historyPage) return;
+    if (route.page !== "queue" || dataMode !== "live" || historyRequest.current || !historyPage) return;
     historyRefreshRequest.current?.abort();
     const controller = new AbortController();
     historyRefreshRequest.current = controller;
@@ -242,7 +260,7 @@ export function App() {
     if (!historyPage) void loadMoreHistory();
   });
   useEffect(() => {
-    if (route.page === "models" && dataMode === "live") loadInitialHistory();
+    if (route.page === "queue" && dataMode === "live") loadInitialHistory();
   }, [historyScope, dataMode, route.page]);
 
   useEffect(() => {
@@ -284,6 +302,7 @@ export function App() {
   useEffect(() => {
     const onRoute = () => {
       setRoute(readRoute());
+      setCustomHistoryFilters(null);
       setModal(null);
       window.scrollTo(0, 0);
     };
@@ -310,9 +329,13 @@ export function App() {
     }, delay);
     operationTimers.current.add(timer);
   };
-  const go = (page, model) => {
-    const destination = `#/${page}${model ? `/${model}` : ""}`;
+  const go = (page, arg) => {
+    const destination = `#/${page}${arg ? `/${encodeURIComponent(arg)}` : ""}`;
     if (window.location.hash !== destination) window.location.hash = destination;
+  };
+  const locateCliTask = (taskId) => {
+    setLocateTaskId(taskId);
+    go("queue");
   };
   const login = async (name, key) => {
     if (dataMode !== "live") { notify("控制面尚未连接"); return false; }
@@ -633,11 +656,14 @@ export function App() {
         ? <HistoryDialog key={selected.id} {...panelProps} nodes={nodes} />
         : <CaseDialog key={selected.id} {...panelProps} nodes={nodes} config={config} go={go} />;
     }} />}
-    {route.page === "models" && <ModelsView key={route.model} {...viewProps} model={route.model}
+    {route.page === "queue" && <QueueView key={`${route.model}:${route.source}`} {...viewProps}
+      model={route.model} initialSource={route.source} locateTaskId={locateTaskId}
+      onLocateHandled={() => setLocateTaskId(null)}
+      cliTasks={cliTasks} cliTasksError={cliTasksError} busyCliTaskId={busyCliTaskId} onMoveUpCliTask={moveUpCliTask}
       onHistoryFiltersChange={(next) => setCustomHistoryFilters({ page: route.page, routeModel: route.model, filters: next })}
       cancellations={cancellations} priorities={priorities} queue={queue} />}
-    {route.page === "tasks" && <TasksView cliTasks={cliTasks} cliTasksError={cliTasksError} clusterPools={clusterPools} live={dataMode === "live"}
-      canManage={canManage} open={open} onMoveUp={moveUpCliTask} busyTaskId={busyCliTaskId} />}
+    {route.page === "efficiency" && <EfficiencyView initialPool={route.pool} cliTasks={cliTasks} cliTasksError={cliTasksError}
+      clusterPools={clusterPools} live={dataMode === "live"} onLocateTask={locateCliTask} />}
     {route.page === "cluster" && <ClusterView {...viewProps} nodes={clusterNodes} renderResourceDetail={renderResourceDetail} />}
     {route.page === "users" && (isSuper
       ? <UsersView accounts={accounts} open={open} audit={audit} />
