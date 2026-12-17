@@ -266,6 +266,7 @@ def main():
                                 tick_succeeded = True
                             except Exception:
                                 router.control_healthy = False
+                                tick_succeeded = False
                                 logging.exception("worker poll failed")
                             poll_fut = None
                         if flush_fut is not None and flush_fut.done():
@@ -278,7 +279,7 @@ def main():
                             router.consume_control()
                         router.pump()
                         now = time.monotonic()
-                        if now >= next_poll and poll_fut is None:
+                        if now >= next_poll and poll_fut is None and flush_fut is None:
                             next_poll = now + poll_seconds
                             if router.active or router.has_queued_work():
 
@@ -312,6 +313,7 @@ def main():
                     retry_delay = router.next_wake_delay()
                 except Exception:
                     router.control_healthy = False
+                    tick_succeeded = False
                     logging.exception("worker poll failed")
                 # The optional marker is written only after a successful poll.
                 # A failed poll must never convince the updater to commit a release.
@@ -334,9 +336,7 @@ def main():
                         )
                     except Exception:
                         logging.exception("worker readiness publication failed")
-                bg_busy = (poll_fut is not None and not poll_fut.done()) or (
-                    flush_fut is not None and not flush_fut.done()
-                )
+                bg_busy = poll_fut is not None or flush_fut is not None
                 if (
                     activity is not None
                     and not router.has_active_work()
@@ -345,15 +345,25 @@ def main():
                     fcntl.flock(activity.fileno(), fcntl.LOCK_UN)
                 if a.once:
                     break
-                wait_seconds = max(0.0, next_poll - time.monotonic())
+                bg_running = (poll_fut is not None and not poll_fut.done()) or (
+                    flush_fut is not None and not flush_fut.done()
+                )
+                wait_seconds = (
+                    float(poll_seconds)
+                    if bg_running
+                    else max(0.0, next_poll - time.monotonic())
+                )
                 if retry_delay is not None:
                     wait_seconds = min(wait_seconds, retry_delay)
                 wake.wait(wait_seconds)
         except KeyboardInterrupt:
             pass
         finally:
+            closing = getattr(router, "_closing", None)
+            if closing is not None:
+                closing.set()
             if poll_pool is not None:
-                poll_pool.shutdown(wait=True)
+                poll_pool.shutdown(wait=False, cancel_futures=True)
             router.close()
             if control:
                 control.close()

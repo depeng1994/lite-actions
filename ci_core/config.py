@@ -780,18 +780,31 @@ def deployment(asserted=None):
         raise ValueError("YELLOW_DAILY_QUOTA_REQUIRED")
     dbfile = state / "unified-jobs.sqlite"
     statefile = state / "unified-jobs.json"
-    if dbfile.exists():
+    use_db = dbfile.exists()
+    if use_db and statefile.exists():
+        db_mtime = dbfile.stat().st_mtime_ns
+        wal = Path(f"{dbfile}-wal")
+        if wal.exists():
+            db_mtime = max(db_mtime, wal.stat().st_mtime_ns)
+        if statefile.stat().st_mtime_ns > db_mtime:
+            use_db = False
+    if use_db:
         import contextlib
         import sqlite3
 
-        with contextlib.closing(
-            sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True, timeout=10.0)
-        ) as conn:
-            for (rec_worker,) in conn.execute(
-                "SELECT worker FROM jobs WHERE phase != 'REPORTED'"
-            ).fetchall():
-                if rec_worker != worker:
-                    raise ValueError("STATE_OWNER_MISMATCH")
+        uri = f"{dbfile.resolve().as_uri()}?mode=ro"
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=10.0)
+        except sqlite3.OperationalError:
+            conn = sqlite3.connect(str(dbfile), timeout=10.0)
+            conn.execute("PRAGMA query_only = ON")
+        with contextlib.closing(conn):
+            mismatch = conn.execute(
+                "SELECT 1 FROM jobs WHERE phase != 'REPORTED' AND worker != ? LIMIT 1",
+                (worker,),
+            ).fetchone()
+            if mismatch is not None:
+                raise ValueError("STATE_OWNER_MISMATCH")
     elif statefile.exists():
         from ci_core.job_state import _META
 

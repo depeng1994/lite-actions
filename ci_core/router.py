@@ -376,6 +376,11 @@ class Router:
         self._prep_retry_at = {}
         self._post_futures = {}
         self._post_lock = threading.Lock()
+        self._active_lock = threading.Lock()
+        self._prep_lock = threading.Lock()
+        self._cancel_lock = threading.Lock()
+        self._pending_cancels = {}
+        self._closing = threading.Event()
         self._flush_lock = threading.Lock()
         self._progress_locks_guard = threading.Lock()
         self._progress_locks = {}
@@ -1003,7 +1008,10 @@ class Router:
             logging.warning("ACK not confirmed for %s (%s)", key, type(exc).__name__)
 
     def receive(self, runs):
+        closing = getattr(self, "_closing", None)
         for run in sorted(runs, key=lambda r: (r.get("created_at", ""), str(r["id"]))):
+            if isinstance(closing, threading.Event) and closing.is_set():
+                return
             try:
                 self._receive_one(run)
             except Exception as exc:
@@ -1459,10 +1467,12 @@ class Router:
         cli_result=None,
         finished_at=None,
     ):
-        if hasattr(self, "_prep_results"):
-            self._prep_results.pop(key, None)
-        if hasattr(self, "_prep_retry_at"):
-            self._prep_retry_at.pop(key, None)
+        prep_lock = getattr(self, "_prep_lock", None)
+        with prep_lock if prep_lock is not None else ExitStack():
+            if hasattr(self, "_prep_results"):
+                self._prep_results.pop(key, None)
+            if hasattr(self, "_prep_retry_at"):
+                self._prep_retry_at.pop(key, None)
         guard = getattr(self, "_progress_locks_guard", None)
         if guard is not None:
             with guard:
@@ -1830,8 +1840,9 @@ class Router:
             self._prep_futures.pop(key, None)
             current = self.state.get(key)
             if not current or current.get("phase") != "QUEUED":
-                self._prep_results.pop(key, None)
-                self._prep_retry_at.pop(key, None)
+                with self._prep_lock:
+                    self._prep_results.pop(key, None)
+                    self._prep_retry_at.pop(key, None)
                 continue
             try:
                 res = fut.result()
@@ -1845,7 +1856,8 @@ class Router:
                 continue
             except urllib.error.HTTPError as exc:
                 if exc.code == 429 or exc.code >= 500:
-                    self._prep_retry_at[key] = time.time() + 15
+                    with self._prep_lock:
+                        self._prep_retry_at[key] = time.time() + 15
                     continue
                 self.finish(
                     key,
@@ -1856,14 +1868,16 @@ class Router:
                 )
                 continue
             except (urllib.error.URLError, OSError):
-                self._prep_retry_at[key] = time.time() + 15
+                with self._prep_lock:
+                    self._prep_retry_at[key] = time.time() + 15
                 continue
             except Exception as exc:
                 if (
                     isinstance(exc, RuntimeError)
                     and "temporarily unavailable" in str(exc).lower()
                 ):
-                    self._prep_retry_at[key] = time.time() + 15
+                    with self._prep_lock:
+                        self._prep_retry_at[key] = time.time() + 15
                     continue
                 if not isinstance(exc, RuntimeError):
                     logging.exception("off-card preparation failed %s", key)
@@ -1875,8 +1889,9 @@ class Router:
                     True,
                 )
                 continue
-            self._prep_results[key] = res
-            self._prep_retry_at.pop(key, None)
+            with self._prep_lock:
+                self._prep_results[key] = res
+                self._prep_retry_at.pop(key, None)
             if current.get("ready_at") is None:
                 now = time.time()
                 self.state.update(key, ready_at=now, queued_at=now)
@@ -2229,7 +2244,9 @@ class Router:
             return self.work(*args)
 
     def _complete_active(self):
-        for key, (future, event, runid) in list(self.active.items()):
+        with self._active_lock:
+            items = list(self.active.items())
+        for key, (future, event, runid) in items:
             if future.done():
                 retry = future.result()
                 if retry:
@@ -2251,7 +2268,8 @@ class Router:
                             ]
                             + [retry],
                         )
-                del self.active[key]
+                with self._active_lock:
+                    self.active.pop(key, None)
                 self.preflight.pop(key, None)
 
     def _build_runtime_case(self, item, record):
@@ -2260,10 +2278,27 @@ class Router:
             case["plan_image"] = record["plan_image"]
         return case
 
+    def _apply_pending_cancels(self):
+        if not isinstance(getattr(self, "_pending_cancels", None), dict):
+            return
+        with self._cancel_lock:
+            pending_cancels = list(self._pending_cancels.items())
+            self._pending_cancels.clear()
+        for key, reason in pending_cancels:
+            with self._active_lock:
+                entry = self.active.get(key)
+            if entry is not None:
+                entry[1].set()
+                continue
+            current = self.state.get(key)
+            if current and current.get("phase") == "QUEUED":
+                self.finish(key, "CANCELLED", 130, [reason])
+
     def pump(self):
         self._complete_active()
         self._reap_preparations()
         self._reap_post_tasks()
+        self._apply_pending_cancels()
         records = self.state.read_active()
         blocked_pools = set()
         # Before launch, a leased Smoke can still return to the head of its pool.
@@ -2281,12 +2316,13 @@ class Router:
             for k, r in records.items()
             if r.get("phase") in {"QUEUED", "RESERVED", "STAGING", "RUNNING"}
         }
-        for stale_key in list(self._prep_results):
-            if stale_key not in active_or_queued:
-                self._prep_results.pop(stale_key, None)
-        for stale_key in list(self._prep_retry_at):
-            if stale_key not in active_or_queued:
-                self._prep_retry_at.pop(stale_key, None)
+        with self._prep_lock:
+            for stale_key in list(self._prep_results):
+                if stale_key not in active_or_queued:
+                    self._prep_results.pop(stale_key, None)
+            for stale_key in list(self._prep_retry_at):
+                if stale_key not in active_or_queued:
+                    self._prep_retry_at.pop(stale_key, None)
         for key, r in queued:
             item = r["item"]
             pool = item["target_pool"]
@@ -2322,9 +2358,11 @@ class Router:
                     if pool and is_smoke and r.get("ready_at") is not None:
                         blocked_pools.add(queue)
                     continue
-                if self._prep_retry_at.get(key, 0) > time.time():
+                with self._prep_lock:
+                    retry_until = self._prep_retry_at.get(key, 0)
+                    prep = self._prep_results.get(key)
+                if retry_until > time.time():
                     continue
-                prep = self._prep_results.get(key)
                 if prep is None:
                     try:
                         prep_case = self._build_runtime_case(item, r)
@@ -2427,7 +2465,8 @@ class Router:
                 future = (self.light if light else self.training).submit(
                     self._run_after_handoff, handoff, key, case, lease, event, preflight
                 )
-                self.active[key] = (future, event, r["run"]["id"])
+                with self._active_lock:
+                    self.active[key] = (future, event, r["run"]["id"])
                 self.preflight[key] = preflight
                 future.add_done_callback(lambda _: self._notify_wake())
                 handoff.set_result(True)
@@ -2436,7 +2475,8 @@ class Router:
             except BaseException as exc:
                 if handoff.done():
                     raise
-                self.active.pop(key, None)
+                with self._active_lock:
+                    self.active.pop(key, None)
                 self.preflight.pop(key, None)
                 handoff.set_result(False)
                 clean = True
@@ -2624,16 +2664,28 @@ class Router:
                 "run"
             ].get("run_attempt", 1)
             if current.get("status") == "completed" or superseded:
-                entry = self.active.get(key)
+                active_lock = getattr(self, "_active_lock", None)
+                with (
+                    active_lock
+                    if isinstance(active_lock, type(threading.Lock()))
+                    else ExitStack()
+                ):
+                    entry = self.active.get(key)
                 if entry is not None:
                     entry[1].set()
                 elif r["phase"] == "QUEUED":
-                    self.finish(
-                        key,
-                        "CANCELLED",
-                        130,
-                        ["CI Run ended or source changed before launch"],
-                    )
+                    if isinstance(getattr(self, "_pending_cancels", None), dict):
+                        with self._cancel_lock:
+                            self._pending_cancels[key] = (
+                                "CI Run ended or source changed before launch"
+                            )
+                    else:
+                        self.finish(
+                            key,
+                            "CANCELLED",
+                            130,
+                            ["CI Run ended or source changed before launch"],
+                        )
                     self._notify_wake()
             elif (
                 Router._zone_name(self) == "yellow"
@@ -2650,6 +2702,9 @@ class Router:
         # Limit only external discovery on Yellow. Broker-backed Test Workers read
         # the Main Worker's in-memory run cache over Unix socket with zero HTTP calls.
         now = time.monotonic()
+        closing = getattr(self, "_closing", None)
+        if isinstance(closing, threading.Event) and closing.is_set():
+            return
         if (
             Router._zone_name(self) != "yellow"
             or getattr(self, "_broker_active", False) is True
@@ -2657,6 +2712,8 @@ class Router:
         ):
             self.next_discovery = now + 60
             discovered = self.client.running_workflows()
+            if isinstance(closing, threading.Event) and closing.is_set():
+                return
             if getattr(self, "_supervisor_active", False) is True:
                 self.supervisor.update_cached_runs(discovered)
             self.receive(discovered)
@@ -2686,6 +2743,7 @@ class Router:
         # Outbox survives completed GitHub Runs; never depend on an active-run listing.
         self.flush()
         Router.poll_external(self)
+        Router._apply_pending_cancels(self)
         self.consume_control()
         self.pump()
         self.flush()
@@ -2693,17 +2751,22 @@ class Router:
     def has_active_work(self):
         with self._post_lock:
             has_post = bool(self._post_futures)
+        with self._active_lock:
+            has_active = bool(self.active)
         return bool(
-            self.active
+            has_active
             or has_post
             or (self.supervisor and self.supervisor.has_test_workers())
         )
 
     def close(self):
+        self._closing.set()
         if self.config_executor:
             self.config_executor.shutdown(wait=False, cancel_futures=True)
         self._complete_active()
-        for future, event, _ in self.active.values():
+        with self._active_lock:
+            entries = list(self.active.values())
+        for future, event, _ in entries:
             if not future.done():
                 event.set()
         self.prep_pool.shutdown(wait=False, cancel_futures=True)
@@ -2714,3 +2777,5 @@ class Router:
         self._complete_active()
         self._reap_post_tasks()
         self.flush()
+        if hasattr(self.state, "close"):
+            self.state.close()

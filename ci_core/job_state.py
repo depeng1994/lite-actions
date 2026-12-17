@@ -78,29 +78,24 @@ CREATE TABLE IF NOT EXISTS jobs (
     run_attempt   INTEGER NOT NULL DEFAULT 1,
     dispatch_id   TEXT NOT NULL DEFAULT '',
     plan_stage    TEXT NOT NULL DEFAULT '',
-    head_sha      TEXT NOT NULL DEFAULT '',
-    workflow_path TEXT NOT NULL DEFAULT '',
-    pr_number     INTEGER,
-    source_repo   TEXT NOT NULL DEFAULT '',
-    digest        TEXT NOT NULL DEFAULT '',
     admission_seq INTEGER,
     queue_rank    INTEGER,
-    ready_at      REAL,
-    queued_at     REAL,
-    published_at  REAL,
-    finished_at   INTEGER,
-    updated_at    REAL NOT NULL,
+    reported_at   REAL,
     pool_snap_sha TEXT,
     record_json   TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_active
-    ON jobs(phase, ready_at, admission_seq)
-    WHERE phase != 'REPORTED' OR quarantined = 1;
+    ON jobs(phase, admission_seq)
+    WHERE phase != 'REPORTED';
 
-CREATE INDEX IF NOT EXISTS idx_jobs_published
-    ON jobs(published_at)
-    WHERE phase = 'REPORTED';
+CREATE INDEX IF NOT EXISTS idx_jobs_quarantined
+    ON jobs(task_key)
+    WHERE quarantined = 1;
+
+CREATE INDEX IF NOT EXISTS idx_jobs_reported_at
+    ON jobs(reported_at)
+    WHERE phase = 'REPORTED' AND reported_at IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_jobs_run_identity
     ON jobs(provider, repo, run_id, run_attempt, dispatch_id, plan_stage);
@@ -157,8 +152,6 @@ def compact_run(run: dict) -> dict:
 
 def _apply_fields(record, fields):
     fields = dict(fields)
-    if "run" in fields and isinstance(fields["run"], dict):
-        fields["run"] = compact_run(fields["run"])
     phase = fields.get("phase")
     finished_at = fields.pop("finished_at", None)
     if phase and phase != record.get("phase"):
@@ -211,28 +204,6 @@ def workflow_order_key(identity):
     )
 
 
-def _prune_workflow_order(current, order, *, keep=()):
-    keep_set = set(keep)
-    has_active = set()
-    has_any = set()
-    for key, record in current.items():
-        if key == _META:
-            continue
-        wf = workflow_identity(record)
-        has_any.add(wf)
-        if record.get("phase") not in _TERMINAL_PHASES:
-            has_active.add(wf)
-    pruned = []
-    seen = set()
-    for wf in order:
-        if wf in seen:
-            continue
-        if wf in keep_set or wf in has_active or wf not in has_any:
-            pruned.append(wf)
-            seen.add(wf)
-    return pruned[-128:]
-
-
 def _skip_workflow_priority(record):
     item = record.get("item", {})
     kind = item.get("kind")
@@ -248,33 +219,6 @@ def _skip_workflow_priority(record):
         except ValueError:
             pass
     return False
-
-
-def apply_workflow_order(current, meta):
-    raw_order = meta.get("workflow_order", [])
-    if not raw_order:
-        return
-    pruned = _prune_workflow_order(current, raw_order)
-    meta["workflow_order"] = pruned
-    order = {key: index for index, key in enumerate(pruned)}
-    if not order:
-        return
-    schedule = ordered_queued(current)
-    queues = {}
-    for key, record in schedule:
-        if _skip_workflow_priority(record):
-            continue
-        queues.setdefault(queue_identity(record), []).append((key, record))
-    for members in queues.values():
-        indexed = list(enumerate(members))
-        indexed.sort(
-            key=lambda entry: (
-                order.get(workflow_identity(entry[1][1]), 10**9),
-                entry[0],
-            )
-        )
-        for rank, (_, (_, record)) in enumerate(indexed, 1):
-            record["queue_rank"] = rank
 
 
 def _queue_sort_key(kv):
@@ -337,66 +281,31 @@ def _plan_identity(record: dict) -> tuple:
     return _run_values(record.get("run", {}), _RUN_FIELDS), record.get("digest")
 
 
-def _extract_columns(key: str, record: dict, snap_sha: str | None) -> tuple:
-    run = record.get("run") if isinstance(record.get("run"), dict) else {}
-    item = record.get("item") if isinstance(record.get("item"), dict) else {}
-    pts = record.get("phase_timestamps") or {}
-    phase = str(record.get("phase") or "")
-    quarantined = int(bool(record.get("quarantined")))
-    worker = str(item.get("worker") or "")
-    provider = str(run.get("_ci_provider", "github"))
-    repo = str(run.get("_ci_repo", ""))
-    run_id = "" if run.get("id") is None else str(run.get("id"))
+def _run_identity_cols(run: dict) -> tuple[str, str, str, int, str, str]:
     raw_attempt = run.get("run_attempt", 1)
-    run_attempt = raw_attempt if type(raw_attempt) is int else 1
-    dispatch_id = (
-        "" if run.get("_ci_dispatch_id") is None else str(run.get("_ci_dispatch_id"))
-    )
-    plan_stage = (
-        "" if run.get("_ci_plan_stage") is None else str(run.get("_ci_plan_stage"))
-    )
-    head_sha = str(run.get("head_sha") or "")
-    workflow_path = str(run.get("path") or "")
-    raw_pr = run.get("_ci_pr_number")
-    pr_number = raw_pr if type(raw_pr) is int else None
-    source_repo = (
-        "" if run.get("_ci_source_repo") is None else str(run.get("_ci_source_repo"))
-    )
-    digest = "" if record.get("digest") is None else str(record.get("digest"))
-    admission_seq = record.get("admission_seq")
-    queue_rank = record.get("queue_rank")
-    ready_at = record.get("ready_at")
-    queued_at = record.get("queued_at")
-    published_at = record.get("published_at")
-    finished_at = pts.get("FINISHED")
     return (
-        key,
-        phase,
-        quarantined,
-        worker,
-        provider,
-        repo,
-        run_id,
-        run_attempt,
-        dispatch_id,
-        plan_stage,
-        head_sha,
-        workflow_path,
-        pr_number,
-        source_repo,
-        digest,
-        admission_seq,
-        queue_rank,
-        ready_at,
-        queued_at,
-        published_at,
-        finished_at,
-        time.time(),
-        snap_sha,
+        str(run.get("_ci_provider", "github")),
+        str(run.get("_ci_repo", "")),
+        "" if run.get("id") is None else str(run.get("id")),
+        raw_attempt if type(raw_attempt) is int else 1,
+        "" if run.get("_ci_dispatch_id") is None else str(run.get("_ci_dispatch_id")),
+        "" if run.get("_ci_plan_stage") is None else str(run.get("_ci_plan_stage")),
     )
 
 
-def _upsert_job(conn: sqlite3.Connection, key: str, record: dict) -> None:
+def _reported_timestamp(record: dict) -> float | None:
+    if record.get("phase") != "REPORTED":
+        return None
+    pts = record.get("phase_timestamps") or {}
+    cands = [
+        float(v)
+        for v in (record.get("published_at"), pts.get("FINISHED"))
+        if isinstance(v, (int, float))
+    ]
+    return max(cands) if cands else None
+
+
+def _upsert_job(conn: sqlite3.Connection, key: str, record: dict) -> dict:
     """Persist one job record, deduplicating pools_snapshot and stripping terminal runtime."""
     to_store = dict(record)
     if isinstance(to_store.get("run"), dict):
@@ -417,19 +326,38 @@ def _upsert_job(conn: sqlite3.Connection, key: str, record: dict) -> None:
             (snap_sha, snap_json, time.time()),
         )
         to_store["runtime"] = rt
-    cols = _extract_columns(key, to_store, snap_sha)
+    run = to_store.get("run") if isinstance(to_store.get("run"), dict) else {}
+    item = to_store.get("item") if isinstance(to_store.get("item"), dict) else {}
+    provider, repo, run_id, run_attempt, dispatch_id, plan_stage = _run_identity_cols(
+        run
+    )
     conn.execute(
         """
         INSERT OR REPLACE INTO jobs(
             task_key, phase, quarantined, worker, provider, repo, run_id,
-            run_attempt, dispatch_id, plan_stage, head_sha, workflow_path,
-            pr_number, source_repo, digest, admission_seq, queue_rank,
-            ready_at, queued_at, published_at, finished_at, updated_at,
-            pool_snap_sha, record_json
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            run_attempt, dispatch_id, plan_stage, admission_seq, queue_rank,
+            reported_at, pool_snap_sha, record_json
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """,
-        (*cols, _compact_json(to_store)),
+        (
+            key,
+            str(to_store.get("phase") or ""),
+            int(bool(to_store.get("quarantined"))),
+            str(item.get("worker") or ""),
+            provider,
+            repo,
+            run_id,
+            run_attempt,
+            dispatch_id,
+            plan_stage,
+            to_store.get("admission_seq"),
+            to_store.get("queue_rank"),
+            _reported_timestamp(to_store),
+            snap_sha,
+            _compact_json(to_store),
+        ),
     )
+    return to_store
 
 
 def _hydrate_row(
@@ -473,11 +401,7 @@ def _set_meta(conn: sqlite3.Connection, key: str, value) -> None:
 
 
 def _chmod_db_files(path: Path) -> None:
-    for candidate in (
-        path,
-        Path(str(path) + "-wal"),
-        Path(str(path) + "-shm"),
-    ):
+    for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
         try:
             if candidate.exists():
                 os.chmod(candidate, DIAGNOSTIC_FILE_MODE)
@@ -542,8 +466,9 @@ def _apply_workflow_order_tx(conn: sqlite3.Connection) -> None:
         return
     snap_cache: dict[str, dict] = {}
     rows = conn.execute(
-        "SELECT task_key, record_json, pool_snap_sha FROM jobs "
-        "WHERE phase != 'REPORTED' OR quarantined = 1"
+        "SELECT task_key, record_json, pool_snap_sha FROM jobs WHERE phase != 'REPORTED' "
+        "UNION "
+        "SELECT task_key, record_json, pool_snap_sha FROM jobs WHERE quarantined = 1"
     ).fetchall()
     active = {k: _hydrate_row(conn, rj, sha, snap_cache) for k, rj, sha in rows}
     pruned = _prune_workflow_order_sql(conn, active, raw_order)
@@ -580,7 +505,9 @@ class JobState:
             raise ValueError("LITE_ACTIONS_STATE_DIR must be absolute")
         self.path = directory / "unified-jobs.sqlite"
         self.legacy_json_path = directory / "unified-jobs.json"
+        self._resolved_key = str(self.path.resolve())
         self._lock = _write_lock_for(self.path)
+        self._verified_legacy_sig: tuple[int, int, int] | None = None
 
     def _before_write_commit(self) -> None:
         """Test hook invoked inside an active write transaction before COMMIT."""
@@ -591,16 +518,31 @@ class JobState:
         conn.execute("PRAGMA synchronous = NORMAL")
         return conn
 
+    def _evict_conn(self) -> None:
+        cache = getattr(_THREAD_CONNS, "by_path", None)
+        if cache is None:
+            return
+        entry = cache.pop(self._resolved_key, None)
+        if entry is not None:
+            try:
+                entry[1].close()
+            except sqlite3.Error:
+                pass
+
+    def close(self) -> None:
+        """Close the current thread's cached SQLite connection for this state file."""
+        self._evict_conn()
+
     @contextlib.contextmanager
     def _conn(self):
-        """Reuse one thread-local SQLite connection per (path, pid, dev, ino)."""
+        """Reuse one thread-local SQLite connection per (resolved_path, pid, dev, ino)."""
         cache: dict[str, tuple[tuple[int, int, int], sqlite3.Connection]] = getattr(
             _THREAD_CONNS, "by_path", None
         )
         if cache is None:
             cache = {}
             _THREAD_CONNS.by_path = cache
-        key = str(self.path)
+        key = self._resolved_key
         try:
             st = self.path.stat()
             ident = (os.getpid(), st.st_dev, st.st_ino)
@@ -626,37 +568,69 @@ class JobState:
                 return
         yield conn
 
+    def _legacy_is_newer(self) -> bool:
+        """Detect rollback + legacy JSON writes so re-upgrade re-migrates cleanly."""
+        try:
+            jst = self.legacy_json_path.stat()
+            dst = self.path.stat()
+        except OSError:
+            return False
+        sig = (dst.st_ino, jst.st_mtime_ns, jst.st_size)
+        if self._verified_legacy_sig == sig:
+            return False
+        try:
+            with self._conn() as conn:
+                mig = _get_meta(conn, "migrated_from_json", None)
+        except sqlite3.Error:
+            return False
+        if (
+            isinstance(mig, dict)
+            and mig.get("mtime_ns") == jst.st_mtime_ns
+            and mig.get("size") == jst.st_size
+        ):
+            self._verified_legacy_sig = sig
+            return False
+        db_mtime = dst.st_mtime_ns
+        wal = Path(f"{self.path}-wal")
+        try:
+            if wal.exists():
+                db_mtime = max(db_mtime, wal.stat().st_mtime_ns)
+        except OSError:
+            pass
+        if jst.st_mtime_ns > db_mtime:
+            return True
+        self._verified_legacy_sig = sig
+        return False
+
     def _ensure_ready(self, *, create: bool = False) -> bool:
-        """Ensure SQLite DB exists (migrating legacy JSON once if present)."""
-        if self.path.exists():
+        """Ensure SQLite DB exists and is up-to-date vs legacy JSON (atomic init)."""
+        if self.path.exists() and not self._legacy_is_newer():
             return True
         if not create and not self.legacy_json_path.exists():
             return False
         with self._lock:
-            if self.path.exists():
-                return True
             self.path.parent.mkdir(parents=True, exist_ok=True)
             mlock = self.path.with_suffix(".migrate.lock")
             with mlock.open("a+b") as lock:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-                if self.path.exists():
+                if self.path.exists() and not self._legacy_is_newer():
                     return True
-                if self.legacy_json_path.exists():
-                    self._migrate_legacy_json()
-                else:
-                    with contextlib.closing(self._open()) as conn:
-                        conn.execute("PRAGMA journal_mode = WAL")
-                        conn.execute("PRAGMA synchronous = NORMAL")
-                        conn.execute("PRAGMA wal_autocheckpoint = 1000")
-                        conn.executescript(_SCHEMA_SQL)
-                    _chmod_db_files(self.path)
+                self._atomic_init_db(
+                    from_legacy=self.legacy_json_path.exists()
+                    and (not self.path.exists() or self._legacy_is_newer())
+                )
             return True
 
-    def _migrate_legacy_json(self) -> None:
-        """Atomically migrate legacy unified-jobs.json -> unified-jobs.sqlite without modifying the JSON."""
-        raw = json.loads(self.legacy_json_path.read_text(encoding="utf-8"))
-        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.migrate.tmp")
+    def _atomic_init_db(self, *, from_legacy: bool) -> None:
+        """Build complete DB in a temp file and atomically replace self.path."""
+        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.init.tmp")
         tmp.unlink(missing_ok=True)
+        legacy_sig = None
+        raw = None
+        if from_legacy:
+            jst = self.legacy_json_path.stat()
+            legacy_sig = {"mtime_ns": jst.st_mtime_ns, "size": jst.st_size}
+            raw = json.loads(self.legacy_json_path.read_text(encoding="utf-8"))
         try:
             with contextlib.closing(
                 sqlite3.connect(str(tmp), timeout=30.0, isolation_level=None)
@@ -664,23 +638,30 @@ class JobState:
                 conn.execute("PRAGMA journal_mode = DELETE")
                 conn.execute("PRAGMA synchronous = FULL")
                 conn.executescript(_SCHEMA_SQL)
-                conn.execute("BEGIN IMMEDIATE")
-                meta = raw.get(_META)
-                if isinstance(meta, dict):
-                    for mk in ("next_sequence", "workflow_order"):
-                        if mk in meta:
-                            _set_meta(conn, mk, meta[mk])
-                    applied = meta.get("applied_priority_ops")
-                    if isinstance(applied, dict):
-                        items = list(applied.items())[-512:]
-                        _set_meta(conn, "applied_priority_ops", dict(items))
-                _set_meta(conn, "migrated_from_json", True)
-                for key, record in raw.items():
-                    if key == _META or not isinstance(record, dict):
-                        continue
-                    _upsert_job(conn, key, record)
-                conn.execute("COMMIT")
+                if raw is not None:
+                    conn.execute("BEGIN IMMEDIATE")
+                    meta = raw.get(_META)
+                    if isinstance(meta, dict):
+                        for mk in ("next_sequence", "workflow_order"):
+                            if mk in meta:
+                                _set_meta(conn, mk, meta[mk])
+                        applied = meta.get("applied_priority_ops")
+                        if isinstance(applied, dict):
+                            items = list(applied.items())[-512:]
+                            _set_meta(conn, "applied_priority_ops", dict(items))
+                    _set_meta(conn, "migrated_from_json", legacy_sig)
+                    for key, record in raw.items():
+                        if key == _META or not isinstance(record, dict):
+                            continue
+                        _upsert_job(conn, key, record)
+                    conn.execute("COMMIT")
             os.chmod(tmp, DIAGNOSTIC_FILE_MODE)
+            with tmp.open("rb") as fh:
+                os.fsync(fh.fileno())
+            self._evict_conn()
+            # Clear stale WAL/SHM sidecars if replacing an older DB after rollback.
+            for sidecar in (Path(f"{self.path}-wal"), Path(f"{self.path}-shm")):
+                sidecar.unlink(missing_ok=True)
             os.replace(tmp, self.path)
             dfd = os.open(self.path.parent, os.O_RDONLY)
             try:
@@ -689,9 +670,15 @@ class JobState:
                 os.close(dfd)
             with contextlib.closing(self._open()) as conn:
                 conn.execute("PRAGMA journal_mode = WAL")
-                conn.execute("PRAGMA synchronous = NORMAL")
                 conn.execute("PRAGMA wal_autocheckpoint = 1000")
             _chmod_db_files(self.path)
+            if legacy_sig is not None:
+                dst = self.path.stat()
+                self._verified_legacy_sig = (
+                    dst.st_ino,
+                    legacy_sig["mtime_ns"],
+                    legacy_sig["size"],
+                )
         finally:
             tmp.unlink(missing_ok=True)
 
@@ -706,8 +693,11 @@ class JobState:
                     self._before_write_commit()
                     conn.execute("COMMIT")
                 except BaseException:
-                    if conn.in_transaction:
-                        conn.execute("ROLLBACK")
+                    try:
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        self._evict_conn()
                     raise
             _chmod_db_files(self.path)
 
@@ -764,24 +754,43 @@ class JobState:
         with self._conn() as conn:
             snap_cache: dict[str, dict] = {}
             if phases is None:
-                where = "phase != 'REPORTED' OR quarantined = 1"
-                if not include_quarantined:
-                    where = "phase != 'REPORTED'"
-                rows = conn.execute(
-                    f"SELECT task_key, record_json, pool_snap_sha FROM jobs WHERE {where}"
-                ).fetchall()
+                sql = (
+                    "SELECT task_key, record_json, pool_snap_sha FROM jobs "
+                    "WHERE phase != 'REPORTED'"
+                )
+                if include_quarantined:
+                    sql += (
+                        " UNION "
+                        "SELECT task_key, record_json, pool_snap_sha FROM jobs "
+                        "WHERE quarantined = 1"
+                    )
+                rows = conn.execute(sql).fetchall()
             else:
                 phase_list = list(phases)
                 if not phase_list:
                     return {}
-                placeholders = ",".join("?" * len(phase_list))
-                cond = f"phase IN ({placeholders})"
+                # Explicit `phase != 'REPORTED'` allows SQLite to use idx_jobs_active.
+                non_rep = [p for p in phase_list if p != "REPORTED"]
+                parts = []
+                params: list = []
+                if non_rep:
+                    ph = ",".join("?" * len(non_rep))
+                    parts.append(
+                        f"SELECT task_key, record_json, pool_snap_sha FROM jobs "
+                        f"WHERE phase != 'REPORTED' AND phase IN ({ph})"
+                    )
+                    params.extend(non_rep)
+                if "REPORTED" in phase_list:
+                    parts.append(
+                        "SELECT task_key, record_json, pool_snap_sha FROM jobs "
+                        "WHERE phase = 'REPORTED'"
+                    )
                 if include_quarantined:
-                    cond = f"({cond}) OR quarantined = 1"
-                rows = conn.execute(
-                    f"SELECT task_key, record_json, pool_snap_sha FROM jobs WHERE {cond}",
-                    phase_list,
-                ).fetchall()
+                    parts.append(
+                        "SELECT task_key, record_json, pool_snap_sha FROM jobs "
+                        "WHERE quarantined = 1"
+                    )
+                rows = conn.execute(" UNION ".join(parts), params).fetchall()
             return {
                 key: _hydrate_row(conn, rj, sha, snap_cache) for key, rj, sha in rows
             }
@@ -794,9 +803,14 @@ class JobState:
             snap_cache: dict[str, dict] = {}
             rows = conn.execute(
                 "SELECT task_key, record_json, pool_snap_sha FROM jobs "
-                "WHERE phase != 'REPORTED' OR quarantined = 1 "
-                "OR (phase = 'REPORTED' AND (published_at >= ? OR finished_at >= ?))",
-                (cutoff, int(cutoff)),
+                "WHERE phase != 'REPORTED' "
+                "UNION "
+                "SELECT task_key, record_json, pool_snap_sha FROM jobs "
+                "WHERE quarantined = 1 "
+                "UNION "
+                "SELECT task_key, record_json, pool_snap_sha FROM jobs "
+                "WHERE phase = 'REPORTED' AND reported_at >= ?",
+                (cutoff,),
             ).fetchall()
             return {
                 key: _hydrate_row(conn, rj, sha, snap_cache) for key, rj, sha in rows
@@ -809,7 +823,7 @@ class JobState:
         with self._conn() as conn:
             rows = conn.execute(
                 "SELECT record_json FROM jobs "
-                "WHERE phase IN ('PENDING_REPORT', 'VERIFY_REPORT')"
+                "WHERE phase != 'REPORTED' AND phase IN ('PENDING_REPORT', 'VERIFY_REPORT')"
             ).fetchall()
             for (rj,) in rows:
                 rec = json.loads(rj)
@@ -823,7 +837,7 @@ class JobState:
         with self._conn() as conn:
             return (
                 conn.execute(
-                    "SELECT 1 FROM jobs WHERE phase = 'QUEUED' LIMIT 1"
+                    "SELECT 1 FROM jobs WHERE phase != 'REPORTED' AND phase = 'QUEUED' LIMIT 1"
                 ).fetchone()
                 is not None
             )
@@ -847,19 +861,23 @@ class JobState:
             ).fetchone()
             item = _hydrate_row(conn, row[0], row[1], {}) if row is not None else {}
             _apply_fields(item, fields)
-            _upsert_job(conn, key, item)
+            stored = _upsert_job(conn, key, item)
             if fields.get("phase") == "QUEUED":
                 _apply_workflow_order_tx(conn)
+            # Preserve runtime on return if caller expects hydrated view.
+            if "runtime" in item and "runtime" not in stored:
+                return item
             return item
 
     def update_cli_priority(self, task_id: str, queue_rank: int) -> bool:
         if not self._ensure_ready(create=False):
             return False
-        # Fast lock-free check before opening a write transaction.
+        # Fast lock-free check using idx_jobs_active before opening a write tx.
         with self._conn() as conn:
             hit = conn.execute(
-                "SELECT 1 FROM jobs WHERE phase = 'QUEUED' AND provider = 'lite-cli' "
-                "AND run_id = ? AND (queue_rank IS NULL OR queue_rank != ?) LIMIT 1",
+                "SELECT 1 FROM jobs WHERE phase != 'REPORTED' AND phase = 'QUEUED' "
+                "AND provider = 'lite-cli' AND run_id = ? "
+                "AND (queue_rank IS NULL OR queue_rank != ?) LIMIT 1",
                 (task_id, queue_rank),
             ).fetchone()
             if hit is None:
@@ -868,7 +886,8 @@ class JobState:
         with self._write_tx() as conn:
             rows = conn.execute(
                 "SELECT task_key, record_json, pool_snap_sha FROM jobs "
-                "WHERE phase = 'QUEUED' AND provider = 'lite-cli' AND run_id = ? "
+                "WHERE phase != 'REPORTED' AND phase = 'QUEUED' "
+                "AND provider = 'lite-cli' AND run_id = ? "
                 "AND (queue_rank IS NULL OR queue_rank != ?)",
                 (task_id, queue_rank),
             ).fetchall()
@@ -884,6 +903,8 @@ class JobState:
         """Persist a whole worker-owned plan and its queue order atomically."""
         if not entries:
             return []
+        if any(key == _META for key, _ in entries):
+            raise ValueError("reserved state key")
         run = entries[0][1]["run"]
         identity = _run_values(run, _IDENTITY_FIELDS)
         plan = _plan_identity(entries[0][1])
@@ -915,26 +936,11 @@ class JobState:
                 seq = raw_next
 
             # Check conflicting previously admitted run via idx_jobs_run_identity.
-            provider = str(run.get("_ci_provider", "github"))
-            repo = str(run.get("_ci_repo", ""))
-            run_id = "" if run.get("id") is None else str(run.get("id"))
-            raw_attempt = run.get("run_attempt", 1)
-            run_attempt = raw_attempt if type(raw_attempt) is int else 1
-            dispatch_id = (
-                ""
-                if run.get("_ci_dispatch_id") is None
-                else str(run.get("_ci_dispatch_id"))
-            )
-            plan_stage = (
-                ""
-                if run.get("_ci_plan_stage") is None
-                else str(run.get("_ci_plan_stage"))
-            )
             same_run_rows = conn.execute(
                 "SELECT record_json FROM jobs "
                 "WHERE provider=? AND repo=? AND run_id=? AND run_attempt=? "
                 "AND dispatch_id=? AND plan_stage=?",
-                (provider, repo, run_id, run_attempt, dispatch_id, plan_stage),
+                _run_identity_cols(run),
             ).fetchall()
             for (rj,) in same_run_rows:
                 previous = json.loads(rj)
@@ -944,11 +950,11 @@ class JobState:
                 ):
                     raise ValueError("conflicting previously admitted run")
 
-            # Backfill legacy QUEUED records without admission_seq.
+            # Backfill legacy QUEUED records without admission_seq (uses idx_jobs_active).
             snap_cache: dict[str, dict] = {}
             legacy_rows = conn.execute(
                 "SELECT task_key, record_json, pool_snap_sha FROM jobs "
-                "WHERE phase = 'QUEUED' AND admission_seq IS NULL"
+                "WHERE phase != 'REPORTED' AND phase = 'QUEUED' AND admission_seq IS NULL"
             ).fetchall()
             legacy = sorted(
                 (
@@ -966,11 +972,11 @@ class JobState:
                 seq += 1
                 _upsert_job(conn, lkey, lrec)
 
-            # Collect active QUEUED queue_ranks.
+            # Collect active QUEUED queue_ranks (uses idx_jobs_active).
             ranks: dict[tuple, int] = {}
             ranked_rows = conn.execute(
                 "SELECT record_json FROM jobs "
-                "WHERE phase = 'QUEUED' AND queue_rank IS NOT NULL"
+                "WHERE phase != 'REPORTED' AND phase = 'QUEUED' AND queue_rank IS NOT NULL"
             ).fetchall()
             for (rj,) in ranked_rows:
                 rec = json.loads(rj)
@@ -1021,8 +1027,9 @@ class JobState:
 
             snap_cache: dict[str, dict] = {}
             active_rows = conn.execute(
-                "SELECT task_key, record_json, pool_snap_sha FROM jobs "
-                "WHERE phase != 'REPORTED' OR quarantined = 1"
+                "SELECT task_key, record_json, pool_snap_sha FROM jobs WHERE phase != 'REPORTED' "
+                "UNION "
+                "SELECT task_key, record_json, pool_snap_sha FROM jobs WHERE quarantined = 1"
             ).fetchall()
             current = {
                 k: _hydrate_row(conn, rj, sha, snap_cache) for k, rj, sha in active_rows
@@ -1049,9 +1056,6 @@ class JobState:
                     _set_meta(conn, "applied_priority_ops", applied)
                 return res
 
-            # Detect CONFLICT when target has already left QUEUED on this
-            # worker (e.g. entered in-flight or finished) with no remaining
-            # queued non-probe cases.
             target_queued = False
             target_non_queued_pools = []
             for record in current.values():
@@ -1083,9 +1087,6 @@ class JobState:
                     continue
                 queues.setdefault(queue_identity(record), []).append((key, record))
 
-            # Seed workflow_order with all currently active non-probe workflows
-            # in their existing relative order BEFORE swapping so earlier
-            # workflows (e.g. W1) are never demoted on requeue.
             order = _prune_workflow_order_sql(
                 conn,
                 current,
@@ -1181,40 +1182,56 @@ class JobState:
                 _upsert_job(conn, key, rec)
 
     def export_legacy_json(self, target: Path | None = None) -> Path:
-        """Export current SQLite state back into a rollback-compatible unified-jobs.json."""
+        """Export a consistent SQLite snapshot to a rollback-compatible unified-jobs.json."""
         dest = Path(target) if target is not None else self.legacy_json_path
         doc: dict = {}
         if self._ensure_ready(create=False):
-            with contextlib.closing(self._open()) as conn:
-                meta: dict = {"phase": "REPORTED"}
-                for mk in ("next_sequence", "workflow_order", "applied_priority_ops"):
-                    val = _get_meta(conn, mk, None)
-                    if val is not None:
-                        meta[mk] = val
-                if "next_sequence" not in meta:
-                    row = conn.execute("SELECT MAX(admission_seq) FROM jobs").fetchone()
-                    meta["next_sequence"] = (
-                        int(row[0]) + 1 if row and row[0] is not None else 1
-                    )
-                doc[_META] = meta
-                snap_cache: dict[str, dict] = {}
-                for key, rj, sha in conn.execute(
-                    "SELECT task_key, record_json, pool_snap_sha FROM jobs"
-                ).fetchall():
-                    doc[key] = _hydrate_row(conn, rj, sha, snap_cache)
+            with self._conn() as conn:
+                conn.execute("BEGIN DEFERRED")
+                try:
+                    meta: dict = {"phase": "REPORTED"}
+                    for mk in (
+                        "next_sequence",
+                        "workflow_order",
+                        "applied_priority_ops",
+                    ):
+                        val = _get_meta(conn, mk, None)
+                        if val is not None:
+                            meta[mk] = val
+                    if "next_sequence" not in meta:
+                        row = conn.execute(
+                            "SELECT MAX(admission_seq) FROM jobs"
+                        ).fetchone()
+                        meta["next_sequence"] = (
+                            int(row[0]) + 1 if row and row[0] is not None else 1
+                        )
+                    doc[_META] = meta
+                    snap_cache: dict[str, dict] = {}
+                    for key, rj, sha in conn.execute(
+                        "SELECT task_key, record_json, pool_snap_sha FROM jobs"
+                    ).fetchall():
+                        doc[key] = _hydrate_row(conn, rj, sha, snap_cache)
+                    conn.execute("COMMIT")
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
         dest.parent.mkdir(mode=DIAGNOSTIC_DIR_MODE, parents=True, exist_ok=True)
         tmp = dest.with_suffix(".tmp")
-        with tmp.open("w", encoding="utf-8") as fh:
-            fh.write(_compact_json(doc) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        tmp.replace(dest)
-        os.chmod(dest, DIAGNOSTIC_FILE_MODE)
-        dfd = os.open(dest.parent, os.O_RDONLY)
         try:
-            os.fsync(dfd)
+            with tmp.open("w", encoding="utf-8") as fh:
+                fh.write(_compact_json(doc) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp, DIAGNOSTIC_FILE_MODE)
+            tmp.replace(dest)
+            dfd = os.open(dest.parent, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
         finally:
-            os.close(dfd)
+            tmp.unlink(missing_ok=True)
         return dest
 
 

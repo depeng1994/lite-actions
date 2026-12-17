@@ -829,14 +829,30 @@ class DispatchBubbleST(unittest.TestCase):
         self.assertEqual(view_errors, [])
         self.assertLess(marks["start:fast_two"] - marks["end:fast_one"], 1.0)
 
-        # 4. Rollback export produces valid legacy JSON with metadata and active/reported records.
-        exported_path = router.state.export_legacy_json(
-            state_dir / "exported-rollback.json"
-        )
+        # 4. Rollback export produces valid legacy JSON, and re-upgrade after a
+        #    rollback write automatically re-migrates without split-brain.
+        exported_path = router.state.export_legacy_json(legacy_path)
         exported = json.loads(exported_path.read_text(encoding="utf-8"))
         self.assertIn(_META, exported)
         self.assertGreaterEqual(exported[_META]["next_sequence"], 2007)
         self.assertIn(sample_key, exported)
+
+        rollback_key = "cann-framework/torchtitan-npu:88888:1:case_000_rollback"
+        exported[rollback_key] = {
+            **exported[sample_key],
+            "admission_seq": exported[_META]["next_sequence"],
+            "run": {**exported[sample_key]["run"], "id": 88888},
+        }
+        exported[_META]["next_sequence"] += 1
+        legacy_path.write_text(json.dumps(exported), encoding="utf-8")
+        future_ns = time.time_ns() + 2_000_000_000
+        os.utime(legacy_path, ns=(future_ns, future_ns))
+        from ci_core.job_state import JobState
+
+        with patch.dict(os.environ, {"LITE_ACTIONS_STATE_DIR": str(state_dir)}):
+            reupgraded = JobState(worker_root)
+            self.assertIsNotNone(reupgraded.get(rollback_key))
+            reupgraded.close()
 
     def test_st8_slow_external_poll_does_not_block_card_handoff(self):
         """A 2.5s stalled running_workflows() poll must not delay task-1 -> task-2 handoff (<1.0s)."""
@@ -852,10 +868,11 @@ class DispatchBubbleST(unittest.TestCase):
         seed_router.close()
 
         marks: dict[str, float] = {}
+        order: list[str] = []
         poll_entered = threading.Event()
-        one_started = threading.Event()
-        release_one = threading.Event()
-        both_started = threading.Event()
+        first_started = threading.Event()
+        release_first = threading.Event()
+        second_started = threading.Event()
 
         def slow_running():
             poll_entered.set()
@@ -864,14 +881,16 @@ class DispatchBubbleST(unittest.TestCase):
 
         def fake_execute(case, run, **_kw):
             tid = run["_ci_test_id"]
-            marks[f"start:{tid}"] = time.monotonic()
-            if tid == "p1_one":
-                one_started.set()
-                release_one.wait(timeout=10)
-            elif tid == "p1_two":
-                both_started.set()
+            order.append(tid)
+            idx = len(order)
+            marks[f"start:{idx}"] = time.monotonic()
+            if idx == 1:
+                first_started.set()
+                release_first.wait(timeout=10)
+            elif idx == 2:
+                second_started.set()
             out = completed_execution(self.root, case, run)
-            marks[f"end:{tid}"] = time.monotonic()
+            marks[f"end:{idx}"] = time.monotonic()
             return out
 
         def single_node_router(*_args, **_kwargs):
@@ -947,19 +966,19 @@ class DispatchBubbleST(unittest.TestCase):
                 "background poll never entered slow_running()",
             )
             self.assertTrue(
-                one_started.wait(timeout=5.0),
-                "p1_one did not launch while slow poll was active",
+                first_started.wait(timeout=5.0),
+                "first task did not launch while slow poll was active",
             )
-            release_one.set()
+            release_first.set()
             self.assertTrue(
-                both_started.wait(timeout=5.0),
-                "p1_two was blocked by slow external poll",
+                second_started.wait(timeout=5.0),
+                "second task was blocked by slow external poll",
             )
-            handoff = marks["start:p1_two"] - marks["end:p1_one"]
+            handoff = marks["start:2"] - marks["end:1"]
             self.assertLess(handoff, 1.0)
         finally:
             stop_loop.set()
-            release_one.set()
+            release_first.set()
             t.join(timeout=10)
         self.assertEqual(errors, [])
 
