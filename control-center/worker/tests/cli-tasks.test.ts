@@ -394,6 +394,25 @@ test("cli task timeout clamps at dispatch time by busy/idle policy (22:00-09:00 
   const afterBusy = await request("/tasks/t-idle-to-busy", {headers: hostHeaders("u_to1"), now: busyNow}, envConfig);
   expect((await afterBusy.json<CliTaskView>()).timeout_minute).toBe(30);
 
+  // Resubmitting a busy-clamped task preserves original requested_timeout_minute (118m) and honors 118m on Sunday dispatch.
+  const resubResp = await request("/tasks/t-idle-to-busy/resubmit", {
+    method: "POST", headers: hostHeaders("u_to1"), data: {task_id: "t-resub-sun"}, now: busyNow,
+  }, envConfig);
+  expect(resubResp.status).toBe(201);
+  expect((await resubResp.json<CliTaskView>()).timeout_minute).toBe(118);
+  const dispatchResub = await request("/worker/tasks/t-resub-sun/report", {
+    method: "POST", headers: workerHeaders("blue"), data: {status: "staging"}, now: idleSunday,
+  }, envConfig);
+  expect(dispatchResub.status).toBe(200);
+  expect((await dispatchResub.json<{timeout_minute: number}>()).timeout_minute).toBe(118);
+
+  // Returning a clamped staging task back to queued restores requested_timeout_minute (118m).
+  const requeueBusy = await request("/worker/tasks/t-idle-to-busy/report", {
+    method: "POST", headers: workerHeaders("blue"), data: {status: "queued"}, now: busyNow + 1,
+  }, envConfig);
+  expect(requeueBusy.status).toBe(200);
+  expect((await requeueBusy.json<{timeout_minute: number}>()).timeout_minute).toBe(118);
+
   // Submitted during busy (09:22) with 90m is NOT prematurely clamped, and honors 90m when dispatched on Sunday afternoon.
   const subBusy = await request("/tasks", {
     method: "POST", headers: hostHeaders("u_to2"), data: makePayload({task_id: "t-busy-to-sun", timeout_minute: 90}), now: busyNow,

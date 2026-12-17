@@ -774,6 +774,8 @@ class Router:
                 resp = self.client_for(r["run"]).send_progress(
                     str(r["run"]["id"]), phase, allocation=nodes
                 )
+                if resp is None:
+                    return
                 ident = r.get("progress_id") or f"cli:{r['run']['id']}"
                 if isinstance(resp, dict):
                     cc_to = resp.get("timeout_minute")
@@ -1482,8 +1484,9 @@ class Router:
         if type(cc_timeout) is int and 1 <= cc_timeout <= CLI_MAX_TIMEOUT_MINUTES:
             effective_min = min(requested_min, cc_timeout)
         else:
-            pool_cfg = self.pools.get(case["pool"]) or {}
-            limit_min = effective_timeout_limit_minutes(pool_cfg.get("qrun_policy"))
+            with self.config_lock:
+                pool_policy = (self.pools.get(case["pool"]) or {}).get("qrun_policy")
+            limit_min = effective_timeout_limit_minutes(pool_policy)
             effective_min = min(requested_min, limit_min)
         effective_seconds = effective_min * 60
         if effective_seconds == case["execution_timeout_seconds"]:
@@ -1791,6 +1794,8 @@ class Router:
                             phase="QUEUED",
                             allocation=[],
                             quarantined=False,
+                            last_sent_phase=None,
+                            cli_effective_timeout_minute=None,
                             unavailable=[
                                 row
                                 for row in current.get("unavailable", [])

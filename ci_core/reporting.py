@@ -192,13 +192,7 @@ def progress_body(run, item, digest, phase):
     )
 
 
-def progress(
-    client, run, item, digest, phase, comment_id=None, *, retry=False, allocation=None
-):
-    if run.get("_ci_provider") == CLI_PROVIDER:
-        nodes = [a["host_id"] for a in allocation] if allocation is not None else None
-        client.send_progress(str(run["id"]), phase, allocation=nodes)
-        return comment_id or f"cli:{run['id']}"
+def progress(client, run, item, digest, phase, comment_id=None, *, retry=False):
     body = progress_body(run, item, digest, phase)
     if comment_id:
         client.request("PATCH", f"/comments/{comment_id}", {"body": body})

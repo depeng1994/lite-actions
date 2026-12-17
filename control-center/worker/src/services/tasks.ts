@@ -99,6 +99,7 @@ export interface CliTaskRow {
   nnodes: number;
   ngpus_per_node: number;
   timeout_minute: number;
+  requested_timeout_minute?: number | null;
   image_ref: string;
   image_digest: string;
   gitea_repo: string;
@@ -385,7 +386,7 @@ async function insertQueuedCliTask(
   const insertResult = await db.prepare(`
     INSERT INTO cli_tasks(
       task_id, version_id, user_id, task_name, pool, status,
-      nnodes, ngpus_per_node, timeout_minute,
+      nnodes, ngpus_per_node, timeout_minute, requested_timeout_minute,
       image_ref, image_digest, gitea_repo, git_ref, git_commit,
       commands_json, env_json, allocated_nodes_json, exit_codes_json,
       result_dir, assets_group, stage_timings_json, queue_priority,
@@ -393,7 +394,7 @@ async function insertQueuedCliTask(
     )
     SELECT
       ?, ?, ?, ?, ?, 'queued',
-      ?, ?, ?,
+      ?, ?, ?, ?,
       ?, ?, ?, ?, ?,
       ?, ?, '[]', '{}',
       NULL, ?, ?, COALESCE((SELECT MAX(queue_priority) FROM cli_tasks), 0) + 1,
@@ -405,7 +406,7 @@ async function insertQueuedCliTask(
     ON CONFLICT(task_id) DO NOTHING
   `).bind(
     taskId, spec.versionId, spec.userId, spec.taskName, spec.pool,
-    spec.nnodes, spec.ngpusPerNode, spec.timeoutMinute,
+    spec.nnodes, spec.ngpusPerNode, spec.timeoutMinute, spec.timeoutMinute,
     spec.imageRef, spec.imageDigest, spec.giteaRepo, spec.gitRef, spec.gitCommit,
     spec.commandsJson, spec.envJson, spec.assetsGroup, spec.stageTimingsJson,
     now, now,
@@ -614,7 +615,7 @@ export async function resubmitCliTask(context: Context, idOrVersion: string, inp
     pool,
     nnodes: source.nnodes,
     ngpusPerNode: source.ngpus_per_node,
-    timeoutMinute: source.timeout_minute,
+    timeoutMinute: source.requested_timeout_minute ?? source.timeout_minute,
     imageRef: source.image_ref,
     imageDigest: source.image_digest,
     giteaRepo: source.gitea_repo,
@@ -732,9 +733,10 @@ export async function reportWorkerCliTask(context: Context, taskId: string, inpu
     }
 
     const enteringRunning = task.status === "queued" && RUNNING_STATUSES.has(nextStatus);
+    const requestedMin = task.requested_timeout_minute ?? task.timeout_minute;
     const nextTimeoutMinute = enteringRunning
-      ? await clampTaskTimeoutMinute(db, task.pool, task.timeout_minute, context.now)
-      : task.timeout_minute;
+      ? await clampTaskTimeoutMinute(db, task.pool, requestedMin, context.now)
+      : (nextStatus === "queued" ? requestedMin : task.timeout_minute);
     const nextStartedAt = startedAtInput !== null
       ? (task.started_at ?? startedAtInput)
       : (RUNNING_STATUSES.has(nextStatus) && task.started_at === null ? context.now : task.started_at);
