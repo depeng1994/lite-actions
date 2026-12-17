@@ -202,6 +202,7 @@ class GitCodeClient:
         }
 
     def pr_source(self, details):
+        event = details.get("event")
         number = str(details.get("pull_request_id") or "")
         if not re.fullmatch(r"[1-9][0-9]{0,9}", number):
             raise RunChanged("missing PR identity")
@@ -227,30 +228,33 @@ class GitCodeClient:
         run_sha = details.get("head_sha")
         if run_sha != head["sha"]:
             # A moving PR head alone cannot identify what an older run tested.
-            # Resolve this target repository's *specific PR merge ref*, not an
-            # arbitrary merge object or a SHA/parent list supplied by the model.
+            # Resolve this target repository's specific PR merge ref for MR
+            # events, or verify the PR's current base SHA for PR comment
+            # (``Note``) events where GitCode reports base as ``head_sha``.
             base_sha = base.get("sha")
             if (
-                details.get("event") != "MR"
+                event not in {"MR", "Note"}
                 or not isinstance(run_sha, str)
                 or not re.fullmatch(r"[0-9a-f]{40}", run_sha)
                 or not isinstance(base_sha, str)
                 or not re.fullmatch(r"[0-9a-f]{40}", base_sha)
+                or (event == "Note" and run_sha != base_sha)
             ):
-                raise RunChanged("unbound GitCode MR revision")
-            ref = urllib.parse.quote(f"refs/merge-requests/{number}/merge", safe="")
-            merge = self.request("GET", f"/commits/{ref}")
-            parents = merge.get("parents") if isinstance(merge, dict) else None
-            if (
-                not isinstance(parents, list)
-                or len(parents) != 2
-                or not all(isinstance(p, dict) for p in parents)
-                or merge.get("sha") != run_sha
-                or [p.get("sha") for p in parents] != [base_sha, head["sha"]]
-            ):
-                raise RunChanged(
-                    "run does not match the current PR merge ref and parents"
-                )
+                raise RunChanged(f"unbound GitCode {event} revision")
+            if event == "MR":
+                ref = urllib.parse.quote(f"refs/merge-requests/{number}/merge", safe="")
+                merge = self.request("GET", f"/commits/{ref}")
+                parents = merge.get("parents") if isinstance(merge, dict) else None
+                if (
+                    not isinstance(parents, list)
+                    or len(parents) != 2
+                    or not all(isinstance(p, dict) for p in parents)
+                    or merge.get("sha") != run_sha
+                    or [p.get("sha") for p in parents] != [base_sha, head["sha"]]
+                ):
+                    raise RunChanged(
+                        "run does not match the current PR merge ref and parents"
+                    )
         details["_ci_pr_author"] = (pr.get("user") or {}).get("login")
         return int(number), source, head["sha"]
 
@@ -322,7 +326,9 @@ class GitCodeClient:
                         continue
                     dispatch_fields = {"_ci_dispatch_id": dispatch}
                 pr_fields = {}
-                if details.get("event") == "MR" and not details.get("pull_request_id"):
+                if details.get("event") in {"MR", "Note"} and not details.get(
+                    "pull_request_id"
+                ):
                     continue
                 if details.get("pull_request_id"):
                     try:

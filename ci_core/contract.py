@@ -645,7 +645,7 @@ def plan_sha(run):
     """Expected source from the platform-bound run, never from the proposed plan."""
     if (
         run.get("_ci_provider") == "gitcode"
-        and run.get("event") == "MR"
+        and run.get("event") in {"MR", "Note"}
         and run.get("_ci_pr_number")
     ):
         return run.get("_ci_execution_sha")
