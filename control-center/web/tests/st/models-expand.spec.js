@@ -156,7 +156,7 @@ test("ModelsView displays 运行中 for in-flight or partially completed active 
   await expectWorkflowStatus("104", "成功", "tag-teal");
 
   // Status filter "仅活动" keeps both 运行中 and 排队中 active rows while hiding history.
-  await page.getByLabel("状态").selectOption("active");
+  await page.locator(".workflow-filters").getByLabel("状态").selectOption("active");
   await expect(page.getByRole("row", { name: "Workflow #100 · 尝试 1", exact: true })).toBeVisible();
   await expect(page.getByRole("row", { name: "Workflow #105 · 尝试 1", exact: true })).toBeVisible();
   await expect(page.getByRole("row", { name: "Workflow #106 · 尝试 1", exact: true })).toBeVisible();

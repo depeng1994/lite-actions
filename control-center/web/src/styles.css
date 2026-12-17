@@ -514,13 +514,7 @@ th[aria-sort] .column-sort, th[aria-sort] .column-sort svg, .column-sort:hover {
 .cluster-table .cluster-actions { flex-wrap: nowrap; }
 
 .stage-timings-panel { margin-top: 14px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface-raised); display: grid; gap: 12px; }
-.stage-timings-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
-.stage-timings-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; }
-.stage-timings-title h2 { font-size: 16px; margin: 0; }
-.stage-timings-title span, .stage-timings-status { font-size: 13px; margin: 0; }
-.stage-timings-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
-.stage-timings-controls label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 640; }
-.stage-timings-controls select { min-height: 30px; padding: 3px 7px; border: 1px solid var(--line-strong); border-radius: 4px; background: var(--surface); color: var(--text); font-size: 13px; }
+.stage-timings-status { font-size: 13px; margin: 10px 0 0; }
 .stage-cards-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
 @media (max-width: 980px) { .stage-cards-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 560px) { .stage-cards-grid { grid-template-columns: 1fr; } }
@@ -528,12 +522,11 @@ th[aria-sort] .column-sort, th[aria-sort] .column-sort svg, .column-sort:hover {
 .stage-card-warn { border-color: color-mix(in srgb, var(--amber) 48%, var(--line)); }
 .stage-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .stage-card-top h3 { margin: 0; font-size: 14px; }
-.stage-card-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.stage-card-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .stage-metric-label { display: block; font-size: 11.5px; color: var(--muted); }
 .stage-card-metrics strong { font-size: 18px; line-height: 1.25; }
 .stage-metric-warn, .stage-chip.is-warn { color: var(--amber); font-weight: 680; }
 .stage-card-foot { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 11.5px; padding-top: 6px; border-top: 1px solid var(--line); }
-.stage-inline-cell { display: grid; gap: 2px; }
 .stage-inline-timings { display: flex; flex-wrap: wrap; gap: 4px 8px; font-size: 12.5px; }
 .stage-chip { white-space: nowrap; }
 .queue-entry-row { cursor: pointer; }
@@ -576,7 +569,6 @@ th[aria-sort] .column-sort, th[aria-sort] .column-sort svg, .column-sort:hover {
 .stage-card-button { text-align: left; width: 100%; font: inherit; }
 .stage-card-button:hover, .stage-card-button.is-focused { border-color: var(--accent); }
 .stage-card-button.is-focused { box-shadow: inset 0 0 0 1px var(--accent); }
-.stage-card-metrics-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .efficiency-proportion { display: grid; gap: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
 .efficiency-proportion-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; }
 .efficiency-proportion-head h2 { font-size: 15px; }

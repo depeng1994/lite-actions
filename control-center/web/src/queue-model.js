@@ -155,7 +155,7 @@ function toCliEntry(task, seq, nowMs) {
 }
 
 export const QUEUE_COLUMNS = [
-  { key: "seq", label: "展开 / 顺位", numeric: true, value: (e) => e.seq },
+  { key: "seq", label: "展开 / 顺位", numeric: true, value: (e) => e.seq, text: (e) => e.seqLabel },
   { key: "submitted", label: "提交时间", date: true, value: (e) => e.submitted },
   { key: "repo", label: "来源 / 仓库", value: (e) => `${e.source} ${e.repo} ${e.repoSub}` },
   { key: "pools", label: "资源池 / 最大卡数", value: (e) => `${e.pools.join(" · ")} 最大 ${e.maxCards} 卡` },
@@ -173,7 +173,9 @@ export function matchesColumnFilter(entry, column, raw) {
   if (value == null) return query === "—" || query === "-";
   if (column.numeric) {
     const match = query.match(/^(>=|<=|>|<|=)?\s*(-?\d+(?:\.\d+)?)$/);
-    if (!match) return false;
+    if (!match) {
+      return column.text ? normalizeText(column.text(entry)).includes(normalizeText(query)) : false;
+    }
     const bound = Number(match[2]);
     switch (match[1]) {
       case ">": return value > bound;
@@ -192,8 +194,14 @@ export function matchesQueueFilters(entry, filters = {}, columnFilters = {}) {
   if (filters.model && entry.model !== filters.model) return false;
   if (filters.repo && entry.repo !== filters.repo) return false;
   if (filters.pool) {
-    const poolName = filters.pool.includes("/") ? filters.pool.split("/").slice(1).join("/") : filters.pool;
-    if (!entry.pools.includes(filters.pool) && !entry.poolNames.includes(poolName)) return false;
+    if (filters.pool.includes("/")) {
+      const poolName = filters.pool.split("/").slice(1).join("/");
+      const hasScopedPool = entry.pools.some((item) => item.includes("/"));
+      const matched = hasScopedPool ? entry.pools.includes(filters.pool) : entry.poolNames.includes(poolName);
+      if (!matched) return false;
+    } else if (!entry.poolNames.includes(filters.pool)) {
+      return false;
+    }
   }
   if (filters.status === "active" && !entry.active) return false;
   if (filters.status === "history" && entry.active) return false;

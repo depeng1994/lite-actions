@@ -37,17 +37,19 @@ const pages = [["pools", "Pools任务看板"], ["queue", "任务队列"], ["effi
 const defaultModel = "";
 const initialConfig = { desired: 0, applied: {}, flags: {}, pending: null };
 
+function safeDecode(value) {
+  if (!value) return "";
+  try { return decodeURIComponent(value); } catch { return value; }
+}
+
 function readRoute() {
   const [, rawPage, rawArg] = window.location.hash.split("/");
-  const arg = rawArg ? decodeURIComponent(rawArg) : "";
-  if (rawPage === "models") {
+  const arg = safeDecode(rawArg);
+  if (rawPage === "models" || rawPage === "queue") {
     return { page: "queue", model: repositories.some(({ name }) => name === arg) ? arg : defaultModel, source: "", pool: "" };
   }
   if (rawPage === "tasks") {
     return { page: "queue", model: defaultModel, source: "CLI", pool: "" };
-  }
-  if (rawPage === "queue") {
-    return { page: "queue", model: repositories.some(({ name }) => name === arg) ? arg : defaultModel, source: "", pool: "" };
   }
   if (rawPage === "efficiency") {
     return { page: "efficiency", model: defaultModel, source: "", pool: arg };
@@ -300,6 +302,7 @@ export function App() {
   useEffect(() => {
     const onRoute = () => {
       setRoute(readRoute());
+      setCustomHistoryFilters(null);
       setModal(null);
       window.scrollTo(0, 0);
     };

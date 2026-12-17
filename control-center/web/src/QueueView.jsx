@@ -9,14 +9,15 @@ import {
   cliMaxCards,
   formatAllocatedNodes,
   formatStageDuration,
+  validStageTiming,
 } from "./cli-tasks.js";
 import { buildQueueEntries, matchesQueueFilters, QUEUE_COLUMNS, sortQueueEntries } from "./queue-model.js";
 import { copyToClipboard } from "./Dialogs.jsx";
+import { StageProportionTrack } from "./EfficiencyView.jsx";
 import { Details, Status, Tag, WorkflowTime } from "./Views.jsx";
 
 const cardHoursFormat = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
 const columnCount = QUEUE_COLUMNS.length + 1;
-
 const SOURCE_TONE = { CLI: "blue", GitHub: "gray", GitCode: "amber" };
 
 function CasePhase({ item, config, nodes }) {
@@ -82,12 +83,12 @@ function CasesTable({ run, config, nodes, open }) {
 
 function CliTaskExpandedPanel({ task, go }) {
   const [copied, setCopied] = useState(false);
-  const timings = task.stage_timings || {};
   const maxCards = cliMaxCards(task);
-  const totalOverhead = STAGE_TIMING_SPECS.reduce((sum, spec) => {
-    const val = timings[spec.key];
-    return typeof val === "number" && Number.isFinite(val) && val >= 0 ? sum + val : sum;
-  }, 0);
+  const segments = STAGE_TIMING_SPECS.map((spec) => ({
+    ...spec,
+    value: validStageTiming(task, spec.key),
+  }));
+  const totalOverhead = segments.reduce((sum, item) => sum + (item.value ?? 0), 0);
   const exitEntries = Object.entries(task.exit_codes || {});
   const exitSummary = exitEntries.length
     ? exitEntries.map(([rank, code]) => `rank ${rank}: ${code}`).join(" · ")
@@ -103,25 +104,24 @@ function CliTaskExpandedPanel({ task, go }) {
           <h3>四阶段耗时明细</h3>
           <span className="subtle">提交 / 拉取检出 / 权重加载 / 结果回传</span>
         </div>
-        <button className="text-button small-text" onClick={() => go("efficiency", task.pool)}>
-          在「任务效率分析」查看 {task.pool} 统计 <ArrowRight size={14} />
+        <button className="text-button small-text" onClick={() => go("efficiency", task.pool || "")}>
+          在「任务效率分析」查看{task.pool ? ` ${task.pool} ` : "全部"}统计 <ArrowRight size={14} />
         </button>
       </div>
       <div className="stage-cards-grid">
-        {STAGE_TIMING_SPECS.map((spec) => {
-          const val = timings[spec.key];
-          const hasVal = typeof val === "number" && Number.isFinite(val) && val >= 0;
-          const warn = hasVal && val > spec.slaMs;
-          const fill = hasVal ? Math.min(100, Math.max(4, Math.round((val / spec.slaMs) * 100))) : 0;
+        {segments.map((spec) => {
+          const hasVal = spec.value != null;
+          const warn = hasVal && spec.value > spec.slaMs;
+          const fill = hasVal ? Math.min(100, Math.max(4, Math.round((spec.value / spec.slaMs) * 100))) : 0;
           return <article key={spec.key} className={`stage-card ${warn ? "stage-card-warn" : ""}`}>
             <div className="stage-card-top">
               <h4>{spec.short} · {spec.label}</h4>
               {hasVal
-                ? <Tag tone={warn ? "amber" : "teal"}>{warn ? `超阈值 +${formatStageDuration(val - spec.slaMs)}` : "达标"}</Tag>
+                ? <Tag tone={warn ? "amber" : "teal"}>{warn ? `超阈值 +${formatStageDuration(spec.value - spec.slaMs)}` : "达标"}</Tag>
                 : <Tag tone="gray">待上报</Tag>}
             </div>
             <div className="cli-stage-value">
-              <strong className={`mono ${warn ? "stage-metric-warn" : ""}`}>{hasVal ? formatStageDuration(val) : "—"}</strong>
+              <strong className={`mono ${warn ? "stage-metric-warn" : ""}`}>{hasVal ? formatStageDuration(spec.value) : "—"}</strong>
               <span className="subtle mono">SLA &lt;= {Math.round(spec.slaMs / 1000)}s</span>
             </div>
             <div className="stage-bar-track" aria-hidden="true">
@@ -135,15 +135,7 @@ function CliTaskExpandedPanel({ task, go }) {
           <span>四阶段累计非计算开销</span>
           <strong className="mono">{formatStageDuration(totalOverhead)}</strong>
         </div>
-        <div className="proportion-track" aria-hidden="true">
-          {STAGE_TIMING_SPECS.map((spec) => {
-            const val = timings[spec.key];
-            if (typeof val !== "number" || val <= 0) return null;
-            return <span key={spec.key} className={`proportion-seg stage-tone-${spec.short.toLowerCase()}`}
-              style={{ width: `${(val / totalOverhead) * 100}%` }}
-              title={`${spec.short} · ${spec.label}: ${formatStageDuration(val)}`} />;
-          })}
-        </div>
+        <StageProportionTrack segments={segments} total={totalOverhead} />
       </div>}
     </section>
 
@@ -169,7 +161,7 @@ function CliTaskExpandedPanel({ task, go }) {
               </span>
             : "—"],
           ["资源组", <span key="ag" className="mono">{task.assets_group || "—"}</span>],
-          ["超时上限", <span key="to" className="mono">{task.timeout_minute} 分钟</span>],
+          ["超时上限", <span key="to" className="mono">{task.timeout_minute != null ? `${task.timeout_minute} 分钟` : "—"}</span>],
           ["退出码", <span key="ec" className="mono">{exitSummary}</span>],
         ]} />
       </section>
@@ -289,20 +281,28 @@ export function QueueView({
   const tableRef = useRef(null);
   const pendingRevealKey = useRef(null);
 
+  const { active, history: finished } = buildQueueEntries({
+    cases, nodes, workflowOrder: queue, history, cliTasks,
+  });
+
   useEffect(() => setSort(null), [priorities]);
 
   useEffect(() => {
     if (!locateTaskId) return;
     const entryKey = `cli:${locateTaskId}`;
+    const finishedIdx = finished.findIndex((entry) => entry.key === entryKey);
+    const neededLimit = finishedIdx >= 0 ? finishedIdx + 1 : workflowHistoryPageSize;
     setFilters({ source: "", model: "", repo: "", pool: "", status: "", keyword: "" });
     setColumnFilters({});
+    setSort(null);
     setHistoryCollapsed(false);
-    setLimit((current) => Math.max(current, workflowHistoryPageSize));
+    setLimit((current) => Math.max(current, neededLimit));
     setExpanded((previous) => ({ ...previous, [entryKey]: true }));
     setHighlightedKey(entryKey);
     pendingRevealKey.current = entryKey;
+    onHistoryFiltersChange?.({ model: "", repo: "", platform: "", pool: "" });
     onLocateHandled?.();
-  }, [locateTaskId, onLocateHandled]);
+  }, [locateTaskId, finished.length, onHistoryFiltersChange, onLocateHandled]);
 
   useLayoutEffect(() => {
     const key = pendingRevealKey.current;
@@ -327,8 +327,7 @@ export function QueueView({
   };
 
   const clearAllFilters = () => {
-    const reset = { source: "", model: "", repo: "", pool: "", status: "", keyword: "" };
-    setFilters(reset);
+    setFilters({ source: "", model: "", repo: "", pool: "", status: "", keyword: "" });
     setColumnFilters({});
     setLimit(initialWorkflowHistorySize);
     onHistoryFiltersChange?.({ model: "", repo: "", platform: "", pool: "" });
@@ -340,22 +339,23 @@ export function QueueView({
     return null;
   });
 
-  const { active, history: finished } = buildQueueEntries({
-    cases, nodes, workflowOrder: queue, history, cliTasks,
-  });
-
   const activeMatches = active.filter((entry) => matchesQueueFilters(entry, filters, columnFilters));
   const historicalMatches = finished.filter((entry) => matchesQueueFilters(entry, filters, columnFilters));
   const windowedHistory = sortQueueEntries(historicalMatches, sort).slice(0, limit);
   const shownHistory = historyCollapsed ? [] : windowedHistory;
-  const visibleHistory = sort ? shownHistory : shownHistory.slice().reverse();
-  const visibleActive = sort ? sortQueueEntries(activeMatches, sort) : activeMatches;
   const visible = sort ? sortQueueEntries([...shownHistory, ...activeMatches], sort) : null;
+  const visibleHistory = sort ? [] : shownHistory.slice().reverse();
+  const visibleActive = sort ? [] : activeMatches;
 
-  const canLoadMoreHistory = filters.status !== "active" && filters.source !== "CLI" && !historyCollapsed
-    && (!historyLoaded || limit < historicalMatches.length || historyHasMore);
+  const historyExcluded = Boolean(filters.status && filters.status !== "history");
+  const canLoadMoreHistory = !historyExcluded && !historyCollapsed
+    && (limit < historicalMatches.length || (filters.source !== "CLI" && (!historyLoaded || historyHasMore)));
 
   const loadHistory = async () => {
+    if (filters.source === "CLI") {
+      setLimit((count) => count + workflowHistoryPageSize);
+      return;
+    }
     if (!historyLoaded) {
       await loadMoreHistory();
       return;
@@ -378,9 +378,9 @@ export function QueueView({
 
   const activeColumnFilters = Object.values(columnFilters).filter((value) => value.trim()).length;
   const hasTopFilters = Boolean(filters.source || filters.model || filters.repo || filters.pool || filters.status || filters.keyword.trim());
-  const clientOnlyFiltered = Boolean(filters.status === "active" || filters.source === "CLI" || filters.keyword.trim() || activeColumnFilters > 0);
+  const clientOnlyFiltered = Boolean(historyExcluded || filters.source === "CLI" || filters.keyword.trim() || activeColumnFilters > 0);
   const cliFinishedMatches = historicalMatches.filter((entry) => entry.kind === "cli").length;
-  const totalHistory = clientOnlyFiltered ? historicalMatches.length : (historyTotal + cliFinishedMatches);
+  const totalHistory = historyExcluded ? 0 : (clientOnlyFiltered ? historicalMatches.length : (historyTotal + cliFinishedMatches));
 
   const toggleExpand = (entryKey) => {
     const isOpen = Boolean(expanded[entryKey]);
@@ -409,6 +409,7 @@ export function QueueView({
         className={`queue-entry-row ${isOpen ? "run-expanded" : ""} ${highlightedKey === entry.key ? "row-located" : ""}`}
         onClick={(event) => {
           if (event.target.closest("a, button, input, select")) return;
+          if (window.getSelection?.()?.toString()) return;
           toggleExpand(entry.key);
         }}
       >
@@ -445,7 +446,7 @@ export function QueueView({
             </div>
             <small title={entry.identitySecondary}>{entry.identitySecondary}</small>
           </> : <>
-            <code className="cli-task-id">{entry.identityPrimary}</code>
+            <code>{entry.identityPrimary}</code>
             <small title={entry.identitySecondary}>{entry.identitySecondary}</small>
           </>}
         </td>
@@ -571,7 +572,7 @@ export function QueueView({
         )}
         {canLoadMoreHistory && (
           <button className="button small" onClick={loadHistory} disabled={historyLoading}>
-            {historyLoading ? "加载中…" : historyLoaded ? `再加载 ${workflowHistoryPageSize} 条历史` : "加载最近 5 条历史"}
+            {historyLoading ? "加载中…" : (historyLoaded || filters.source === "CLI") ? `再加载 ${workflowHistoryPageSize} 条历史` : "加载最近 5 条历史"}
           </button>
         )}
       </div>
@@ -582,7 +583,7 @@ export function QueueView({
     </div>
 
     <div className="table-scroll workflow-table-scroll" ref={tableScrollRef}>
-      <table className="data-table workflow-grid unified-queue-grid" aria-label="任务队列" ref={tableRef}>
+      <table className="data-table workflow-grid" aria-label="任务队列" ref={tableRef}>
         <thead>
           <tr>
             {QUEUE_COLUMNS.map((column) => <SortHeader key={column.key} column={column} sort={sort} change={changeSort} />)}

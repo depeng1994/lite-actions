@@ -9,6 +9,7 @@ import {
   rankTimingTasks,
   summarizePoolTimings,
   summarizeStageTimings,
+  validStageTiming,
 } from "./cli-tasks.js";
 import { Status, Tag, WorkflowTime } from "./Views.jsx";
 
@@ -17,26 +18,31 @@ function slaTag(card) {
   return card.slaPass ? <Tag tone="teal">达标</Tag> : <Tag tone="amber">P95 超阈值</Tag>;
 }
 
+export function StageProportionTrack({ segments, total, ariaLabel, showPct = false }) {
+  if (!total) return null;
+  return <div className="proportion-track" role={ariaLabel ? "img" : undefined} aria-label={ariaLabel} aria-hidden={ariaLabel ? undefined : true}>
+    {segments.map(({ key, short, label, value }) => {
+      if (value == null || value <= 0) return null;
+      const pct = (value / total) * 100;
+      return <span key={key} className={`proportion-seg stage-tone-${short.toLowerCase()}`}
+        style={{ width: `${pct}%` }}
+        title={`${label}: ${formatStageDuration(value)} (${pct.toFixed(1)}%)`}>
+        {showPct && pct >= 14 ? `${short} ${pct.toFixed(0)}%` : ""}
+      </span>;
+    })}
+  </div>;
+}
+
 function ProportionRow({ label, stages, field }) {
   const total = stages.reduce((sum, stage) => sum + (stage[field] || 0), 0);
   if (!total) return <p className="subtle small-text">{label}：暂无有效样本</p>;
+  const segments = stages.map((stage) => ({ key: stage.key, short: stage.short, label: stage.label, value: stage[field] || 0 }));
   return <div className="proportion-row">
     <div className="proportion-row-head">
       <strong>{label}</strong>
       <span className="subtle mono">合计 <strong>{formatStageDuration(total)}</strong></span>
     </div>
-    <div className="proportion-track" role="img" aria-label={`${label} 合计 ${formatStageDuration(total)}`}>
-      {stages.map((stage) => {
-        const value = stage[field] || 0;
-        if (value <= 0) return null;
-        const pct = (value / total) * 100;
-        return <span key={stage.key} className={`proportion-seg stage-tone-${stage.short.toLowerCase()}`}
-          style={{ width: `${pct}%` }}
-          title={`${stage.label}: ${formatStageDuration(value)} (${pct.toFixed(1)}%)`}>
-          {pct >= 14 ? `${stage.short} ${pct.toFixed(0)}%` : ""}
-        </span>;
-      })}
-    </div>
+    <StageProportionTrack segments={segments} total={total} ariaLabel={`${label} 合计 ${formatStageDuration(total)}`} showPct />
   </div>;
 }
 
@@ -59,7 +65,7 @@ export function EfficiencyView({
       return undefined;
     }
     const controller = new AbortController();
-    setTimingsState((previous) => ({ ...previous, loading: true, error: "" }));
+    setTimingsState({ data: null, loading: true, error: "" });
     getCliTaskTimings({ pool, limit, signal: controller.signal })
       .then((payload) => {
         if (!controller.signal.aborted) setTimingsState({ data: payload, loading: false, error: "" });
@@ -147,7 +153,7 @@ export function EfficiencyView({
               <h3>{card.label}</h3>
               {slaTag(card)}
             </div>
-            <div className="stage-card-metrics stage-card-metrics-3">
+            <div className="stage-card-metrics">
               <div>
                 <span className="stage-metric-label">P50</span>
                 <strong className="mono">{formatStageDuration(card.p50)}</strong>
@@ -210,9 +216,15 @@ export function EfficiencyView({
           <tbody>
             {poolBreakdown.map((row) => {
               const selected = pool === row.pool;
+              const togglePool = () => setPool((current) => (current === row.pool ? "" : row.pool));
               return <tr key={row.pool} className={`pool-drill-row ${selected ? "is-selected" : ""}`}
-                onClick={() => setPool((current) => (current === row.pool ? "" : row.pool))}>
-                <td className="mono"><strong>{row.pool}</strong>{selected && <small>已选中</small>}</td>
+                onClick={(event) => { if (!event.target.closest("button")) togglePool(); }}>
+                <td className="mono">
+                  <button type="button" className="text-button mono" aria-pressed={selected} onClick={togglePool}>
+                    {row.pool}
+                  </button>
+                  {selected && <small>已选中</small>}
+                </td>
                 <td className="mono">{row.count}</td>
                 {row.stages.map((st) => {
                   const warn = st.count > 0 && st.slaPass === false;
@@ -258,13 +270,12 @@ export function EfficiencyView({
           </thead>
           <tbody>
             {rankedTasks.map(({ task, meta }) => {
-              const timings = task.stage_timings || {};
               const chips = STAGE_TIMING_SPECS
-                .map((spec) => ({ spec, val: timings[spec.key] }))
-                .filter(({ val }) => typeof val === "number" && Number.isFinite(val) && val >= 0);
+                .map((spec) => ({ spec, val: validStageTiming(task, spec.key) }))
+                .filter(({ val }) => val != null);
               return <tr key={task.task_id}>
                 <td>
-                  <code className="cli-task-id">{task.task_id}</code>
+                  <code>{task.task_id}</code>
                   <small>{task.task_name}</small>
                 </td>
                 <td className="mono">{task.user_id}</td>
@@ -287,7 +298,7 @@ export function EfficiencyView({
                       </div>
                     : <span className="subtle">—</span>}
                 </td>
-                <td className="mono">{meta.totalMs > 0 ? formatStageDuration(meta.totalMs) : "—"}</td>
+                <td className="mono">{meta.measuredCount > 0 ? formatStageDuration(meta.totalMs) : "—"}</td>
                 <td><WorkflowTime value={task.created_at == null ? null : task.created_at * 1000} /></td>
                 <td>
                   <button className="text-button small-text" onClick={() => onLocateTask(task.task_id)}>

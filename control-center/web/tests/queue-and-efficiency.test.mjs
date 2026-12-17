@@ -115,30 +115,38 @@ test("buildQueueEntries unifies Workflow# and CLI# sequences, exposes queued CLI
   }
 });
 
-test("matchesQueueFilters and sortQueueEntries filter by source, pool, status, keyword, and numeric columns", () => {
+test("matchesQueueFilters isolates cross-worker same-name pools and supports seq label & numeric filters", () => {
   const tasks = [
-    makeCliTask({ task_id: "cli-a", pool: "a5_share", status: "queued", queue_pos: 1, nnodes: 1, ngpus_per_node: 8 }),
-    makeCliTask({ task_id: "cli-b", pool: "a3_ci", status: "running", queue_pos: null, nnodes: 2, ngpus_per_node: 8, started_at: nowSec - 600 }),
+    makeCliTask({ task_id: "cli-a", worker: "blue", pool: "shared", status: "queued", queue_pos: 1, nnodes: 1, ngpus_per_node: 8 }),
+    makeCliTask({ task_id: "cli-b", worker: "yellow", pool: "shared", status: "running", queue_pos: null, nnodes: 2, ngpus_per_node: 8, started_at: nowSec - 600 }),
+    makeCliTask({ task_id: "cli-c", worker: null, pool: "shared", status: "queued", queue_pos: 2 }),
   ];
   const { active } = buildQueueEntries({ cliTasks: tasks, nowMs });
 
   assert.equal(active.filter((e) => matchesQueueFilters(e, { source: "CLI", status: "running" })).length, 1);
-  assert.equal(active.filter((e) => matchesQueueFilters(e, { pool: "Blue/a5_share" })).length, 1);
+  assert.deepEqual(
+    active.filter((e) => matchesQueueFilters(e, { pool: "Blue/shared" })).map((e) => e.taskId),
+    ["cli-a", "cli-c"],
+  );
   assert.equal(active.filter((e) => matchesQueueFilters(e, { keyword: "cli-b" })).length, 1);
-  assert.equal(active.filter((e) => matchesQueueFilters(e, {}, { seq: ">=1" })).length, 1);
+  assert.equal(active.filter((e) => matchesQueueFilters(e, {}, { seq: ">=1" })).length, 2);
+  assert.deepEqual(
+    active.filter((e) => matchesQueueFilters(e, {}, { seq: "CLI#1" })).map((e) => e.taskId),
+    ["cli-a"],
+  );
 
   const desc = sortQueueEntries(active, { key: "seq", direction: "descending" });
-  assert.deepEqual(desc.map((e) => e.taskId), ["cli-a", "cli-b"]);
+  assert.deepEqual(desc.map((e) => e.taskId), ["cli-c", "cli-a", "cli-b"]);
 });
 
-test("stage timing stats match backend percentiles, summarize pools, and rank slow tasks", () => {
+test("stage timing stats match backend percentiles, guard passRate, handle 0ms, and sort focused stage", () => {
   assert.equal(percentile([5000, 10000, 20000], 0.5), 10000);
   assert.equal(percentile([5000, 10000, 20000], 0.95), 19000);
 
   const tasks = [
     makeCliTask({
-      task_id: "t-fast", pool: "a3_ci", status: "passed",
-      stage_timings: { submit_ms: 4000, stage_a_ms: 10000, stage_b_ms: 30000, stage_c_ms: 8000 },
+      task_id: "t-zero", pool: "a3_ci", status: "passed",
+      stage_timings: { submit_ms: 0, stage_a_ms: 10000, stage_b_ms: 10000, stage_c_ms: 5000 },
     }),
     makeCliTask({
       task_id: "t-slow", pool: "a5_share", status: "failed",
@@ -146,17 +154,18 @@ test("stage timing stats match backend percentiles, summarize pools, and rank sl
     }),
     makeCliTask({
       task_id: "t-mid", pool: "a5_share", status: "passed",
-      stage_timings: { submit_ms: 6000, stage_a_ms: 20000, stage_b_ms: 45000, stage_c_ms: 10000 },
+      stage_timings: { submit_ms: 6000, stage_a_ms: 25000, stage_b_ms: 45000, stage_c_ms: 10000 },
     }),
   ];
 
   const cards = summarizeStageTimings(tasks, {
     submit_ms: { label: "提交", sla_ms: 15000, count: 3, p50: 6000, p95: 16800, sla_pass: false },
+    stage_c_ms: { label: "结果回传", sla_ms: 30000, count: 0, p50: null, p95: null, sla_pass: null },
   });
   assert.equal(cards[0].p95, 16800);
   assert.equal(cards[0].slaPass, false);
   assert.equal(cards[0].passRate, 67);
-  assert.equal(cards[2].slaPass, false);
+  assert.equal(cards[3].passRate, null);
 
   const pools = summarizePoolTimings(tasks);
   assert.deepEqual(pools.map((p) => [p.pool, p.slowCount, p.allPassRate]), [
@@ -167,4 +176,8 @@ test("stage timing stats match backend percentiles, summarize pools, and rank sl
   const slowOnly = rankTimingTasks(tasks, { onlySlow: true });
   assert.deepEqual(slowOnly.map((item) => item.task.task_id), ["t-slow"]);
   assert.equal(slowOnly[0].meta.overCount, 3);
+
+  const focusedStage = rankTimingTasks(tasks, { stage: "stage_c_ms" });
+  assert.deepEqual(focusedStage.map((item) => item.task.task_id), ["t-slow", "t-mid", "t-zero"]);
+  assert.equal(focusedStage[2].meta.measuredCount, 4);
 });
