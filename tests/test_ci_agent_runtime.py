@@ -276,3 +276,60 @@ class TestCIAgentRuntime(unittest.TestCase):
             fake.fail_prep = True
             _plan(svc, 20, att=2, w=wid)
             self.assertEqual(fn(_req(0, "k-err"))["status"], "INFRA_ERROR")
+
+    def test_broker_subprocess_lease_proxy_forwards_agent_task_id_and_fallback_revoke(
+        self,
+    ) -> None:
+        """PR executor subprocess crashing after mark_launching must revoke via agent_task_id."""
+        wid = "blue-test-id77a2"
+        with _env([("case_a", 1)], fake=_Fake(), w=wid) as (root, svc, _, pl, wk):
+            code_dir = root / "pr-code"
+            (code_dir / "ci_core").mkdir(parents=True)
+            (code_dir / "ci_core/__init__.py").write_text("")
+            (code_dir / "ci_core/gitcode.py").write_text(
+                "class RunChanged(Exception):\n    pass\n"
+            )
+            (code_dir / "ci_core/executor.py").write_text(
+                "import os\n"
+                "class ExternalNpuOccupancy(Exception):\n    pass\n"
+                "def execute(case, run, **kw):\n"
+                "    run['_ci_lease'].mark_launching(\n"
+                "        remote_nodes=[{'host_id': '192.0.2.10:22', 'ssh': '192.0.2.10:22', 'position': 0, 'devices': [0]}],\n"
+                "        agent_task_id='ci-proxy-crash-task',\n"
+                "    )\n"
+                "    os._exit(9)\n"
+            )
+            coord = PhysicalResourceCoordinator(root / "locks")
+            kw = dict(socket_path=root / "b.sock", worker_id=wid, main_root=root)
+            kw.update(state_dir=root / "bs", pools_path=root / "config/pools.json")
+            kw.update(pools=pl, pools_revision=1, workers=wk, author="reporter")
+            kw.update(address="127.0.0.1", release_sha="a" * 40, client=svc)
+            broker = TestBrokerServer(
+                coordinator=coord, execution_code_dir=code_dir, **kw
+            )
+            revoked_leases: list[dict] = []
+
+            def fake_revoke(lease_doc, **kwargs):
+                revoked_leases.append(lease_doc)
+                return {n["ssh"] for n in lease_doc["remote_nodes"]}
+
+            p = svc.plans[20]
+            req = dict(
+                key="k-proxy",
+                run=svc.runs[20],
+                item=p["cases"][0],
+                plan_image=IMG,
+                digest=p["plan_digest"],
+                defaults=p["defaults"],
+            )
+            with mock.patch(
+                "ci_core.test_broker.revoke_remote_lease", side_effect=fake_revoke
+            ):
+                out = broker._handle_request_run(req)
+
+            self.assertEqual(out["status"], "FAIL")
+            self.assertTrue(out["release_verified"])
+            self.assertEqual(len(revoked_leases), 1)
+            self.assertEqual(revoked_leases[0]["agent_task_id"], "ci-proxy-crash-task")
+            self.assertEqual(revoked_leases[0]["remote_nodes"][0]["position"], 0)
+            self.assertEqual(coord.all_active_leases(), [])

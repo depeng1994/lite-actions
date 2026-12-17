@@ -90,14 +90,18 @@ class _LeaseProxy:
         self.lease_id = lease_id
         self.state = state
         self.remote_nodes = list(remote_nodes)
-    def mark_launching(self, remote_nodes=None, *, remote_hosts=None):
+        self.agent_task_id = None
+    def mark_launching(self, remote_nodes=None, *, remote_hosts=None, agent_task_id=None):
         self.state = "LAUNCHING"
         if remote_nodes is not None:
             self.remote_nodes = list(remote_nodes)
+        if agent_task_id is not None:
+            self.agent_task_id = agent_task_id
         rpc(
             "mark_launching",
             remote_nodes=(None if remote_nodes is None else list(remote_nodes)),
             remote_hosts=(None if remote_hosts is None else list(remote_hosts)),
+            agent_task_id=agent_task_id,
         )
     def mark_active(self):
         self.state = "ACTIVE"
@@ -976,22 +980,27 @@ class TestBrokerServer:
         if expected.issubset(already):
             return True
         nodes = [
-            n
-            for n in (lease.remote_nodes or ())
+            {
+                **n,
+                "position": int(n["position"])
+                if n.get("position") is not None
+                else idx,
+            }
+            for idx, n in enumerate(lease.remote_nodes or ())
             if isinstance(n, dict) and n.get("ssh") and n["ssh"] not in already
         ]
         known = {n["ssh"] for n in nodes}
         for host in sorted(expected - already - known):
             nodes.append({"ssh": host})
+        lease_payload = {
+            "lease_id": lease.lease_id,
+            "remote_nodes": nodes,
+            "remote_lease_dir": remote_lease_dir(),
+        }
+        if getattr(lease, "agent_task_id", None):
+            lease_payload["agent_task_id"] = lease.agent_task_id
         try:
-            revoked = revoke_remote_lease(
-                {
-                    "lease_id": lease.lease_id,
-                    "remote_nodes": nodes,
-                    "remote_lease_dir": remote_lease_dir(),
-                },
-                check_npu=False,
-            )
+            revoked = revoke_remote_lease(lease_payload, check_npu=False)
         except Exception:
             logging.exception(
                 "remote lease revoke fallback failed for %s", lease.lease_id
@@ -1104,6 +1113,7 @@ class TestBrokerServer:
                                     lease.mark_launching(
                                         remote_nodes=msg.get("remote_nodes"),
                                         remote_hosts=msg.get("remote_hosts"),
+                                        agent_task_id=msg.get("agent_task_id"),
                                     )
                             elif op == "mark_active":
                                 lease.mark_active()

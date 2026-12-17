@@ -374,22 +374,72 @@ class Router:
         ]
         if clear:
             self.state.update_many(clear, quarantined=False)
+        records = self.state.read()
+        lease_cleanup: dict[str, bool] = {}
+        if self._coordinator_active:
+
+            def _infer_agent_task_id(doc: dict) -> str | None:
+                rec = records.get(doc.get("task_key", ""))
+                if not isinstance(rec, dict):
+                    return None
+                item = rec.get("item") or {}
+                run = rec.get("run") or {}
+                if item.get("kind") == "cli" and run.get("id") is not None:
+                    return str(run["id"])
+                runtime = rec.get("runtime") or {}
+                if runtime.get("agent_runtime") and item.get("docker") is None and run:
+                    from ci_core.executor import _agent_task_id, remote_task_name
+
+                    subrun = {**run, "_ci_test_id": item.get("test_id")}
+                    if rec.get("use_instance_id") or run.get("_ci_dispatch_id"):
+                        subrun["_ci_case_id"] = item.get("case_id")
+                    try:
+                        return _agent_task_id(remote_task_name(subrun))
+                    except (KeyError, TypeError, ValueError):
+                        return None
+                return None
+
+            lease_cleanup = self.coordinator.recover_owner_leases(
+                self.worker, infer_agent_task_id=_infer_agent_task_id
+            )
+            if any(not ok for ok in lease_cleanup.values()):
+                self._next_quarantine_reconcile = time.monotonic() + 30.0
         # Record interrupted work as needing recovery without quarantining hardware.
-        for key, r in self.state.read().items():
+        for key, r in records.items():
             if r.get("phase") in {"RESERVED", "STAGING", "RUNNING", "CLEANING"}:
+                allocation = r.get("allocation")
+                cleanup_verified = lease_cleanup.get(
+                    key, r.get("phase") == "RESERVED" and not allocation
+                )
+                pool_name = r["item"].get("target_pool")
+                assets_group = summarize_allocation_assets_group(
+                    allocation,
+                    self.pools.get(pool_name) if pool_name else None,
+                )
                 result = report(
                     r["run"],
                     r["item"],
                     r["digest"],
                     "INFRA_ERROR",
                     125,
-                    ["Worker restarted; remote cleanup unverified"],
-                    False,
+                    [
+                        "Worker restarted; remote resources released"
+                        if cleanup_verified
+                        else "Worker restarted; remote cleanup unverified"
+                    ],
+                    cleanup_verified,
+                    assets_group=assets_group,
+                    allocation=allocation,
                 )
                 if self.deployment:
                     path = self.case_folder(key) / "pipeline.log"
+                    marker_line = (
+                        "INTERRUPTED_CLEANUP_VERIFIED\n"
+                        if cleanup_verified
+                        else "INTERRUPTED_CLEANUP_UNVERIFIED\n"
+                    )
                     with path.open("a", encoding="utf8") as f:
-                        f.write("INTERRUPTED_CLEANUP_UNVERIFIED\n")
+                        f.write(marker_line)
                     self.finalize_report(
                         result, {"host": self.deployment["address"], "path": str(path)}
                     )

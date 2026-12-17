@@ -1317,6 +1317,7 @@ def _execute_via_agent(case: dict, run: dict, *, root: Path = BASE) -> Execution
         {
             "host_id": n["host_id"],
             "ssh": n["ssh"],
+            "position": int(n["position"]),
             "devices": list(n.get("devices") or ()),
             "indexing": indexing,
         }
@@ -1428,7 +1429,9 @@ def _execute_via_agent(case: dict, run: dict, *, root: Path = BASE) -> Execution
 
             stage = "prepare"
             if lease_obj is not None:
-                lease_obj.mark_launching(remote_nodes=remote_nodes_meta)
+                lease_obj.mark_launching(
+                    remote_nodes=remote_nodes_meta, agent_task_id=task_id
+                )
             callback("LAUNCHING")
             launched_agent = True
 

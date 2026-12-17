@@ -77,7 +77,9 @@ def cli_result_payload(result, *, local_worker=None):
         k: v
         for k, v in {
             "status": REPORT_STATUS_MAP[result["status"]],
-            "allocated_nodes": list(result.get("allocated_nodes") or ()),
+            "allocated_nodes": list(result["allocated_nodes"])
+            if result.get("allocated_nodes")
+            else None,
             "exit_codes": dict(result.get("exit_codes") or {}),
             "result_dir": result.get("result_dir"),
             "assets_group": result.get("assets_group"),

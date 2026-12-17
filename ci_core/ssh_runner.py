@@ -192,11 +192,12 @@ def _agent_error_detail(rc: int, stdout: str, stderr: str) -> str:
 
 
 def agent_invoke(
-    node: dict, action: str, payload: dict, *, timeout: int = 120
+    node: dict, action: str, payload: dict, *, timeout: int = 120, execute=None
 ) -> tuple[int, dict, str, str]:
     cmd = agent_command(action, payload)
+    runner = execute if execute is not None else ssh
     try:
-        proc = ssh(node["ssh"], cmd, timeout=timeout, check=False)
+        proc = runner(node["ssh"], cmd, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         return 124, {}, "", f"agent {action} timed out after {timeout}s"
     except (OSError, RuntimeError) as exc:
@@ -515,6 +516,7 @@ def _agent_fanout(
     timeout: int = 120,
     retries: int = 1,
     require_lease_release: bool = False,
+    execute=None,
 ) -> tuple[dict[str, dict], set[str], dict[str, str]]:
     results: dict[str, dict] = {}
     revoked: set[str] = set()
@@ -524,7 +526,9 @@ def _agent_fanout(
         payload = payload_fn(node)
         rc, data, out, err = 125, {}, "", ""
         for _ in range(max(1, retries)):
-            rc, data, out, err = agent_invoke(node, action, payload, timeout=timeout)
+            rc, data, out, err = agent_invoke(
+                node, action, payload, timeout=timeout, execute=execute
+            )
             if rc == 0 and (
                 not require_lease_release or data.get("lease_released") is True
             ):
@@ -639,6 +643,8 @@ def agent_cancel_all(
     *,
     reason: str,
     timeout: int = 60,
+    retries: int = 3,
+    execute=None,
 ) -> tuple[set[str], dict[str, str]]:
     """Stop containers and remove lease files concurrently on every node."""
     _, revoked, errors = _agent_fanout(
@@ -646,8 +652,9 @@ def agent_cancel_all(
         "cancel",
         lambda n: _agent_payload(n, task_id, lease_id, reason=reason),
         timeout=timeout,
-        retries=3,
+        retries=retries,
         require_lease_release=True,
+        execute=execute,
     )
     return revoked, errors
 
@@ -1341,6 +1348,36 @@ def revoke_remote_lease(
     nodes = list(lease.get("remote_nodes") or lease.get("nodes") or ())
     if not nodes:
         return set()
+    agent_task_id = lease.get("agent_task_id")
+    if isinstance(agent_task_id, str) and agent_task_id.strip():
+        agent_nodes = [
+            {
+                **node,
+                "host_id": node.get("host_id") or node["ssh"],
+                "position": int(node["position"])
+                if node.get("position") is not None
+                else idx,
+            }
+            for idx, node in enumerate(nodes)
+            if isinstance(node, dict) and node.get("ssh")
+        ]
+        if not agent_nodes:
+            return set()
+        revoked, cancel_errors = agent_cancel_all(
+            agent_nodes,
+            agent_task_id.strip(),
+            lease_id,
+            reason=str(lease.get("revoke_reason") or "lease_revoke"),
+            timeout=int(lease.get("revoke_timeout") or 30),
+            retries=int(lease.get("revoke_retries") or 2),
+            execute=execute,
+        )
+        if errors is not None:
+            errors.update(cancel_errors)
+        if strict and cancel_errors:
+            detail = "; ".join(f"{h}: {e}" for h, e in sorted(cancel_errors.items()))
+            raise RuntimeError(f"agent lease revoke failed for {lease_id}: {detail}")
+        return revoked
     resolved_dir = remote_lease_dir(lease.get("remote_lease_dir") or lease_dir)
     runner = execute if execute is not None else ssh
     grouped: dict[str, dict] = {}

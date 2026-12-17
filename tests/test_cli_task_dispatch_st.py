@@ -529,3 +529,247 @@ class CliTaskDispatchST(unittest.TestCase):
                 self.assertEqual(
                     seen_run_timeouts, [expected_min * 60, expected_min * 60]
                 )
+
+    def test_worker_restart_cancels_orphaned_cli_task_releases_lease_and_preserves_nodes(
+        self,
+    ) -> None:
+        """Worker crash during RUNNING must cancel remote containers, release lease, and keep allocated_nodes."""
+        from ci_core.resources import PhysicalResourceCoordinator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nodes = _configure_pools(root, assets_groups=("209", "211"))
+            hosts = [n["ssh"] for n in nodes]
+            host_ids = [n["host_id"] for n in nodes]
+            lock_root = root / "locks"
+            task1 = _sample_cli_task(task_id="20261217-050530-a00888888")
+            task2 = _sample_cli_task(task_id="20261217-050531-a00888888")
+            server = FakeControlServer([task1])
+            in_run = threading.Event()
+            release_old_run = threading.Event()
+            cancel_calls: list[tuple[str, dict]] = []
+
+            def phase1_run(host, script, timeout=90, check=True, stdin=None):
+                action, payload = _parse_agent_cmd(script)
+                if action == "prepare":
+                    return _ssh_json({"stage_a_ms": 100})
+                if action == "run":
+                    in_run.set()
+                    release_old_run.wait(timeout=5)
+                    return _ssh_json({"stage_b_ms": 100})
+                return _ssh_json({"lease_released": True})
+
+            with (
+                patch.dict(
+                    os.environ, {"LITE_ACTIONS_RESOURCE_LOCK_ROOT": str(lock_root)}
+                ),
+                patch("ci_core.transport.run", side_effect=phase1_run),
+            ):
+                old_router = _make_router(root, server)
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    old_router.tick()
+                    recs = old_router.state.read()
+                    if (
+                        in_run.is_set()
+                        and recs
+                        and next(iter(recs.values())).get("phase") == "RUNNING"
+                    ):
+                        break
+                    time.sleep(0.02)
+                else:
+                    raise AssertionError("task never reached RUNNING")
+
+                # Snapshot state and active lease before simulating hard SIGKILL (no close()).
+                coord = PhysicalResourceCoordinator(lock_root)
+                active_leases = coord.all_active_leases()
+                self.assertEqual(len(active_leases), 1)
+                lease_id = active_leases[0]["lease_id"]
+                self.assertEqual(active_leases[0]["state"], "ACTIVE")
+                self.assertEqual(active_leases[0]["agent_task_id"], task1["task_id"])
+                saved_lease = copy.deepcopy(active_leases[0])
+                saved_state = (root / "state/unified-jobs.json").read_text()
+
+                release_old_run.set()
+                old_router.close()
+
+            # Restore crashed on-disk state (RUNNING job + ACTIVE lease, locks released as after SIGKILL).
+            (root / "state/unified-jobs.json").write_text(saved_state)
+            (lock_root / "active-leases").mkdir(parents=True, exist_ok=True)
+            (lock_root / "active-leases" / f"{lease_id}.json").write_text(
+                json.dumps(saved_lease)
+            )
+            server.tasks[task1["task_id"]]["status"] = "running"
+            server.tasks[task2["task_id"]] = copy.deepcopy(task2)
+            server.reports.clear()
+
+            def phase2_run(host, script, timeout=90, check=True, stdin=None):
+                action, payload = _parse_agent_cmd(script)
+                if action == "cancel":
+                    cancel_calls.append((host, payload))
+                    return _ssh_json({"lease_released": True})
+                if action == "prepare":
+                    return _ssh_json({"stage_a_ms": 100})
+                if action == "run":
+                    return _ssh_json({"stage_b_ms": 100})
+                if action == "finalize":
+                    return _ssh_json(
+                        {
+                            "lease_released": True,
+                            "stage_c_ms": 50,
+                            "result_dir": f"/tmp/out/node{payload['rank']}",
+                        }
+                    )
+                raise AssertionError(f"unexpected action {action}")
+
+            with (
+                patch.dict(
+                    os.environ, {"LITE_ACTIONS_RESOURCE_LOCK_ROOT": str(lock_root)}
+                ),
+                patch("ci_core.transport.run", side_effect=phase2_run),
+            ):
+                new_router = _make_router(root, server)
+                self.assertEqual(coord.all_active_leases(), [])
+                self.assertEqual(len(cancel_calls), 2)
+                by_host = {h: pl for h, pl in cancel_calls}
+                self.assertEqual(set(by_host), set(hosts))
+                self.assertEqual(by_host[hosts[0]]["task_id"], task1["task_id"])
+                self.assertEqual(by_host[hosts[0]]["lease_id"], lease_id)
+                self.assertEqual(by_host[hosts[0]]["rank"], 0)
+                self.assertEqual(by_host[hosts[1]]["rank"], 1)
+                self.assertEqual(by_host[hosts[0]]["reason"], "worker_restart_recovery")
+
+                # Drive until both the crashed task report and the next queued task complete.
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    new_router.tick()
+                    recs = new_router.state.read()
+                    if len(recs) == 2 and all(
+                        r["phase"] == "REPORTED" for r in recs.values()
+                    ):
+                        break
+                    time.sleep(0.02)
+                else:
+                    raise AssertionError(f"timed out: {new_router.state.read()}")
+                new_router.close()
+
+            t1_reports = [
+                body for tid, body in server.reports if tid == task1["task_id"]
+            ]
+            self.assertTrue(t1_reports)
+            self.assertEqual(t1_reports[-1]["status"], "failed")
+            self.assertEqual(t1_reports[-1]["allocated_nodes"], host_ids)
+            self.assertEqual(t1_reports[-1]["assets_group"], "mixed")
+            t1_rec = next(
+                r for k, r in new_router.state.read().items() if task1["task_id"] in k
+            )
+            self.assertTrue(t1_rec["report"]["cleanup_verified"])
+            t2_rec = next(
+                r for k, r in new_router.state.read().items() if task2["task_id"] in k
+            )
+            self.assertEqual(t2_rec["report"]["status"], "PASS")
+
+    def test_worker_restart_defers_unreachable_node_and_heals_legacy_lease(
+        self,
+    ) -> None:
+        """Unreachable node during restart recovery transitions legacy ACTIVE lease to REVOKE_FAILED and self-heals."""
+        from ci_core.resources import PhysicalResourceCoordinator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nodes = _configure_pools(root, assets_groups=("209", "211"))
+            hosts = [n["ssh"] for n in nodes]
+            host_ids = [n["host_id"] for n in nodes]
+            lock_root = root / "locks"
+            task = _sample_cli_task(task_id="20261217-050530-a00888888")
+            server = FakeControlServer([task])
+
+            # Seed state with an in-flight RUNNING record + pre-upgrade ACTIVE lease (no agent_task_id / position).
+            with patch.dict(
+                os.environ, {"LITE_ACTIONS_RESOURCE_LOCK_ROOT": str(lock_root)}
+            ):
+                bootstrap = _make_router(root, server)
+                bootstrap.receive(bootstrap.client.running_workflows())
+                key = next(iter(bootstrap.state.read()))
+                alloc = [
+                    {"host_id": hid, "devices": list(range(8))} for hid in host_ids
+                ]
+                bootstrap.state.update(key, phase="RUNNING", allocation=alloc)
+                bootstrap.close()
+
+            lease_id = "b251c32afb2642e8816650fe"
+            legacy_lease = {
+                "lease_id": lease_id,
+                "owner_worker": "blue",
+                "owner_zone": "blue",
+                "is_production": True,
+                "task_key": key,
+                "pool": "pool_blue",
+                "docker": None,
+                "allocation": alloc,
+                "host_budget_slots": {hid: 0 for hid in host_ids},
+                "ports": {"master_port": 16000, "port_slot": 0},
+                "state": "ACTIVE",
+                "remote_hosts": list(hosts),
+                "remote_nodes": [
+                    {
+                        "host_id": n["host_id"],
+                        "ssh": n["ssh"],
+                        "devices": list(range(8)),
+                        "indexing": "card",
+                    }
+                    for n in nodes
+                ],
+                "created_at": 1797472909.0,
+                "updated_at": 1797472957.0,
+            }
+            (lock_root / "active-leases").mkdir(parents=True, exist_ok=True)
+            (lock_root / "active-leases" / f"{lease_id}.json").write_text(
+                json.dumps(legacy_lease)
+            )
+            server.tasks[task["task_id"]]["status"] = "running"
+
+            node1_reachable = False
+            cancel_calls: list[tuple[str, dict]] = []
+
+            def flaky_run(host, script, timeout=90, check=True, stdin=None):
+                action, payload = _parse_agent_cmd(script)
+                self.assertEqual(action, "cancel")
+                cancel_calls.append((host, payload))
+                if host == hosts[1] and not node1_reachable:
+                    raise RuntimeError("SSH connect timed out")
+                return _ssh_json({"lease_released": True})
+
+            with (
+                patch.dict(
+                    os.environ, {"LITE_ACTIONS_RESOURCE_LOCK_ROOT": str(lock_root)}
+                ),
+                patch("ci_core.transport.run", side_effect=flaky_run),
+            ):
+                router = _make_router(root, server)
+                coord = PhysicalResourceCoordinator(lock_root)
+                remaining = coord.all_active_leases()
+                self.assertEqual(len(remaining), 1)
+                self.assertEqual(remaining[0]["state"], "REVOKE_FAILED")
+                self.assertEqual(remaining[0]["missing_revoked_hosts"], [hosts[1]])
+                self.assertEqual(remaining[0]["agent_task_id"], task["task_id"])
+                self.assertEqual(
+                    [n["position"] for n in remaining[0]["remote_nodes"]], [0, 1]
+                )
+
+                rec = router.state.read()[key]
+                self.assertEqual(rec["phase"], "PENDING_REPORT")
+                self.assertFalse(rec["report"]["cleanup_verified"])
+                self.assertEqual(rec["report"]["allocated_nodes"], host_ids)
+
+                # Once node 1 comes back, periodic reconciliation retries ONLY node 1 with rank=1 and clears the lease.
+                cancel_calls.clear()
+                node1_reachable = True
+                router._next_quarantine_reconcile = 0.0
+                router.tick()
+                self.assertEqual(coord.all_active_leases(), [])
+                self.assertEqual(len(cancel_calls), 1)
+                self.assertEqual(cancel_calls[0][0], hosts[1])
+                self.assertEqual(cancel_calls[0][1]["task_id"], task["task_id"])
+                self.assertEqual(cancel_calls[0][1]["rank"], 1)
+                router.close()
