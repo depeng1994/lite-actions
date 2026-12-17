@@ -4,7 +4,7 @@ import {type Context, HttpError} from "../router";
 import type {SqlStatement} from "../storage/sqlStore";
 import type {CaseKind, DeviceGroup, ModelRepo, ModelTab, OccupancyBlock, OccupancyOccupant, Phase, Projection, Provider, TaskDetail, TaskSummary, Timeline, WorkflowList, WorkflowResult, WorkflowRow, WorkerId} from "../types/api";
 import {pepper} from "./auth";
-import {aggregateHealth, type GroupRow, isPoolVisible, offline, overlaps, parseOccupants, type Pools, projectDevice, type RawAllocation, type WorkerRow, workerStatus} from "./deviceState";
+import {aggregateHealth, type GroupRow, isPoolVisible, normalizeOccupants, occupantOwnerKey, offline, overlaps, parseOccupants, type Pools, projectDevice, type RawAllocation, type WorkerRow, workerStatus} from "./deviceState";
 import {refreshWorkflowRuns, type WorkflowIdentity as IngestWorkflowIdentity} from "./ingest";
 import {durationKey, estimate, estimates, projectSchedule, type ProjectionRow, type QueueTask} from "./schedule";
 import {base64url} from "../utils/crypto";
@@ -449,15 +449,51 @@ export async function taskDetail(context: Context): Promise<TaskDetail> {
     cleanup_verified: row.cleanup_verified == null ? null : row.cleanup_verified === 1};
 }
 
-function sameOccupants(left?: OccupancyOccupant[], right?: OccupancyOccupant[]): boolean {
+const UNOBSERVED_COALESCE_MAX_GAP_SEC = 300;
+const CLI_TASK_COALESCE_MAX_GAP_SEC = 1800;
+const CLI_CONTAINER_RE = /^la-[A-Za-z0-9_-]{1,128}-n\d+$/;
+
+function singleCliContainer(occupants?: OccupancyOccupant[]): OccupancyOccupant | null {
+  return occupants?.length === 1 && occupants[0].container_name && CLI_CONTAINER_RE.test(occupants[0].container_name)
+    ? occupants[0]
+    : null;
+}
+
+function sameSingleCliTask(left?: OccupancyOccupant[], right?: OccupancyOccupant[]): boolean {
+  const prevCli = singleCliContainer(left);
+  const nextCli = singleCliContainer(right);
+  return Boolean(
+    prevCli && nextCli
+    && prevCli.container_name === nextCli.container_name
+    && (prevCli.username === nextCli.username || prevCli.username == null || nextCli.username == null),
+  );
+}
+
+function sameOccupantOwners(left?: OccupancyOccupant[], right?: OccupancyOccupant[]): boolean {
   if (!left?.length || !right?.length || left.length !== right.length) return false;
-  return left.every((entry, idx) => {
-    const other = right[idx];
-    return entry.username === other.username
-      && entry.container_name === other.container_name
-      && (entry.cards?.length ?? 0) === (other.cards?.length ?? 0)
-      && (entry.cards ?? []).every((card, cardIdx) => card === other.cards?.[cardIdx]);
-  });
+  const rightKeys = new Set(right.map(occupantOwnerKey));
+  return left.every(entry => rightKeys.has(occupantOwnerKey(entry)));
+}
+
+function mergeOccupants(left: OccupancyOccupant[], right: OccupancyOccupant[]): OccupancyOccupant[] {
+  if (sameSingleCliTask(left, right)) {
+    const username = left[0].username ?? right[0].username ?? null;
+    return normalizeOccupants([{...left[0], username}, {...right[0], username}]);
+  }
+  return normalizeOccupants([...left, ...right]);
+}
+
+function shouldCoalesceOccupancy(prev: OccupancyBlock, next: OccupancyBlock): boolean {
+  const isSingleCli = sameSingleCliTask(prev.occupants, next.occupants);
+  if (!isSingleCli && !sameOccupantOwners(prev.occupants, next.occupants)) return false;
+  const closedIdle = prev.close_reason === "idle" && prev.ended_at != null;
+  const closedUnobserved = prev.close_reason === "unobserved" && prev.ended_at == null;
+  if (!closedIdle && !closedUnobserved) return false;
+  const gap = next.started_at - (prev.ended_at ?? prev.last_busy_at);
+  if (next.started_at < prev.last_busy_at || gap < 0) return false;
+  if (closedIdle && gap === 0) return true;
+  if (isSingleCli) return gap <= CLI_TASK_COALESCE_MAX_GAP_SEC;
+  return closedUnobserved && gap <= UNOBSERVED_COALESCE_MAX_GAP_SEC;
 }
 
 export async function timeline(context: Context): Promise<Timeline> {
@@ -501,7 +537,6 @@ export async function timeline(context: Context): Promise<Timeline> {
   const occupancyRows = (results[7]?.results ?? []) as unknown as Array<OccupancyBlock & {
     worker_id: WorkerId; pool_name: string; host_id: string; devices_json: string; occupants_json?: string | null;
   }>;
-  const UNOBSERVED_COALESCE_MAX_GAP_SEC = 90;
   const occupancy = new Map<string, OccupancyBlock[]>();
   for (const {worker_id, pool_name, host_id, devices_json, occupants_json, ...block} of occupancyRows) {
     const key = JSON.stringify([worker_id, pool_name, host_id, devices_json]);
@@ -509,16 +544,11 @@ export async function timeline(context: Context): Promise<Timeline> {
     const occupants = parseOccupants(occupants_json);
     const next: OccupancyBlock = {...block, ...(occupants.length ? {occupants} : {})};
     const prev = blocks.at(-1);
-    if (
-      prev?.close_reason === "unobserved"
-      && prev.ended_at == null
-      && sameOccupants(prev.occupants, next.occupants)
-      && next.started_at >= prev.last_busy_at
-      && next.started_at - prev.last_busy_at <= UNOBSERVED_COALESCE_MAX_GAP_SEC
-    ) {
+    if (prev && shouldCoalesceOccupancy(prev, next)) {
       prev.last_busy_at = Math.max(prev.last_busy_at, next.last_busy_at);
       prev.ended_at = next.ended_at;
       prev.close_reason = next.close_reason;
+      prev.occupants = mergeOccupants(prev.occupants ?? [], next.occupants ?? []);
     } else {
       blocks.push(next);
     }

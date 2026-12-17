@@ -3,7 +3,7 @@ import {type Context, HttpError} from "../router";
 import type {SqlStatement, SqlStore} from "../storage/sqlStore";
 import type {DeviceCardOccupant, DeviceCardState, OccupancyOccupant, SchedulingMode, WorkerId} from "../types/api";
 import {completeNodeModeTransitions, tryCompleteDrainingToManual, validateQrunPolicy} from "./cluster";
-import {hostRuntimeEnabled, loadLatestPools, peerPoolName, type Pools, resolveNodeSchedulingMode, SCHEDULING_MODES} from "./deviceState";
+import {hostRuntimeEnabled, loadLatestPools, normalizeOccupants, peerPoolName, type Pools, resolveNodeSchedulingMode, SCHEDULING_MODES} from "./deviceState";
 import {taskIdentity} from "../utils/taskIdentity";
 import {
   array, CASE_ID, CASE_KINDS, devices, hostId, integer, invalid, isTestWorkerId, member, nullableInt, nullableString,
@@ -941,32 +941,14 @@ function parseHostSample(context: Context, raw: unknown) {
 }
 
 function aggregateGroupOccupants(cardStates: DeviceCardState[]): OccupancyOccupant[] {
-  const byOwner = new Map<string, {username: string | null; container_name: string | null; cards: Set<number>}>();
+  const entries: OccupancyOccupant[] = [];
   for (const card of cardStates) {
     if (card.state !== "busy") continue;
     for (const occ of card.occupants) {
-      const username = occ.username ?? null;
-      const container_name = occ.container_name ?? null;
-      if (!username && !container_name) continue;
-      const key = `${username ?? ""}\0${container_name ?? ""}`;
-      let entry = byOwner.get(key);
-      if (!entry) {
-        entry = {username, container_name, cards: new Set<number>()};
-        byOwner.set(key, entry);
-      }
-      entry.cards.add(card.device_id);
+      entries.push({username: occ.username ?? null, container_name: occ.container_name ?? null, cards: [card.device_id]});
     }
   }
-  return [...byOwner.values()]
-    .map(entry => ({
-      username: entry.username,
-      container_name: entry.container_name,
-      cards: [...entry.cards].sort((a, b) => a - b),
-    }))
-    .sort((left, right) =>
-      right.cards.length - left.cards.length
-      || (left.username ?? "").localeCompare(right.username ?? "")
-      || (left.container_name ?? "").localeCompare(right.container_name ?? ""));
+  return normalizeOccupants(entries);
 }
 
 /** Ingest periodic host-pushed NPU occupancy and runtime scheduling-mode telemetry. */
