@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 from ci_core.executor import execute
 from ci_core.resources import reserve
 from ci_core.router import Router, task_key
-from tests.scenarios import Service, definition, write_workspace
+from tests.scenarios import Service, definition, pump_ready, write_workspace
 
 
 class ExecutorSafetyTests(unittest.TestCase):
@@ -528,7 +528,7 @@ class ExecutorSafetyTests(unittest.TestCase):
             mocks.launch.side_effect = launch
             with patch("ci_core.transport.run", side_effect=transport):
                 router.receive([self.service.runs[20]])
-                router.pump()
+                pump_ready(router)
                 for future, _, _ in router.active.values():
                     future.result(10)
                 key = task_key(
@@ -540,7 +540,7 @@ class ExecutorSafetyTests(unittest.TestCase):
                     for host in ("192.0.2.10:22", "192.0.2.11:22")
                 ]
                 with reserve(self.root / "leases/devices", devices):
-                    router.pump()
+                    pump_ready(router)
                     record = router.state.read()[key]
                     self.assertEqual(record["phase"], "QUEUED")
                     self.assertFalse(record["quarantined"])
@@ -550,8 +550,10 @@ class ExecutorSafetyTests(unittest.TestCase):
                     mocks.launch.assert_not_called()
 
                 busy = False
-                router.pump()
+                pump_ready(router)
                 for future, _, _ in router.active.values():
+                    future.result(10)
+                for future in list(router._post_futures.values()):
                     future.result(10)
                 router.pump()
                 router.flush()

@@ -19,7 +19,7 @@ from ci_core.control_tasks import ControlCenterTaskClient
 from ci_core.egress_policy import Egress
 from ci_core.gitcode import MultiPlatformClient
 from ci_core.router import Router
-from tests.scenarios import write_workspace
+from tests.scenarios import pump_ready, write_workspace
 
 SHA = "a" * 40
 DIGEST = "b" * 64
@@ -300,6 +300,7 @@ class CliTaskDispatchST(unittest.TestCase):
             ):
                 router = _make_router(root, server)
                 router.tick()
+                pump_ready(router)
                 self.assertTrue(running_started.wait(3))
                 server.request_cancel(task["task_id"])
                 rec = _drive_until_reported(router)

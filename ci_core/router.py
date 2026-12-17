@@ -67,8 +67,11 @@ from ci_core.scheduler import (
 from ci_core.ssh_runner import (
     OffCardImageResolver,
     StageDiskLow,
+    agent_prewarm,
     model_archive,
+    prewarm_archive_cache,
     resolve_run_archive,
+    stage_root_for,
 )
 from ci_core.worker_probe import probe as probe_worker
 
@@ -211,6 +214,8 @@ def queue_telemetry(worker, pools, records, quarantine):
 
 
 TRAIN_QUEUE_TIMEOUT_SECONDS = 72 * 3600
+FRESHNESS_TTL_SECONDS = 60.0
+PREWARM_NODE_LIMIT = 4
 
 
 def queue_timeout(kind):
@@ -359,13 +364,17 @@ class Router:
             )
         self.training = ThreadPoolExecutor(max_workers=4)
         self.light = ThreadPoolExecutor(max_workers=1)
-        self.image_builds_pool = ThreadPoolExecutor(max_workers=2)
+        self.prep_pool = ThreadPoolExecutor(max_workers=4)
+        self.post_pool = ThreadPoolExecutor(max_workers=4)
+        self._progress_pool = ThreadPoolExecutor(max_workers=1)
         self.active = {}
         self.preflight = {}
         self.plans = {}
-        self._image_builds = {}
+        self._prep_futures = {}
+        self._prep_results = {}
+        self._prep_retry_at = {}
+        self._post_futures = {}
         self._image_resolver = OffCardImageResolver()
-        self._image_build_failures = {}
         self.unavailable_runs = set()
         clear = [
             key
@@ -406,10 +415,18 @@ class Router:
                 self._next_quarantine_reconcile = time.monotonic() + 30.0
         # Record interrupted work as needing recovery without quarantining hardware.
         for key, r in records.items():
-            if r.get("phase") in {"RESERVED", "STAGING", "RUNNING", "CLEANING"}:
+            if r.get("phase") in {
+                "RESERVED",
+                "STAGING",
+                "RUNNING",
+                "CLEANING",
+                "FINALIZING",
+            }:
                 allocation = r.get("allocation")
                 cleanup_verified = lease_cleanup.get(
-                    key, r.get("phase") == "RESERVED" and not allocation
+                    key,
+                    r.get("phase") == "FINALIZING"
+                    or (r.get("phase") == "RESERVED" and not allocation),
                 )
                 pool_name = r["item"].get("target_pool")
                 assets_group = summarize_allocation_assets_group(
@@ -539,6 +556,7 @@ class Router:
             key: record
             for key, record in records.items()
             if record.get("run", {}).get("_ci_provider") != CLI_PROVIDER
+            and not (record.get("phase") == "QUEUED" and record.get("ready_at") is None)
         }
         return {
             "records": telemetry_records,
@@ -613,6 +631,7 @@ class Router:
             if shared_busy:
                 with self.config_lock:
                     deadlines.extend(u for u in shared_busy.values() if u > now)
+            deadlines.extend(u for u in self._prep_retry_at.values() if u > now)
         earliest = min(deadlines, default=None)
         return None if earliest is None else max(0.5, earliest - now)
 
@@ -792,18 +811,11 @@ class Router:
             return False
         return True
 
-    def transition(self, key, phase, **fields):
-        self.state.update(key, phase=phase, **fields)
-        r = self.state.read()[key]
+    def _deliver_progress(self, key, phase):
+        r = self.state.read().get(key)
+        if not r or r.get("last_sent_phase") == phase:
+            return
         is_cli = r["run"].get("_ci_provider") == CLI_PROVIDER
-        if Router._zone_name(self) == "yellow" and not is_cli:
-            if phase == "QUEUED":
-                self.maybe_ack(key, r)
-            return
-        if is_cli and phase not in {"STAGING", "RUNNING"}:
-            return
-        if r.get("last_sent_phase") == phase:
-            return
         try:
             extra_state = {}
             if getattr(self, "_broker_active", False) is True:
@@ -849,6 +861,31 @@ class Router:
             logging.warning("progress pending for %s", key)
         except Exception:
             logging.warning("progress pending for %s", key)
+
+    def transition(self, key, phase, **fields):
+        self.state.update(key, phase=phase, **fields)
+        r = self.state.read()[key]
+        is_cli = r["run"].get("_ci_provider") == CLI_PROVIDER
+        if Router._zone_name(self) == "yellow" and not is_cli:
+            if phase == "QUEUED":
+                self.maybe_ack(key, r)
+            return
+        if is_cli and phase not in {"STAGING", "RUNNING"}:
+            return
+        if r.get("last_sent_phase") == phase:
+            return
+        async_ok = (
+            phase in {"STAGING", "RUNNING"}
+            and getattr(self, "_broker_active", False) is not True
+            and not (is_cli and phase == "STAGING")
+        )
+        if async_ok:
+            try:
+                self._progress_pool.submit(self._deliver_progress, key, phase)
+                return
+            except RuntimeError:
+                return
+        self._deliver_progress(key, phase)
 
     def maybe_ack(self, key, r):
         """Persist intent before POST. A retry confirms uncertain delivery before writing."""
@@ -966,6 +1003,7 @@ class Router:
         run = {**run, "_ci_infra": True, "_ci_dispatch_id": f"os-{proof['job_id']}"}
         item = fixed_item(self.worker)
         key = task_key(run, item)
+        now = time.time()
         record = dict(
             phase="QUEUED",
             repo=proof["repo"],
@@ -973,7 +1011,9 @@ class Router:
             item=item,
             digest=digest(proof),
             defaults={},
-            queued_at=time.time(),
+            queued_at=now,
+            admitted_at=now,
+            ready_at=now,
             use_instance_id=True,
         )
         for admitted in self.state.admit([(key, record)]):
@@ -1026,6 +1066,8 @@ class Router:
                 )
                 if run.get("_ci_provider") != CLI_PROVIDER:
                     body_for(run, item, minimal, local_worker=self.worker)
+            now = time.time()
+            is_light = item["kind"] in {"worker_probe", *LIFECYCLE_KINDS}
             entry_record = dict(
                 phase="QUEUED",
                 repo=run.get("_ci_repo", REPO),
@@ -1033,9 +1075,12 @@ class Router:
                 item=item,
                 digest=plan["plan_digest"],
                 defaults=plan["defaults"],
-                queued_at=time.time(),
+                queued_at=now,
+                admitted_at=now,
                 use_instance_id=counts[item["test_id"]] > 1,
             )
+            if is_light or getattr(self, "_broker_active", False) is True:
+                entry_record["ready_at"] = now
             if "image" in plan:
                 entry_record["plan_image"] = plan["image"]
             if item.get("kind") == "cli":
@@ -1155,7 +1200,7 @@ class Router:
                 self.plans[cleanup_identity] = cleanup_plan
             self._admit_plan({**run, "_ci_plan_stage": "cleanup"}, cleanup_plan)
 
-    def claim(self, case, *, key=None):
+    def claim(self, case, *, key=None, preferred_hosts=None):
         target_pools, _ = _filter_pool_nodes(
             case, self.pools, include_paused=True, limit=1
         )
@@ -1214,14 +1259,18 @@ class Router:
                         temp_unavailable.add(alloc_keys)
         idle_busy_resources = self._idle_probe_busy_resources(case["pool"], now)
         draining, attempt_busy = snapshot_busy()
+        preferred = set(preferred_hosts or ())
         for _ in range(4):
             options = candidates(
                 case, target_pools, exclude_resources=attempt_busy, limit=32
             )
-            if idle_busy_resources and len(options) > 1:
+            if (idle_busy_resources or preferred) and len(options) > 1:
                 options.sort(
-                    key=lambda alloc: any(
-                        r in idle_busy_resources for r in resource_keys(alloc)
+                    key=lambda alloc: (
+                        any(r in idle_busy_resources for r in resource_keys(alloc)),
+                        not all(entry["host_id"] in preferred for entry in alloc)
+                        if preferred
+                        else False,
                     )
                 )
             had_busy = False
@@ -1328,11 +1377,13 @@ class Router:
         os.chmod(folder, DIAGNOSTIC_DIR_MODE)
         return folder
 
-    def finalize_report(self, result, locator):
+    def finalize_report(self, result, locator, *, finished_at=None):
         from ci_core.contract import digest
 
         result["log_locator"] = locator
-        result["finished_at"] = int(time.time())
+        result["finished_at"] = (
+            int(finished_at) if finished_at is not None else int(time.time())
+        )
         if "native_source" in result:
             result["source_digest"] = digest(result.pop("native_source"))
 
@@ -1349,7 +1400,12 @@ class Router:
         allocation=None,
         published_by_broker=False,
         cli_result=None,
+        finished_at=None,
     ):
+        if hasattr(self, "_prep_results"):
+            self._prep_results.pop(key, None)
+        if hasattr(self, "_prep_retry_at"):
+            self._prep_retry_at.pop(key, None)
         if getattr(self, "_coordinator_active", False) is True:
             self.coordinator.clear_production_waiter(key)
         r = self.state.read()[key]
@@ -1373,7 +1429,7 @@ class Router:
                 allocation=final_allocation,
             )
             if locator is not None:
-                self.finalize_report(result, locator)
+                self.finalize_report(result, locator, finished_at=finished_at)
             self.state.update(
                 key,
                 phase="REPORTED",
@@ -1381,6 +1437,7 @@ class Router:
                 allocation=final_allocation,
                 quarantined=False,
                 report=result,
+                finished_at=finished_at,
             )
             return
         if status == "PASS" and r["run"].get("_ci_source"):
@@ -1453,7 +1510,7 @@ class Router:
                 with path.open("a", encoding="utf-8") as f:
                     f.write(f"{status} rc={rc}\n")
                 locator = {"host": self.deployment["address"], "path": str(path)}
-            self.finalize_report(result, locator)
+            self.finalize_report(result, locator, finished_at=finished_at)
             if getattr(self, "zone", self.worker) == "blue" and diagnostic is not None:
                 data, truncated = diagnostic
                 result["last_20_lines"] = []
@@ -1479,6 +1536,8 @@ class Router:
         extra_fields = (
             {"allocation": final_allocation} if allocation is not None else {}
         )
+        if finished_at is not None:
+            extra_fields["finished_at"] = finished_at
         self.state.update(
             key,
             phase="PENDING_REPORT",
@@ -1487,20 +1546,25 @@ class Router:
             **extra_fields,
         )
 
-    def _approved_env(self, run, item, r, case):
+    def _approved_env(self, run, item, r, case, *, archive=None):
         if "env_vars" in item:
             raw_env = item["env_vars"]
             if run.get("_ci_provider") == "gitcode":
                 self.client_for(run).validate_current(run)
         else:
-            with tempfile.TemporaryDirectory(prefix="lite-definition-") as tmp:
-                source_repo = run.get("_ci_repo", REPO)
-                archive = resolve_run_archive(
-                    run, Path(tmp), default_repo=REPO, archive_fn=model_archive
-                )
+            source_repo = run.get("_ci_repo", REPO)
+            if archive is not None:
                 definition = verify_definition(
                     archive, item, r["defaults"], repo=source_repo
                 )
+            else:
+                with tempfile.TemporaryDirectory(prefix="lite-definition-") as tmp:
+                    resolved = resolve_run_archive(
+                        run, Path(tmp), default_repo=REPO, archive_fn=model_archive
+                    )
+                    definition = verify_definition(
+                        resolved, item, r["defaults"], repo=source_repo
+                    )
             if run.get("_ci_provider") == "gitcode":
                 self.client_for(run).validate_current(run)
             raw_env = definition["env_vars"]
@@ -1515,18 +1579,227 @@ class Router:
             pool_name=case["pool"],
         )
 
-    def _reap_image_builds(self):
-        for build_slot, fut in list(self._image_builds.items()):
+    def _candidate_nodes_for_prewarm(
+        self, case, pool_snapshot, *, limit=PREWARM_NODE_LIMIT
+    ):
+        try:
+            target_pools, _ = _filter_pool_nodes(
+                case, {case["pool"]: pool_snapshot}, include_paused=False, limit=1
+            )
+        except ValueError:
+            return []
+        options = candidates(case, target_pools, limit=16)
+        idle_busy = self._idle_probe_busy_resources(case["pool"], time.time())
+        if idle_busy and len(options) > 1:
+            options.sort(
+                key=lambda alloc: any(rk in idle_busy for rk in resource_keys(alloc))
+            )
+        by_host = {n["host_id"]: n for n in target_pools[case["pool"]]["nodes"]}
+        nodes, seen = [], set()
+        for alloc in options:
+            for entry in alloc:
+                hid = entry["host_id"]
+                if hid in seen or hid not in by_host:
+                    continue
+                seen.add(hid)
+                nodes.append(by_host[hid])
+                if len(nodes) >= limit:
+                    return nodes
+        return nodes
+
+    def _prewarm_nodes(
+        self, case, pool_snapshot, *, image_ref=None, archive=None, sha=None
+    ):
+        nodes = self._candidate_nodes_for_prewarm(case, pool_snapshot)
+        if not nodes or (not image_ref and archive is None):
+            return set()
+
+        def _warm_one(node):
+            ok = True
+            try:
+                if archive is not None and sha:
+                    sroot = stage_root_for(pool_snapshot, node)
+                    target = node
+                    if case.get("docker"):
+                        cid = (
+                            (node.get("environments") or {})
+                            .get(case["docker"], {})
+                            .get("container_id")
+                        )
+                        if not cid:
+                            return None
+                        target = {**node, "ssh": f"{node['ssh']}/{cid}"}
+                    ok = prewarm_archive_cache(target, sroot, archive, sha) and ok
+                if image_ref:
+                    ok = agent_prewarm(node, image_ref) and ok
+            except (Exception, AssertionError):
+                return None
+            return node["host_id"] if ok else None
+
+        if len(nodes) == 1:
+            hit = _warm_one(nodes[0])
+            return {hit} if hit else set()
+        with ThreadPoolExecutor(max_workers=len(nodes)) as pool:
+            return {hid for hid in pool.map(_warm_one, nodes) if hid}
+
+    def _check_source_freshness(self, run):
+        if run.get("_ci_provider") == "gitcode":
+            self.client_for(run).validate_current(run)
+        if run.get("_ci_source"):
+            from ci_core.github_source import check_current
+
+            try:
+                check_current(self.client_for(run), run["_ci_source"], check_run=True)
+            except ValueError as exc:
+                raise RunChanged(str(exc)) from exc
+
+    def _prepare_off_card(self, key, r, case, pool_snapshot):
+        item, run = r["item"], r["run"]
+        res = {"checked_at": time.monotonic(), "prewarmed_hosts": set()}
+        if item["kind"] == "cli":
+            image_ref = (case.get("cli") or {}).get("image_ref")
+            if image_ref:
+                res["prewarmed_hosts"] = self._prewarm_nodes(
+                    case, pool_snapshot, image_ref=image_ref
+                )
+            return res
+
+        self._check_source_freshness(run)
+        if case.get("agent_runtime") and case.get("docker") is None:
+            bkey = (
+                r["repo"],
+                r["digest"],
+                case["pool"],
+                run.get("_ci_execution_sha", run["head_sha"]),
+            )
+            resolved = self._image_resolver.resolve(
+                bkey,
+                run,
+                pool_snapshot,
+                r.get("plan_image"),
+                default_repo=REPO,
+            )
+            res["resolved_image_ref"] = resolved["image_ref"]
+        if "env_vars" in item:
+            res["verified_env"] = self._approved_env(run, item, r, case)
+        sha = run.get("_ci_execution_sha", run["head_sha"])
+        with tempfile.TemporaryDirectory(prefix="lite-offcard-prep-") as tmp:
+            archive = resolve_run_archive(
+                run, Path(tmp), case=case, default_repo=REPO, archive_fn=model_archive
+            )
+            if "verified_env" not in res:
+                res["verified_env"] = self._approved_env(
+                    run, item, r, case, archive=archive
+                )
+            tmp_resolved = Path(tmp).resolve()
+            arc_resolved = Path(archive).resolve()
+            if arc_resolved.is_file() and tmp_resolved not in arc_resolved.parents:
+                res["archive_path"] = str(arc_resolved)
+            res["prewarmed_hosts"] = self._prewarm_nodes(
+                case,
+                pool_snapshot,
+                image_ref=res.get("resolved_image_ref"),
+                archive=archive,
+                sha=sha,
+            )
+        res["checked_at"] = time.monotonic()
+        return res
+
+    def _refresh_freshness(self, r, prev):
+        self._check_source_freshness(r["run"])
+        return {**prev, "checked_at": time.monotonic()}
+
+    def _reap_preparations(self):
+        for key, fut in list(self._prep_futures.items()):
             if not fut.done():
                 continue
-            self._image_builds.pop(build_slot, None)
+            self._prep_futures.pop(key, None)
+            current = self.state.read().get(key)
+            if not current or current.get("phase") != "QUEUED":
+                self._prep_results.pop(key, None)
+                self._prep_retry_at.pop(key, None)
+                continue
+            try:
+                res = fut.result()
+            except RunChanged:
+                self.finish(
+                    key,
+                    "CANCELLED",
+                    130,
+                    ["CI Run ended or source changed before launch"],
+                )
+                continue
+            except (urllib.error.URLError, OSError, TimeoutError):
+                self._prep_retry_at[key] = time.time() + 15
+                continue
+            except RuntimeError as exc:
+                if "temporarily unavailable" in str(exc).lower():
+                    self._prep_retry_at[key] = time.time() + 15
+                    continue
+                self.finish(
+                    key,
+                    "INFRA_ERROR",
+                    125,
+                    [f"{type(exc).__name__}: {str(exc)[:240]}"],
+                    True,
+                )
+                continue
+            except Exception as exc:
+                logging.exception("off-card preparation failed %s", key)
+                self.finish(
+                    key,
+                    "INFRA_ERROR",
+                    125,
+                    [f"{type(exc).__name__}: {str(exc)[:240]}"],
+                    True,
+                )
+                continue
+            self._prep_results[key] = res
+            self._prep_retry_at.pop(key, None)
+            if current.get("ready_at") is None:
+                now = time.time()
+                self.state.update(key, ready_at=now, queued_at=now)
+
+    def _reap_post_tasks(self):
+        for key, fut in list(self._post_futures.items()):
+            if not fut.done():
+                continue
+            self._post_futures.pop(key, None)
             try:
                 fut.result()
-                self._image_build_failures.pop(build_slot, None)
-            except Exception as exc:
-                self._image_build_failures[build_slot] = (
-                    f"{type(exc).__name__}: {str(exc)[:240]}"
-                )
+            except Exception:
+                logging.exception("post-finalize failed for %s", key)
+
+    def _finish_execution(self, key, item, execution, cancel):
+        is_cli = item["kind"] == "cli"
+        if is_cli:
+            valid = True
+        else:
+            from ci_core.reporting import case_passed
+
+            valid = case_passed(execution.log, item["test_id"])
+        status = (
+            "CANCELLED"
+            if cancel.is_set() or execution.exit_code == 130
+            else "TIMED_OUT"
+            if execution.exit_code == 124
+            else "INFRA_ERROR"
+            if execution.infra_error or not execution.release_verified
+            else "PASS"
+            if execution.exit_code == 0 and valid
+            else "FAIL"
+        )
+        self.finish(
+            key,
+            status,
+            130 if status == "CANCELLED" else execution.exit_code,
+            execution.tail,
+            execution.release_verified,
+            locator=execution.locator,
+            diagnostic=execution.diagnostic,
+            cli_result=execution.cli_result,
+            finished_at=execution.npu_finished_at,
+        )
 
     def _apply_cli_dispatch_timeout(self, key, case, run):
         requested_min = max(1, int(case["execution_timeout_seconds"]) // 60)
@@ -1613,12 +1886,8 @@ class Router:
                     published_by_broker=bool(outcome.get("published_by_broker")),
                 )
                 return
-            if run.get("_ci_provider") == "gitcode":
-                self.client_for(run).validate_current(run)
-            if run.get("_ci_source"):
-                from ci_core.github_source import check_current
-
-                check_current(self.client_for(run), run["_ci_source"], check_run=True)
+            if not (case and case.get("_offcard_checked")):
+                self._check_source_freshness(run)
             self.transition(key, "STAGING")
             if cancel.is_set():
                 self.finish(key, "CANCELLED", 130, ["Cancelled before launch"])
@@ -1701,7 +1970,7 @@ class Router:
                 return
             if item["kind"] == "cli":
                 case = self._apply_cli_dispatch_timeout(key, case, run)
-            else:
+            elif "verified_env" not in case:
                 case = {**case, "verified_env": self._approved_env(run, item, r, case)}
             if r.get("plan_image") and "plan_image" not in case:
                 case = {**case, "plan_image": r["plan_image"]}
@@ -1711,6 +1980,7 @@ class Router:
                 **run,
                 "_ci_test_id": item["test_id"],
                 "_ci_cancel_event": cancel,
+                "_ci_async_finalize": True,
             }
             if r.get("use_instance_id") or run.get("_ci_dispatch_id"):
                 subrun["_ci_case_id"] = item["case_id"]
@@ -1742,35 +2012,37 @@ class Router:
             ):
                 launched = False
                 raise ExternalNpuOccupancy("New occupancy before rank dispatch")
-            self.transition(key, "CLEANING")
-            is_cli = item["kind"] == "cli"
-            if is_cli:
-                valid = True
-            else:
-                from ci_core.reporting import case_passed
+            if execution.post_finalize is not None:
+                # NPU release is already verified; free the physical lease immediately
+                # and run log collection / finalize off-card in post_pool.
+                if lease:
+                    lease.close()
+                    lease = None
+                self.state.update(key, phase="FINALIZING")
+                post_fn = execution.post_finalize
 
-                valid = case_passed(execution.log, item["test_id"])
-            status = (
-                "CANCELLED"
-                if cancel.is_set() or execution.exit_code == 130
-                else "TIMED_OUT"
-                if execution.exit_code == 124
-                else "INFRA_ERROR"
-                if execution.infra_error or not execution.release_verified
-                else "PASS"
-                if execution.exit_code == 0 and valid
-                else "FAIL"
-            )
-            self.finish(
-                key,
-                status,
-                130 if status == "CANCELLED" else execution.exit_code,
-                execution.tail,
-                execution.release_verified,
-                locator=execution.locator,
-                diagnostic=execution.diagnostic,
-                cli_result=execution.cli_result,
-            )
+                def _run_post():
+                    try:
+                        final_exec = post_fn()
+                        self._finish_execution(key, item, final_exec, cancel)
+                    except Exception as exc:
+                        logging.exception("async finalize failed for %s", key)
+                        self.finish(
+                            key,
+                            "INFRA_ERROR",
+                            125,
+                            [f"Finalize error: {type(exc).__name__}"],
+                            True,
+                            finished_at=execution.npu_finished_at,
+                        )
+
+                post_fut = self.post_pool.submit(_run_post)
+                self._post_futures[key] = post_fut
+                post_fut.add_done_callback(lambda _: self._notify_wake())
+                self._notify_wake()
+                return
+            self.transition(key, "CLEANING")
+            self._finish_execution(key, item, execution, cancel)
         except (ExternalNpuOccupancy, StageDiskLow) as exc:
             if launched:
                 self.finish(
@@ -1858,6 +2130,8 @@ class Router:
 
     def pump(self):
         self._complete_active()
+        self._reap_preparations()
+        self._reap_post_tasks()
         records = self.state.read()
         blocked_pools = set()
         # Before launch, a leased Smoke can still return to the head of its pool.
@@ -1870,11 +2144,17 @@ class Router:
             ):
                 blocked_pools.add((item["target_pool"], True))
         queued = ordered_queued(records)
-        self._reap_image_builds()
-        queued_idents = {run_key(r["run"]) for _, r in queued}
-        for build_slot in list(self._image_build_failures):
-            if build_slot[1] not in queued_idents:
-                self._image_build_failures.pop(build_slot, None)
+        active_or_queued = {
+            k
+            for k, r in records.items()
+            if r.get("phase") in {"QUEUED", "RESERVED", "STAGING", "RUNNING"}
+        }
+        for stale_key in list(self._prep_results):
+            if stale_key not in active_or_queued:
+                self._prep_results.pop(stale_key, None)
+        for stale_key in list(self._prep_retry_at):
+            if stale_key not in active_or_queued:
+                self._prep_retry_at.pop(stale_key, None)
         for key, r in queued:
             item = r["item"]
             pool = item["target_pool"]
@@ -1887,11 +2167,12 @@ class Router:
                 continue
             if key in self.active:
                 continue
-            if queue in blocked_pools:
-                continue
             # Smoke waits for capacity while its originating run remains active.
             timeout = queue_timeout(item["kind"])
-            if timeout is not None and time.time() - r["queued_at"] > timeout:
+            if (
+                timeout is not None
+                and time.time() - r.get("admitted_at", r["queued_at"]) > timeout
+            ):
                 self.finish(
                     key,
                     "RESOURCE_TIMEOUT",
@@ -1900,6 +2181,59 @@ class Router:
                 )
                 continue
             light = item["kind"] in {"worker_probe", *LIFECYCLE_KINDS}
+            broker_active = getattr(self, "_broker_active", False) is True
+            # Off-card CPU preparation runs asynchronously even when the pool is
+            # currently busy, and never adds to blocked_pools.
+            if not light and not broker_active:
+                if key in self._prep_futures:
+                    continue
+                if self._prep_retry_at.get(key, 0) > time.time():
+                    continue
+                prep = self._prep_results.get(key)
+                if prep is None:
+                    try:
+                        prep_case = runtime_case(item, self.pools, self.worker)
+                        if r.get("plan_image"):
+                            prep_case["plan_image"] = r["plan_image"]
+                        pool_snapshot = deepcopy(self.pools[prep_case["pool"]])
+                    except Exception as exc:
+                        self.finish(
+                            key,
+                            "INFRA_ERROR",
+                            125,
+                            [
+                                f"Capacity check failed: {exc if isinstance(exc, PoolDefaultError) else type(exc).__name__}"
+                            ],
+                            True,
+                        )
+                        continue
+                    fut = self.prep_pool.submit(
+                        self._prepare_off_card,
+                        key,
+                        deepcopy(r),
+                        prep_case,
+                        pool_snapshot,
+                    )
+                    self._prep_futures[key] = fut
+                    fut.add_done_callback(lambda _: self._notify_wake())
+                    continue
+                needs_fresh = r["run"].get("_ci_provider") == "gitcode" or bool(
+                    r["run"].get("_ci_source")
+                )
+                if (
+                    needs_fresh
+                    and time.monotonic() - prep["checked_at"] > FRESHNESS_TTL_SECONDS
+                ):
+                    fut = self.prep_pool.submit(
+                        self._refresh_freshness, deepcopy(r), dict(prep)
+                    )
+                    self._prep_futures[key] = fut
+                    fut.add_done_callback(lambda _: self._notify_wake())
+                    if pool and is_smoke and r.get("ready_at") is not None:
+                        blocked_pools.add(queue)
+                    continue
+            if queue in blocked_pools:
+                continue
             count = sum(
                 (records[k]["item"]["kind"] in {"worker_probe", *LIFECYCLE_KINDS})
                 == light
@@ -1918,58 +2252,29 @@ class Router:
                     case = runtime_case(item, self.pools, self.worker)
                     if r.get("plan_image"):
                         case["plan_image"] = r["plan_image"]
-                    if (
-                        case.get("agent_runtime")
-                        and case.get("docker") is None
-                        and getattr(self, "_broker_active", False) is not True
-                    ):
-                        bkey = (
-                            r["repo"],
-                            r["digest"],
-                            case["pool"],
-                            r["run"].get("_ci_execution_sha", r["run"]["head_sha"]),
-                        )
-                        if not r.get("plan_image"):
-                            try:
-                                case["resolved_image_ref"] = (
-                                    self._image_resolver.resolve(
-                                        bkey, r["run"], self.pools[case["pool"]], None
-                                    )["image_ref"]
-                                )
-                            except Exception as exc:
-                                self.finish(key, "INFRA_ERROR", 125, [str(exc)], True)
-                                continue
-                        elif (resolved := self._image_resolver.peek(bkey)) is not None:
-                            case["resolved_image_ref"] = resolved["image_ref"]
-                        elif (
-                            build_slot := (bkey, ident)
-                        ) in self._image_build_failures:
-                            self.finish(
-                                key,
-                                "INFRA_ERROR",
-                                125,
-                                [self._image_build_failures[build_slot]],
-                                True,
-                            )
-                            continue
-                        else:
-                            if build_slot not in self._image_builds:
-                                fut = self.image_builds_pool.submit(
-                                    self._image_resolver.resolve,
-                                    bkey,
-                                    r["run"],
-                                    deepcopy(self.pools[case["pool"]]),
-                                    r["plan_image"],
-                                    default_repo=REPO,
-                                )
-                                self._image_builds[build_slot] = fut
-                                fut.add_done_callback(lambda _: self._notify_wake())
-                            continue
+                    prep = self._prep_results.get(key) if not broker_active else None
+                    if prep is not None:
+                        if prep.get("resolved_image_ref"):
+                            case["resolved_image_ref"] = prep["resolved_image_ref"]
+                        if "verified_env" in prep:
+                            case["verified_env"] = prep["verified_env"]
+                        if (
+                            prep.get("archive_path")
+                            and Path(prep["archive_path"]).is_file()
+                        ):
+                            case["_ci_stage_archive"] = prep["archive_path"]
+                        case["_offcard_checked"] = True
                     case["_temporarily_unavailable"] = [
                         x for x in r.get("unavailable", []) if x["until"] > time.time()
                     ]
-                    if getattr(self, "_broker_active", False) is not True:
-                        claim = self.claim(case, key=key)
+                    if not broker_active:
+                        claim = self.claim(
+                            case,
+                            key=key,
+                            preferred_hosts=prep.get("prewarmed_hosts")
+                            if prep
+                            else None,
+                        )
                         if claim is None:
                             blocked_pools.add(queue)
                             continue
@@ -2234,7 +2539,9 @@ class Router:
 
     def has_active_work(self):
         return bool(
-            self.active or (self.supervisor and self.supervisor.has_test_workers())
+            self.active
+            or self._post_futures
+            or (self.supervisor and self.supervisor.has_test_workers())
         )
 
     def close(self):
@@ -2244,8 +2551,11 @@ class Router:
         for future, event, _ in self.active.values():
             if not future.done():
                 event.set()
+        self.prep_pool.shutdown(wait=False, cancel_futures=True)
         self.training.shutdown(wait=True)
         self.light.shutdown(wait=True)
-        self.image_builds_pool.shutdown(wait=False, cancel_futures=True)
+        self.post_pool.shutdown(wait=True)
+        self._progress_pool.shutdown(wait=True)
         self._complete_active()
+        self._reap_post_tasks()
         self.flush()

@@ -26,6 +26,7 @@ from tests.scenarios import (
     Service,
     completed_execution,
     definition,
+    pump_ready,
     write_workspace,
 )
 
@@ -62,11 +63,22 @@ class WorkflowTests(unittest.TestCase):
 
     def drain(self, router):
         for _ in range(20):
+            for future in list(router._prep_futures.values()):
+                try:
+                    future.result(10)
+                except Exception:
+                    pass
             for future, _, _ in list(router.active.values()):
+                future.result(10)
+            for future in list(router._post_futures.values()):
                 future.result(10)
             router.pump()
             router.flush()
-            if not router.active:
+            if (
+                not router.active
+                and not router._prep_futures
+                and not router._post_futures
+            ):
                 return
         self.fail("workflow did not settle")
 
@@ -135,7 +147,7 @@ class WorkflowTests(unittest.TestCase):
                     router.tick()
                     self.drain(router)
                 self.assertIn("MODEL_ENV_NOT_APPROVED", "\n".join(logs.output))
-                self.assertEqual(model_archive.call_count, 0 if inline else 3)
+                self.assertEqual(model_archive.call_count, 2 if inline else 3)
                 self.assertEqual(
                     {r["test_id"]: r["status"] for r in service.results()},
                     {
@@ -184,6 +196,7 @@ class WorkflowTests(unittest.TestCase):
                 patch("ci_core.router.execute", side_effect=execute),
             ):
                 router.tick()
+                pump_ready(router)
                 entered.wait(10)
                 self.assertTrue(
                     set(cases[0]["allocation"][0]["devices"]).isdisjoint(
@@ -294,10 +307,10 @@ class WorkflowTests(unittest.TestCase):
                         reserve(self.root / "leases/devices", busy),
                     ):
                         router.receive([service.runs[20]])
-                        router.pump()
+                        pump_ready(router)
                         if other_kind == "npu_smoke":
                             self.assertTrue(first_ready.wait(10))
-                            router.pump()
+                            pump_ready(router)
                         entered.wait(10)
                         records = router.state.read()
                         for item in service.plans[20]["cases"][:2]:
@@ -386,7 +399,7 @@ class WorkflowTests(unittest.TestCase):
                     router.receive([run])
                 observed = []
                 for _ in definitions:
-                    router.pump()
+                    pump_ready(router)
                     name = started.get(timeout=10)
                     observed.append(name)
                     release[name].set()
@@ -556,7 +569,7 @@ class WorkflowTests(unittest.TestCase):
                 task_key(service.runs[20], item) for item in service.plans[20]["cases"]
             ]
             with reserve(self.root / "leases/devices", busy):
-                router.pump()
+                pump_ready(router)
                 self.assertTrue(started.wait(10))
                 self.assertTrue(independent_started.wait(10))
             original_read = router.state.read
@@ -581,9 +594,9 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(router.state.read()[keys[0]]["phase"], "QUEUED")
             self.assertEqual(router.state.read()[keys[1]]["phase"], "QUEUED")
             with patch("ci_core.router.time.time", return_value=time.time() + 61):
-                router.pump()
+                pump_ready(router)
                 self.assertTrue(launched.wait(10))
-                router.pump()
+                pump_ready(router)
                 self.assertTrue(peer.wait(10))
             finish.set()
             self.drain(router)
@@ -611,7 +624,7 @@ class WorkflowTests(unittest.TestCase):
         self.stack.enter_context(patch("ci_core.router.execute", side_effect=execute))
         try:
             router.receive([service.runs[20]])
-            router.pump()
+            pump_ready(router)
             self.assertTrue(started.wait(10))
             key = task_key(service.runs[20], service.plans[20]["cases"][0])
             future = router.active[key][0]
@@ -643,7 +656,7 @@ class WorkflowTests(unittest.TestCase):
         self.stack.enter_context(service.connected())
         self.stack.enter_context(patch("ci_core.router.execute", side_effect=execute))
         router.receive([service.runs[20]])
-        router.pump()
+        pump_ready(router)
         key = task_key(service.runs[20], service.plans[20]["cases"][0])
         router.active[key][0].result(10)
         router.close()
@@ -651,7 +664,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(record["phase"], "QUEUED")
         self.assertEqual(service.results(), [])
         resumed = self.router(service, existing=router.root)
-        resumed.pump()
+        pump_ready(resumed)
         resumed.active[key][0].result(10)
         resumed.pump()
         resumed.flush()
@@ -686,6 +699,9 @@ class WorkflowTests(unittest.TestCase):
         handoff = InterruptedHandoff()
         with service.connected(), patch("ci_core.router.Future", return_value=handoff):
             router.receive([service.runs[20]])
+            router.pump()
+            for fut in list(router._prep_futures.values()):
+                fut.result(10)
             with self.assertRaises(KeyboardInterrupt):
                 router.pump()
             key = task_key(service.runs[20], service.plans[20]["cases"][0])
@@ -721,7 +737,7 @@ class WorkflowTests(unittest.TestCase):
         self.stack.enter_context(service.connected())
         self.stack.enter_context(patch("ci_core.router.execute", side_effect=execute))
         router.receive([service.runs[20]])
-        router.pump()
+        pump_ready(router)
         self.assertTrue(entered.wait(10))
         key = task_key(service.runs[20], service.plans[20]["cases"][0])
         router.close()
@@ -759,6 +775,7 @@ class WorkflowTests(unittest.TestCase):
 
         with service.connected(), patch("ci_core.router.execute", side_effect=execute):
             router.tick()
+            pump_ready(router)
             self.assertTrue(entered.wait(10))
             service.runs[20]["status"] = "completed"
             router.tick()
@@ -1133,6 +1150,9 @@ class Rfc24RecoveryTests(unittest.TestCase):
             intercepted = stack.enter_context(
                 patch("ci_core.router.execute", side_effect=endpoint)
             )
+            stack.enter_context(
+                patch("ci_core.router.prewarm_archive_cache", return_value=False)
+            )
             pc = stack.enter_context(
                 patch(
                     "subprocess.Popen",
@@ -1140,6 +1160,7 @@ class Rfc24RecoveryTests(unittest.TestCase):
                 )
             )
             router.tick()
+            pump_ready(router)
             for fut, _, _ in list(router.active.values()):
                 fut.result(timeout=5)
             router.pump()

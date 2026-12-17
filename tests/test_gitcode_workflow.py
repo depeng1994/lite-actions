@@ -16,7 +16,13 @@ from ci_core.config import runtime_case
 from ci_core.contract import create_plan, digest, normalize, parse_plan
 from ci_core.gitcode import GitCodeClient, MultiPlatformClient, source_plan
 from ci_core.router import Router
-from tests.scenarios import Service, completed_execution, definition, write_workspace
+from tests.scenarios import (
+    Service,
+    completed_execution,
+    definition,
+    pump_ready,
+    write_workspace,
+)
 
 
 class GitCodeWorkflowTests(unittest.TestCase):
@@ -338,8 +344,9 @@ class GitCodeWorkflowTests(unittest.TestCase):
                 ]
                 try:
                     router.tick()
+                    pump_ready(router)
                     self.assertTrue(first_ready.wait(10))
-                    router.pump()
+                    pump_ready(router)
                     entered.wait(10)
                     left, right = allocations
                     self.assertNotEqual(left["master_port"], right["master_port"])
@@ -545,6 +552,8 @@ class GitCodeWorkflowTests(unittest.TestCase):
                 comments.append(entry)
                 return entry
 
+            archive_path = root / "source.tar.gz"
+            archive_path.write_bytes(b"fixture-archive")
             with (
                 patch.dict(
                     os.environ,
@@ -579,6 +588,10 @@ class GitCodeWorkflowTests(unittest.TestCase):
                     "ci_core.registry.inspect_archive",
                     side_effect=AssertionError("unexpected archive inspect"),
                 ),
+                patch(
+                    "ci_core.router.model_archive",
+                    return_value=archive_path,
+                ),
                 patch("ci_core.router.execute", side_effect=execute),
             ):
                 router = Router(
@@ -593,9 +606,11 @@ class GitCodeWorkflowTests(unittest.TestCase):
                     artifact_ready = True
                     router.tick()
                     for _ in range(20):
+                        pump_ready(router)
                         for future, _, _ in list(router.active.values()):
                             future.result(10)
-                        router.pump()
+                        for future in list(router._post_futures.values()):
+                            future.result(10)
                         router.flush()
                         if (
                             not router.active
@@ -844,6 +859,7 @@ class GitCodeWorkflowTests(unittest.TestCase):
                         )
                         try:
                             router.tick()
+                            pump_ready(router)
                             for future, _, _ in list(router.active.values()):
                                 future.result(10)
                             router.pump()

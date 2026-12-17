@@ -14,15 +14,26 @@ _META = "__lite_actions_metadata__"
 
 
 def _apply_fields(record, fields):
+    fields = dict(fields)
     phase = fields.get("phase")
+    finished_at = fields.pop("finished_at", None)
     if phase and phase != record.get("phase"):
         if phase == "REPORTED":
             record.setdefault("phase_timestamps", {}).setdefault(
-                "FINISHED", int(time.time())
+                "FINISHED",
+                int(finished_at if finished_at is not None else time.time()),
             )
-        else:
+        elif phase != "FINALIZING":
             stamp = "FINISHED" if phase == "PENDING_REPORT" else phase
-            record.setdefault("phase_timestamps", {})[stamp] = int(time.time())
+            ts = (
+                int(finished_at)
+                if stamp == "FINISHED" and finished_at is not None
+                else int(time.time())
+            )
+            record.setdefault("phase_timestamps", {})[stamp] = ts
+    ready_at = fields.get("ready_at")
+    if ready_at is not None and (phase or record.get("phase")) == "QUEUED":
+        record.setdefault("phase_timestamps", {})["QUEUED"] = int(ready_at)
     record.update(fields)
 
 
@@ -125,21 +136,32 @@ def apply_workflow_order(current, meta):
             record["queue_rank"] = rank
 
 
+def _queue_sort_key(kv):
+    record = kv[1]
+    ready = record.get("ready_at")
+    return (
+        0 if ready is not None else 1,
+        float(ready) if ready is not None else 0.0,
+        "" if ready is not None else record["run"].get("created_at", ""),
+        str(record["run"]["id"]),
+        record["item"]["order"],
+    )
+
+
 def ordered_queued(records):
     queued = sorted(
         ((k, r) for k, r in records.items() if r.get("phase") == "QUEUED"),
-        key=lambda kv: (
-            kv[1]["run"].get("created_at", ""),
-            str(kv[1]["run"]["id"]),
-            kv[1]["item"]["order"],
-        ),
+        key=_queue_sort_key,
     )
-    # Keep the legacy ordering and its positions relative to Smoke while
-    # ordering only the Smoke positions by durable admission sequence.
+    # Keep ready tasks ordered by ready_at ahead of unready tasks while
+    # preserving Smoke's durable admission sequence within each readiness tier.
     smoke = iter(
         sorted(
             (pair for pair in queued if pair[1]["item"]["kind"] == "npu_smoke"),
-            key=lambda pair: pair[1].get("admission_seq", 0),
+            key=lambda pair: (
+                0 if pair[1].get("ready_at") is not None else 1,
+                pair[1].get("admission_seq", 0),
+            ),
         )
     )
     schedule = [

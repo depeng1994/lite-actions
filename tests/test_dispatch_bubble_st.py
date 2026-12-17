@@ -17,7 +17,13 @@ import unified_router
 from ci_core.executor import ExternalNpuOccupancy
 from ci_core.idle_probe import group_id
 from ci_core.router import Router
-from tests.scenarios import Service, completed_execution, definition, write_workspace
+from tests.scenarios import (
+    Service,
+    completed_execution,
+    definition,
+    pump_ready,
+    write_workspace,
+)
 
 
 class DispatchBubbleST(unittest.TestCase):
@@ -185,13 +191,15 @@ class DispatchBubbleST(unittest.TestCase):
             router.receive([service.runs[20]])
             # Round 1: bench_1 probes busy_host -> fails -> wakes immediately -> fails over to free_host.
             for _ in range(12):
-                router.pump()
+                pump_ready(router)
                 for future, _, _ in list(router.active.values()):
+                    future.result(timeout=10)
+                for future in list(router._post_futures.values()):
                     future.result(timeout=10)
                 if len(service.results()) >= 3:
                     break
                 router.flush()
-            router.pump()
+            pump_ready(router)
             router.flush()
 
         self.assertEqual(
@@ -285,13 +293,13 @@ class DispatchBubbleST(unittest.TestCase):
             patch("ci_core.router.execute", side_effect=fake_execute),
         ):
             router.receive([service.runs[20]])
-            router.pump()
+            pump_ready(router)
             self.assertEqual(len(router.active), 1)
             wake.clear()
             allow_launch.set()
             # Preflight completion must wake the main loop without waiting for next poll.
             self.assertTrue(wake.wait(timeout=5.0))
-            router.pump()
+            pump_ready(router)
             self.assertTrue(second_started.wait(timeout=5.0))
             self.assertEqual(len(router.active), 2)
             wake.clear()
@@ -351,7 +359,7 @@ class DispatchBubbleST(unittest.TestCase):
             img_wake.clear()
             img_router.pump()
             self.assertEqual(len(img_router.active), 0)
-            self.assertEqual(len(img_router._image_builds), 1)
+            self.assertEqual(len(img_router._prep_futures), 1)
             allow_build.set()
             self.assertTrue(img_wake.wait(timeout=5.0))
             img_router.pump()
@@ -366,6 +374,359 @@ class DispatchBubbleST(unittest.TestCase):
             {r["test_id"]: r["status"] for r in img_service.results()},
             {"img_case": "PASS"},
         )
+
+    def test_st4_offcard_prep_hides_board_queue_does_not_block_cli_and_orders_by_ready_at(
+        self,
+    ):
+        """Unready CI stays off board/leases, lets ready CLI run, and queues by ready_at."""
+        from ci_core.contract import CLI_PROVIDER, digest, normalize
+        from ci_core.gitcode import MultiPlatformClient
+
+        ci_def = definition("ci_slow_prep", kind="train")
+        ci_def.ci_overrides["docker"] = None
+        service = Service([ci_def], self.root)
+        worker_root = self.root / "blue_offcard"
+        write_workspace(worker_root)
+
+        class FakeCliSource:
+            provider = CLI_PROVIDER
+
+            def __init__(self):
+                self.tasks = {}
+                self.reports = []
+
+            def add_task(self, tid, created_at):
+                img = f"registry.local/alice/app@sha256:{'b' * 64}"
+                cli = {
+                    "image_ref": img,
+                    "gitea_repo": "alice/app",
+                    "git_ref": f"refs/runs/{tid}",
+                    "git_commit": "c" * 40,
+                    "nnodes": 1,
+                    "ngpus_per_node": 2,
+                    "commands": {"0": "echo ok"},
+                    "env": {},
+                    "timeout_minute": 10,
+                    "version_id": "a" * 16,
+                    "task_id": tid,
+                    "user": "alice",
+                }
+                run = {
+                    "_ci_provider": CLI_PROVIDER,
+                    "_ci_repo": "alice/app",
+                    "_ci_task": {"queue_priority": None},
+                    "id": tid,
+                    "run_attempt": 1,
+                    "head_sha": "c" * 40,
+                    "head_branch": f"refs/runs/{tid}",
+                    "actor": {"login": "alice"},
+                    "path": CLI_PROVIDER,
+                    "name": f"lite-ci-cli-{tid}",
+                    "display_title": tid,
+                    "run_number": 1,
+                    "created_at": created_at,
+                    "event": "cli",
+                    "status": "queued",
+                }
+                defaults = {"worker": "blue", "target_pool": "pool_blue", "docker": ""}
+                case = normalize(
+                    SimpleNamespace(
+                        test_name="cli_task",
+                        test_descr=tid,
+                        nnodes=1,
+                        ngpu=2,
+                        ci_kind="cli",
+                        ci_overrides={
+                            "worker": "blue",
+                            "target_pool": "pool_blue",
+                            "docker": None,
+                        },
+                        timeout=600,
+                        cli=cli,
+                    ),
+                    defaults,
+                    0,
+                    run=run,
+                )
+                plan = dict(
+                    schema=3,
+                    repo="alice/app",
+                    workflow=CLI_PROVIDER,
+                    run_id=tid,
+                    attempt=1,
+                    sha="c" * 40,
+                    defaults=defaults,
+                    cases=[case],
+                )
+                plan["plan_digest"] = digest(plan)
+                self.tasks[tid] = (run, plan)
+                return run
+
+            def running_workflows(self):
+                return [run for run, _ in self.tasks.values()]
+
+            def ci_request(self, run):
+                return self.tasks[str(run["id"])][1]
+
+            def workflow_status(self, _run_id):
+                return {"status": "in_progress", "run_attempt": 1}
+
+            def send_progress(self, task_id, phase, *, allocation=None):
+                self.reports.append((task_id, phase))
+                return {"ok": True}
+
+            def send_result(self, task_id, payload):
+                self.reports.append((task_id, payload.get("status")))
+                return {"ok": True}
+
+        cli_src = FakeCliSource()
+        multi = MultiPlatformClient(service, {}, control_tasks=cli_src)
+        router = Router(worker_root, "blue", multi, "reporter")
+        self.routers.append(router)
+        pool = router.pools["pool_blue"]
+        pool["nodes"] = pool["nodes"][:1]
+        pool["nodes"][0]["allocation_groups"] = pool["nodes"][0]["allocation_groups"][
+            :1
+        ]
+        pool["nodes"][0]["capabilities"] = ["train", "cli"]
+        pool["agent_runtime"] = {
+            "user": "ci-bot",
+            "default_image_ref": f"registry.local/ci/base@sha256:{'a' * 64}",
+        }
+        router.workers["blue"]["case_environments"]["pool_blue"] = {
+            "ASCEND_SET_ENV_PATH": ["/fixture/cann"]
+        }
+
+        allow_ci_prep = threading.Event()
+        cli1_started = threading.Event()
+        release_cli1 = threading.Event()
+        exec_order: list[str] = []
+
+        def slow_resolve(bkey, *_a, **_kw):
+            allow_ci_prep.wait(timeout=10)
+            return {
+                "image_ref": f"registry.local/ci/base@sha256:{'a' * 64}",
+                "status": "DEFAULT",
+            }
+
+        def fake_execute(case, run, **_kw):
+            tag = str(run["id"]) if case["kind"] == "cli" else run["_ci_test_id"]
+            exec_order.append(tag)
+            if tag == "cli-1":
+                cli1_started.set()
+                release_cli1.wait(timeout=10)
+            return completed_execution(worker_root, case, run)
+
+        with (
+            service.connected(),
+            patch("ci_core.router.agent_prewarm", return_value=True),
+            patch("ci_core.router.prewarm_archive_cache", return_value=True),
+            patch.object(router._image_resolver, "resolve", side_effect=slow_resolve),
+            patch("ci_core.router.execute", side_effect=fake_execute),
+        ):
+            # CI submitted earlier (2026-01-01T00:00:00Z), CLI-1 later (00:05:00Z)
+            service.runs[20]["created_at"] = "2026-01-01T00:00:00Z"
+            cli1 = cli_src.add_task("cli-1", "2026-01-01T00:05:00Z")
+            router.receive([service.runs[20], cli1])
+
+            # While CI is stuck in off-card prep: board hides CI, and CLI-1 runs immediately!
+            router.pump()
+            self.assertEqual(router.control_view()["records"], {})
+            self.assertEqual(router.control_view()["queues"], {})
+            cli1_key = next(k for k in router.state.read() if "cli-1" in k)
+            router._prep_futures[cli1_key].result(timeout=5)
+            router.pump()
+            self.assertTrue(cli1_started.wait(timeout=5))
+            self.assertEqual(exec_order, ["cli-1"])
+            self.assertEqual(router.control_view()["records"], {})
+
+            # CLI-2 arrives while card is busy with CLI-1 and finishes prep BEFORE CI
+            cli2 = cli_src.add_task("cli-2", "2026-01-01T00:06:00Z")
+            router.receive([cli2])
+            router.pump()
+            cli2_key = next(k for k in router.state.read() if "cli-2" in k)
+            router._prep_futures[cli2_key].result(timeout=5)
+            router.pump()
+            time.sleep(0.02)
+
+            # Now CI finishes off-card prep AFTER CLI-2 -> appears on board with queued_at == ready_at
+            allow_ci_prep.set()
+            ci_key = next(k for k in router.state.read() if "ci_slow_prep" in k)
+            router._prep_futures[ci_key].result(timeout=5)
+            router.pump()
+            ci_rec = router.state.read()[ci_key]
+            self.assertIsNotNone(ci_rec.get("ready_at"))
+            self.assertEqual(ci_rec["queued_at"], ci_rec["ready_at"])
+            self.assertIn(ci_key, router.control_view()["records"])
+
+            # Release CLI-1: CLI-2 (earlier ready_at) must run BEFORE CI (earlier created_at)
+            release_cli1.set()
+            for _ in range(15):
+                for fut, _, _ in list(router.active.values()):
+                    fut.result(timeout=10)
+                for fut in list(router._post_futures.values()):
+                    fut.result(timeout=10)
+                pump_ready(router)
+                router.flush()
+                if len(exec_order) == 3 and not router.active:
+                    break
+
+        self.assertEqual(exec_order, ["cli-1", "cli-2", "ci_slow_prep"])
+
+    def test_st5_early_npu_release_hands_card_to_next_task_while_finalize_runs_offcard(
+        self,
+    ):
+        """Once node_run confirms lease_released=True, next task claims NPU before finalize finishes."""
+        import json
+        import shlex
+        from subprocess import CompletedProcess as CP
+
+        ci_a = definition("case_early_1", kind="train")
+        ci_b = definition("case_early_2", kind="train")
+        for d in (ci_a, ci_b):
+            d.ci_overrides["docker"] = None
+        service = Service([ci_a, ci_b], self.root)
+        worker_root = self.root / "blue_early"
+        write_workspace(worker_root)
+        router = Router(worker_root, "blue", service, "reporter")
+        self.routers.append(router)
+        pool = router.pools["pool_blue"]
+        pool["nodes"] = pool["nodes"][:1]
+        pool["nodes"][0]["allocation_groups"] = pool["nodes"][0]["allocation_groups"][
+            :1
+        ]
+        pool["nodes"][0]["capabilities"] = ["train"]
+        pool["agent_runtime"] = {
+            "user": "ci-bot",
+            "default_image_ref": f"registry.local/ci/base@sha256:{'a' * 64}",
+        }
+        router.workers["blue"]["case_environments"]["pool_blue"] = {
+            "ASCEND_SET_ENV_PATH": ["/fixture/cann"]
+        }
+
+        fin1_entered = threading.Event()
+        allow_fin1 = threading.Event()
+        run2_started = threading.Event()
+        run_count = 0
+
+        def fake_ssh(host, cmd, **_kw):
+            nonlocal run_count
+            if "lite-actions-agent" not in cmd:
+                return CP([], 0, "ok\n", "")
+            toks = shlex.split(cmd)
+            act = toks[toks.index("lite-actions-agent") + 1]
+            pl = json.loads(toks[toks.index("--payload") + 1])
+            if act == "prewarm":
+                return CP([], 0, '{"ok":true}', "")
+            if act == "prepare":
+                rd = f"/var/lib/lite-actions/runs/{pl['task_id']}/node{pl['rank']}"
+                return CP([], 0, json.dumps({"ok": True, "run_dir": rd}), "")
+            if act == "run":
+                run_count += 1
+                if run_count == 2:
+                    run2_started.set()
+                return CP([], 0, '{"ok":true,"exit_code":0,"lease_released":true}', "")
+            if act == "finalize":
+                if not fin1_entered.is_set():
+                    fin1_entered.set()
+                    allow_fin1.wait(timeout=10)
+                return CP([], 0, '{"ok":true,"lease_released":true}', "")
+            return CP([], 0, '{"ok":true,"lease_released":true}', "")
+
+        with (
+            service.connected(),
+            patch("ci_core.ssh_runner.model_archive", return_value=service.archive),
+            patch("ci_core.ssh_runner.ssh", side_effect=fake_ssh),
+            patch("ci_core.transport.run", side_effect=fake_ssh),
+            patch("ci_core.executor.select_remote", return_value=["step 1 loss=0.5"]),
+            patch("ci_core.logs.blue_remote", return_value=(b"diag", False)),
+        ):
+            router.receive([service.runs[20]])
+            pump_ready(router)
+            # Wait for task 1's work() to exit early and hand finalize off to post_pool
+            self.assertTrue(fin1_entered.wait(timeout=5))
+            for fut, _, _ in list(router.active.values()):
+                fut.result(timeout=5)
+            # While task 1's finalize is STILL blocked, pump() must immediately launch task 2 on the same card!
+            router.pump()
+            self.assertTrue(run2_started.wait(timeout=5))
+            allow_fin1.set()
+            for _ in range(15):
+                for fut, _, _ in list(router.active.values()):
+                    fut.result(timeout=10)
+                for fut in list(router._post_futures.values()):
+                    fut.result(timeout=10)
+                router.pump()
+                router.flush()
+                if len(service.results()) == 2 and not router.has_active_work():
+                    break
+
+        self.assertEqual(
+            {r["test_id"]: r["status"] for r in service.results()},
+            {"case_early_1": "PASS", "case_early_2": "PASS"},
+        )
+        # Early-released tasks must not record a CLEANING timestamp in board phase_timestamps.
+        for rec in router.state.read().values():
+            self.assertNotIn("CLEANING", rec.get("phase_timestamps", {}))
+
+    def test_st6_offcard_cancel_never_claims_card_and_prewarm_degrades_on_legacy_agent(
+        self,
+    ):
+        """Stale source cancels off-card without claiming; older host agent degrades prewarm cleanly."""
+        from subprocess import CompletedProcess as CP
+
+        from ci_core import ssh_runner
+
+        # 1. Source stale during off-card prep -> CANCELLED with zero claim() calls
+        service = Service([definition("stale_case", kind="train")], self.root)
+        worker_root = self.root / "blue_stale"
+        write_workspace(worker_root)
+        router = Router(worker_root, "blue", service, "reporter")
+        self.routers.append(router)
+        with (
+            service.connected(),
+            patch(
+                "ci_core.github_source.check_current",
+                side_effect=ValueError("STALE_NATIVE_SOURCE"),
+            ),
+            patch.object(router, "claim", wraps=router.claim) as claim_spy,
+        ):
+            router.receive([service.runs[20]])
+            pump_ready(router)
+            router.flush()
+        claim_spy.assert_not_called()
+        self.assertEqual(service.results()[0]["status"], "CANCELLED")
+
+        # 2. Legacy host agent rejecting 'prewarm' subcommand caches unsupported host and degrades silently
+        host_alias = "legacy-agent-test-host"
+        calls = []
+
+        def fake_legacy_ssh(host, cmd, **_kw):
+            calls.append(cmd)
+            return CP(
+                [],
+                2,
+                "",
+                "lite-actions-agent: error: argument subcommand: invalid choice: 'prewarm'",
+            )
+
+        ssh_runner._PREWARM_UNSUPPORTED_HOSTS.discard(host_alias)
+        try:
+            ref = f"registry.local/ci/app@sha256:{'d' * 64}"
+            self.assertFalse(
+                ssh_runner.agent_prewarm(
+                    {"ssh": host_alias}, ref, execute=fake_legacy_ssh
+                )
+            )
+            # Second call short-circuits without hitting SSH again
+            self.assertFalse(
+                ssh_runner.agent_prewarm(
+                    {"ssh": host_alias}, ref, execute=fake_legacy_ssh
+                )
+            )
+            self.assertEqual(len(calls), 1)
+        finally:
+            ssh_runner._PREWARM_UNSUPPORTED_HOSTS.discard(host_alias)
 
 
 if __name__ == "__main__":
