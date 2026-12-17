@@ -118,6 +118,43 @@ export function isPoolVisible(pool: Pool, principal?: unknown): boolean {
   return Boolean(principal) || pool.visibility !== "authenticated";
 }
 
+function cleanOccupantField(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+export function occupantOwnerKey(entry: Pick<OccupancyOccupant, "username" | "container_name">): string {
+  return `${entry.username ?? ""}\0${entry.container_name ?? ""}`;
+}
+
+export function normalizeOccupants(entries: readonly OccupancyOccupant[]): OccupancyOccupant[] {
+  const byKey = new Map<string, {username: string | null; container_name: string | null; cards: Set<number>}>();
+  for (const item of entries) {
+    const username = cleanOccupantField(item.username);
+    const container_name = cleanOccupantField(item.container_name);
+    if (!username && !container_name) continue;
+    const key = occupantOwnerKey({username, container_name});
+    let merged = byKey.get(key);
+    if (!merged) {
+      merged = {username, container_name, cards: new Set<number>()};
+      byKey.set(key, merged);
+    }
+    for (const id of item.cards ?? []) {
+      if (typeof id === "number" && Number.isSafeInteger(id) && id >= 0 && id <= 255) merged.cards.add(id);
+    }
+  }
+  return [...byKey.values()]
+    .map(entry => {
+      const cards = [...entry.cards].sort((a, b) => a - b);
+      return {username: entry.username, container_name: entry.container_name, ...(cards.length ? {cards} : {})};
+    })
+    .sort((left, right) =>
+      (right.cards?.length ?? 0) - (left.cards?.length ?? 0)
+      || (left.username ?? "").localeCompare(right.username ?? "")
+      || (left.container_name ?? "").localeCompare(right.container_name ?? ""));
+}
+
 export function parseOccupants(raw?: string | null): OccupancyOccupant[] {
   if (!raw) return [];
   try {
@@ -127,14 +164,13 @@ export function parseOccupants(raw?: string | null): OccupancyOccupant[] {
     for (const item of parsed) {
       if (!item || typeof item !== "object") continue;
       const entry = item as Record<string, unknown>;
-      const username = typeof entry.username === "string" && entry.username ? entry.username : null;
-      const container_name = typeof entry.container_name === "string" && entry.container_name ? entry.container_name : null;
-      const cards = Array.isArray(entry.cards)
-        ? [...new Set(entry.cards.filter((id): id is number => typeof id === "number" && Number.isSafeInteger(id) && id >= 0 && id <= 255))].sort((a, b) => a - b)
-        : undefined;
-      if (username || container_name) items.push({username, container_name, ...(cards?.length ? {cards} : {})});
+      items.push({
+        username: cleanOccupantField(entry.username),
+        container_name: cleanOccupantField(entry.container_name),
+        ...(Array.isArray(entry.cards) ? {cards: entry.cards as number[]} : {}),
+      });
     }
-    return items;
+    return normalizeOccupants(items);
   } catch {
     return [];
   }

@@ -4,7 +4,7 @@ import {type Context, HttpError} from "../router";
 import type {SqlStatement} from "../storage/sqlStore";
 import type {CaseKind, DeviceGroup, ModelRepo, ModelTab, OccupancyBlock, OccupancyOccupant, Phase, Projection, Provider, TaskDetail, TaskSummary, Timeline, WorkflowList, WorkflowResult, WorkflowRow, WorkerId} from "../types/api";
 import {pepper} from "./auth";
-import {aggregateHealth, type GroupRow, isPoolVisible, offline, overlaps, parseOccupants, type Pools, projectDevice, type RawAllocation, type WorkerRow, workerStatus} from "./deviceState";
+import {aggregateHealth, type GroupRow, isPoolVisible, normalizeOccupants, occupantOwnerKey, offline, overlaps, parseOccupants, type Pools, projectDevice, type RawAllocation, type WorkerRow, workerStatus} from "./deviceState";
 import {refreshWorkflowRuns, type WorkflowIdentity as IngestWorkflowIdentity} from "./ingest";
 import {durationKey, estimate, estimates, projectSchedule, type ProjectionRow, type QueueTask} from "./schedule";
 import {base64url} from "../utils/crypto";
@@ -453,53 +453,47 @@ const UNOBSERVED_COALESCE_MAX_GAP_SEC = 300;
 const CLI_TASK_COALESCE_MAX_GAP_SEC = 1800;
 const CLI_CONTAINER_RE = /^la-[A-Za-z0-9_-]{1,128}-n\d+$/;
 
-function occupantOwnerKey(entry: OccupancyOccupant): string {
-  return `${entry.username ?? ""}\0${entry.container_name ?? ""}`;
+function singleCliContainer(occupants?: OccupancyOccupant[]): OccupancyOccupant | null {
+  return occupants?.length === 1 && occupants[0].container_name && CLI_CONTAINER_RE.test(occupants[0].container_name)
+    ? occupants[0]
+    : null;
+}
+
+function sameSingleCliTask(left?: OccupancyOccupant[], right?: OccupancyOccupant[]): boolean {
+  const prevCli = singleCliContainer(left);
+  const nextCli = singleCliContainer(right);
+  return Boolean(
+    prevCli && nextCli
+    && prevCli.container_name === nextCli.container_name
+    && (prevCli.username === nextCli.username || prevCli.username == null || nextCli.username == null),
+  );
 }
 
 function sameOccupantOwners(left?: OccupancyOccupant[], right?: OccupancyOccupant[]): boolean {
-  if (!left?.length || !right?.length) return false;
-  const leftKeys = new Set(left.map(occupantOwnerKey));
+  if (!left?.length || !right?.length || left.length !== right.length) return false;
   const rightKeys = new Set(right.map(occupantOwnerKey));
-  return leftKeys.size === rightKeys.size && [...leftKeys].every(key => rightKeys.has(key));
-}
-
-function isSingleCliTaskOccupant(occupants?: OccupancyOccupant[]): boolean {
-  return occupants?.length === 1
-    && typeof occupants[0].container_name === "string"
-    && CLI_CONTAINER_RE.test(occupants[0].container_name.trim());
+  return left.every(entry => rightKeys.has(occupantOwnerKey(entry)));
 }
 
 function mergeOccupants(left: OccupancyOccupant[], right: OccupancyOccupant[]): OccupancyOccupant[] {
-  const byKey = new Map<string, {username: string | null; container_name: string | null; cards: Set<number>}>();
-  for (const entry of [...left, ...right]) {
-    const key = occupantOwnerKey(entry);
-    let merged = byKey.get(key);
-    if (!merged) {
-      merged = {username: entry.username, container_name: entry.container_name, cards: new Set<number>()};
-      byKey.set(key, merged);
-    }
-    for (const card of entry.cards ?? []) merged.cards.add(card);
+  if (sameSingleCliTask(left, right)) {
+    const username = left[0].username ?? right[0].username ?? null;
+    return normalizeOccupants([{...left[0], username}, {...right[0], username}]);
   }
-  return [...byKey.values()]
-    .map(entry => {
-      const cards = [...entry.cards].sort((a, b) => a - b);
-      return {username: entry.username, container_name: entry.container_name, ...(cards.length ? {cards} : {})};
-    })
-    .sort((a, b) =>
-      (b.cards?.length ?? 0) - (a.cards?.length ?? 0)
-      || (a.username ?? "").localeCompare(b.username ?? "")
-      || (a.container_name ?? "").localeCompare(b.container_name ?? ""));
+  return normalizeOccupants([...left, ...right]);
 }
 
-function shouldCoalesceOccupancy(prev: OccupancyBlock | undefined, next: OccupancyBlock): boolean {
-  if (!prev || prev.close_reason == null || !sameOccupantOwners(prev.occupants, next.occupants)) return false;
-  if (next.started_at < prev.last_busy_at) return false;
-  if (prev.close_reason === "idle" && prev.ended_at != null && prev.ended_at === next.started_at) return true;
+function shouldCoalesceOccupancy(prev: OccupancyBlock, next: OccupancyBlock): boolean {
+  const isSingleCli = sameSingleCliTask(prev.occupants, next.occupants);
+  if (!isSingleCli && !sameOccupantOwners(prev.occupants, next.occupants)) return false;
+  const closedIdle = prev.close_reason === "idle" && prev.ended_at != null;
+  const closedUnobserved = prev.close_reason === "unobserved" && prev.ended_at == null;
+  if (!closedIdle && !closedUnobserved) return false;
   const gap = next.started_at - (prev.ended_at ?? prev.last_busy_at);
-  if (gap < 0) return false;
-  if (isSingleCliTaskOccupant(prev.occupants)) return gap <= CLI_TASK_COALESCE_MAX_GAP_SEC;
-  return prev.close_reason === "unobserved" && prev.ended_at == null && gap <= UNOBSERVED_COALESCE_MAX_GAP_SEC;
+  if (next.started_at < prev.last_busy_at || gap < 0) return false;
+  if (closedIdle && gap === 0) return true;
+  if (isSingleCli) return gap <= CLI_TASK_COALESCE_MAX_GAP_SEC;
+  return closedUnobserved && gap <= UNOBSERVED_COALESCE_MAX_GAP_SEC;
 }
 
 export async function timeline(context: Context): Promise<Timeline> {
@@ -550,11 +544,11 @@ export async function timeline(context: Context): Promise<Timeline> {
     const occupants = parseOccupants(occupants_json);
     const next: OccupancyBlock = {...block, ...(occupants.length ? {occupants} : {})};
     const prev = blocks.at(-1);
-    if (shouldCoalesceOccupancy(prev, next)) {
-      prev!.last_busy_at = Math.max(prev!.last_busy_at, next.last_busy_at);
-      prev!.ended_at = next.ended_at;
-      prev!.close_reason = next.close_reason;
-      prev!.occupants = mergeOccupants(prev!.occupants!, next.occupants!);
+    if (prev && shouldCoalesceOccupancy(prev, next)) {
+      prev.last_busy_at = Math.max(prev.last_busy_at, next.last_busy_at);
+      prev.ended_at = next.ended_at;
+      prev.close_reason = next.close_reason;
+      prev.occupants = mergeOccupants(prev.occupants ?? [], next.occupants ?? []);
     } else {
       blocks.push(next);
     }

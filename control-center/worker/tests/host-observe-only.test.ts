@@ -326,22 +326,41 @@ test("worker leased IP refresh and snapshot do not split host-reported occupancy
   }]);
 
   // Timeline read-time coalescing:
-  // 1) Same ephemeral CLI container (`la-<task_id>-n0`) merges seamless card-subset ramp-up,
-  //    >90s unobserved splits (clock skew / delayed heartbeat), and brief intra-task NPU idle pauses,
-  //    while staying separate from a different CLI task container.
+  // 1) Same ephemeral CLI container (`la-<task_id>-n0`) merges seamless card-subset ramp-up (incl. duplicate/whitespace
+  //    occupants), >90s unobserved splits (incl. transient username=null), and <=1800s intra-task idle pauses,
+  //    while staying separate across >1800s gaps, multi-container co-occupancy idle gaps, or different CLI containers.
   // 2) Persistent non-CLI container merges seamless card-subset changes and <=300s unobserved splits,
   //    while keeping genuine idle gaps (>0s) and >300s unobserved blackouts separate.
-  const cli4 = JSON.stringify([{username: "u001", container_name: `la-${taskId}-n0`, cards: [0, 1, 2, 3]}]);
-  const cli7 = JSON.stringify([{username: "u001", container_name: `la-${taskId}-n0`, cards: [0, 1, 2, 3, 4, 5, 6]}]);
+  // 3) Unattributed occupancy (NULL or whitespace-only occupants) never coalesces.
+  const cli4Dup = JSON.stringify([
+    {username: " u001 ", container_name: ` la-${taskId}-n0 `, cards: [0, 1]},
+    {username: "u001", container_name: `la-${taskId}-n0`, cards: [2, 3]},
+  ]);
+  const cli7NullUser = JSON.stringify([{username: null, container_name: `la-${taskId}-n0`, cards: [0, 1, 2, 3, 4, 5, 6]}]);
   const cli8 = JSON.stringify([{username: "u001", container_name: `la-${taskId}-n0`, cards: [0, 1, 2, 3, 4, 5, 6, 7]}]);
   const otherCli = JSON.stringify([{username: "u001", container_name: "la-20261217-091000-u001-prev-n0", cards: [0, 1, 2, 3, 4, 5, 6, 7]}]);
+  const sharedCliAndDev = JSON.stringify([
+    {username: "u001", container_name: "la-20261217-091000-u001-prev-n0", cards: [0, 1, 2, 3]},
+    {username: "u002", container_name: "qrun-devbox", cards: [4, 5, 6, 7]},
+  ]);
   const dev4 = JSON.stringify([{username: "u002", container_name: "qrun-devbox", cards: [0, 1, 2, 3]}]);
   const dev8 = JSON.stringify([{username: "u002", container_name: "qrun-devbox", cards: [0, 1, 2, 3, 4, 5, 6, 7]}]);
+  const blankOcc = JSON.stringify([{username: "   ", container_name: "  ", cards: [0]}]);
   const histStart = t0 - 1500;
-  const insertInterval = (s: number, lb: number, e: number | null, reason: "idle" | "unobserved", occ: string) =>
+  const insertInterval = (s: number, lb: number, e: number | null, reason: "idle" | "unobserved", occ: string | null) =>
     db.prepare(`INSERT INTO device_occupancy_intervals(worker_id,pool_name,host_id,devices_json,started_at,last_busy_at,ended_at,close_reason,occupants_json)
       VALUES ('yellow','share_la_pool',?,'[0,1,2,3,4,5,6,7]',?,?,?,?,?)`).bind(shareHost, s, lb, e, reason, occ);
   await db.batch([
+    // Unattributed occupancy (NULL & whitespace-only): never merges even at 0s gap or <=300s unobserved.
+    insertInterval(histStart - 5000, histStart - 4950, histStart - 4940, "idle", null),
+    insertInterval(histStart - 4940, histStart - 4900, null, "unobserved", null),
+    insertInterval(histStart - 4850, histStart - 4800, histStart - 4790, "idle", blankOcc),
+    // Single CLI container with >1800s gap (1860s) stays separate from later same-container segment.
+    insertInterval(histStart - 4600, histStart - 4500, histStart - 4490, "idle", otherCli),
+    insertInterval(histStart - 2630, histStart - 2550, histStart - 2540, "idle", otherCli),
+    // Multi-container co-occupancy including a CLI container does NOT merge across a 40s idle gap.
+    insertInterval(histStart - 2400, histStart - 2300, histStart - 2290, "idle", sharedCliAndDev),
+    insertInterval(histStart - 2250, histStart - 2150, histStart - 2140, "idle", sharedCliAndDev),
     // Persistent non-CLI container: seamless card change + 150s unobserved merge; 40s genuine idle & 360s unobserved stay split.
     insertInterval(histStart - 2000, histStart - 1900, histStart - 1890, "idle", dev4),
     insertInterval(histStart - 1890, histStart - 1700, null, "unobserved", dev8),
@@ -350,22 +369,35 @@ test("worker leased IP refresh and snapshot do not split host-reported occupancy
     insertInterval(histStart - 840, histStart - 700, histStart - 690, "idle", dev8),
     // Different CLI task immediately before our CLI task stays separate.
     insertInterval(histStart - 300, histStart - 10, histStart, "idle", otherCli),
-    // Our CLI task: seamless ramp-up (4->7 cards) + 150s unobserved (7->8 cards) + 40s intra-task idle -> live segment at t0.
-    insertInterval(histStart, histStart + 60, histStart + 70, "idle", cli4),
-    insertInterval(histStart + 70, histStart + 900, null, "unobserved", cli7),
+    // Our CLI task: duplicate/whitespace 4-card ramp-up -> seamless 7-card username=null unobserved (150s) -> 8-card 40s intra-task idle -> live segment at t0.
+    insertInterval(histStart, histStart + 60, histStart + 70, "idle", cli4Dup),
+    insertInterval(histStart + 70, histStart + 900, null, "unobserved", cli7NullUser),
     insertInterval(histStart + 1050, t0 - 50, t0 - 40, "idle", cli8),
   ]);
   const tlCoalesced = await (await request("/admin/timeline?history_hours=72", {cookie, now: t0 + 105}, config)).json<Timeline>();
   const mergedBlocks = tlCoalesced.workers.find(w => w.worker_id === "yellow")?.pools.find(p => p.pool_name === "share_la_pool")?.nodes[0]?.device_groups[0]?.occupancy_blocks;
-  expect(mergedBlocks).toHaveLength(5);
-  expect(mergedBlocks?.[0]).toMatchObject({
+  expect(mergedBlocks).toHaveLength(12);
+  // 0..2: unattributed NULL & whitespace-only stay 3 separate blocks with no occupants
+  expect(mergedBlocks?.slice(0, 3).map(b => [b.started_at, b.occupants])).toEqual([
+    [histStart - 5000, undefined],
+    [histStart - 4940, undefined],
+    [histStart - 4850, undefined],
+  ]);
+  // 3..4: >1800s CLI gap stays separate; 5..6: multi-container co-occupancy 40s idle gap stays separate
+  expect(mergedBlocks?.slice(3, 7).map(b => b.started_at)).toEqual([
+    histStart - 4600, histStart - 2630, histStart - 2400, histStart - 2250,
+  ]);
+  // 7..9: persistent non-CLI container (merged seamless+150s unobserved, then 40s idle split, then 360s unobserved split)
+  expect(mergedBlocks?.[7]).toMatchObject({
     started_at: histStart - 2000, last_busy_at: histStart - 1400, ended_at: histStart - 1390, close_reason: "idle",
     occupants: [{username: "u002", container_name: "qrun-devbox", cards: [0, 1, 2, 3, 4, 5, 6, 7]}],
   });
-  expect(mergedBlocks?.[1]).toMatchObject({started_at: histStart - 1350, last_busy_at: histStart - 1200, ended_at: null, close_reason: "unobserved"});
-  expect(mergedBlocks?.[2]).toMatchObject({started_at: histStart - 840, last_busy_at: histStart - 700, ended_at: histStart - 690, close_reason: "idle"});
-  expect(mergedBlocks?.[3]).toMatchObject({started_at: histStart - 300, last_busy_at: histStart - 10, ended_at: histStart, close_reason: "idle"});
-  expect(mergedBlocks?.[4]).toMatchObject({
+  expect(mergedBlocks?.[8]).toMatchObject({started_at: histStart - 1350, last_busy_at: histStart - 1200, ended_at: null, close_reason: "unobserved"});
+  expect(mergedBlocks?.[9]).toMatchObject({started_at: histStart - 840, last_busy_at: histStart - 700, ended_at: histStart - 690, close_reason: "idle"});
+  // 10: different CLI task stays separate
+  expect(mergedBlocks?.[10]).toMatchObject({started_at: histStart - 300, last_busy_at: histStart - 10, ended_at: histStart, close_reason: "idle"});
+  // 11: our CLI task coalesced into 1 bar preserving non-null username and union of all 8 cards
+  expect(mergedBlocks?.[11]).toMatchObject({
     started_at: histStart, last_busy_at: t0 + 90, ended_at: null, close_reason: null,
     occupants: [{username: "u001", container_name: `la-${taskId}-n0`, cards: [0, 1, 2, 3, 4, 5, 6, 7]}],
   });
