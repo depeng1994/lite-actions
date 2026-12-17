@@ -21,12 +21,12 @@ async function expectRowVisibleInViewport(locator) {
   expect(bounds.bottom).toBeLessThanOrEqual(bounds.viewportHeight);
 }
 
-test("ModelsView fills a wide window and keeps the Actions link on its first line", async ({ page }) => {
+test("QueueView fills a wide window and keeps the Actions link on its first line", async ({ page }) => {
   await openModels(page, { width: 2080, height: 900 });
   const board = page.getByRole("main");
   const table = page.locator(".workflow-table-scroll");
   const row = page.getByRole("row", { name: "Workflow #100 · 尝试 1", exact: true });
-  const actions = row.locator("td").nth(5);
+  const actions = row.locator("td").nth(4);
   const link = actions.getByRole("link", { name: "Smoke #98 · 尝试 1", exact: true });
   await expect(link).toHaveAttribute("href", /\/actions\/runs\/100$/);
   await expect(actions.locator("small")).toHaveText("Lite Actions PR smoke: #7");
@@ -136,7 +136,7 @@ test("ModelsView displays 运行中 for in-flight or partially completed active 
   const expectWorkflowStatus = async (runId, label, toneClass) => {
     const row = page.getByRole("row", { name: `Workflow #${runId} · 尝试 1`, exact: true });
     await expect(row).toBeVisible();
-    const badge = row.locator("td").nth(6).locator(".tag");
+    const badge = row.locator("td").nth(5).locator(".tag");
     await expect(badge).toHaveText(label);
     await expect(badge).toHaveClass(new RegExp(`\\b${toneClass}\\b`));
   };
@@ -163,9 +163,9 @@ test("ModelsView displays 运行中 for in-flight or partially completed active 
   await expect(page.getByRole("row", { name: "Workflow #107 · 尝试 1", exact: true })).toBeVisible();
   await expect(page.getByRole("row", { name: "Workflow #102 · 尝试 1", exact: true })).toHaveCount(0);
 
-  // Column filter "调度结果" filters Running vs Queued accurately.
+  // Column filter "状态" filters Running vs Queued accurately.
   await page.getByRole("button", { name: /列筛选/ }).click();
-  await page.getByLabel("筛选调度结果").fill("运行中");
+  await page.getByLabel("筛选状态").fill("运行中");
   await expect(page.getByRole("row", { name: "Workflow #100 · 尝试 1", exact: true })).toBeVisible();
   await expect(page.getByRole("row", { name: "Workflow #106 · 尝试 1", exact: true })).toBeVisible();
   await expect(page.getByRole("row", { name: "Workflow #107 · 尝试 1", exact: true })).toBeVisible();
@@ -179,19 +179,20 @@ test("ModelsView loads filtered GitCode test workflows beyond the global 5-row p
   const gcRunId = "57d83e103f694111be5cf35420780955";
   await expect(page.getByRole("row", { name: `Workflow #${gcRunId} · 尝试 1`, exact: true })).toHaveCount(0);
 
-  // Filtering by platform=GitCode queries the backend instead of returning 0/0 from the 5-row global slice.
-  await page.locator(".workflow-filters").getByLabel("平台").selectOption("GitCode");
+  // Filtering by source=GitCode queries the backend instead of returning 0/0 from the 5-row global slice.
+  await page.locator(".workflow-filters").getByLabel("来源").selectOption("GitCode");
   const gcRow = page.getByRole("row", { name: `Workflow #${gcRunId} · 尝试 1`, exact: true });
   await expect(gcRow).toBeVisible();
-  await expect(page.getByText("已显示 1 / 1 个历史 Workflow")).toBeVisible();
-  await expect(gcRow.locator("td").nth(3)).toHaveText("Blue / blue_pool");
-  await expect(gcRow.locator("td").nth(5)).toContainText("TEST");
-  await expect(gcRow.locator("td").nth(5).getByRole("link")).toHaveAttribute(
+  await expect(page.getByText("已显示 1 / 1 条历史记录")).toBeVisible();
+  await expect(gcRow.locator("td").nth(3)).toContainText("Blue / blue_pool");
+  await expect(gcRow.locator("td").nth(3)).toContainText("最大 2 卡");
+  await expect(gcRow.locator("td").nth(4)).toContainText("TEST");
+  await expect(gcRow.locator("td").nth(4).getByRole("link")).toHaveAttribute(
     "href",
     `https://gitcode.com/depeng1994/torchtitan-npu/actions/runs/${gcRunId}`,
   );
-  await expect(gcRow.locator("td").nth(6).locator(".tag")).toHaveText("失败");
-  await expect(gcRow.locator("td").nth(8)).toHaveText("手动");
+  await expect(gcRow.locator("td").nth(5).locator(".tag")).toHaveText("失败");
+  await expect(gcRow.locator("td").nth(6)).toContainText("手动");
 
   // Expanding shows child cases cleanly.
   await page.getByRole("button", { name: `展开 Workflow #${gcRunId} 的子用例` }).click();
@@ -294,12 +295,123 @@ test("ModelsView loads filtered GitCode test workflows beyond the global 5-row p
   await page.clock.runFor(30_000);
   const liveRow = page.getByRole("row", { name: `Workflow #${liveGcId} · 尝试 1`, exact: true });
   await expect(liveRow).toBeVisible();
-  await expect(liveRow.locator("td").nth(6).locator(".tag")).toHaveText("运行中");
+  await expect(liveRow.locator("td").nth(5).locator(".tag")).toHaveText("运行中");
 
   // Transition it from active -> finished and advance 30s; it must remain visible in history.
   transitioned = true;
   await page.clock.runFor(30_000);
   await expect(liveRow).toBeVisible();
-  await expect(liveRow.locator("td").nth(6).locator(".tag")).toHaveText("失败");
-  await expect(page.getByText("已显示 2 / 2 个历史 Workflow")).toBeVisible();
+  await expect(liveRow.locator("td").nth(5).locator(".tag")).toHaveText("失败");
+  await expect(page.getByText("已显示 2 / 2 条历史记录")).toBeVisible();
+});
+
+test("QueueView unifies CLI# and Workflow# rows, hides 4-stage timings until expand, and EfficiencyView locates slow tasks", async ({ page }) => {
+  const nowSec = Math.floor(Date.parse("2026-11-24T08:00:00Z") / 1000);
+  const cliTasks = [
+    {
+      task_id: "20261124-155000-u001-que111",
+      version_id: "ver-q1",
+      user_id: "u001",
+      task_name: "queued-cli-job",
+      pool: "blue_pool",
+      worker: "blue",
+      status: "queued",
+      nnodes: 1,
+      ngpus_per_node: 8,
+      timeout_minute: 30,
+      image_ref: "registry/demo:v1",
+      image_digest: "sha256:1111",
+      gitea_repo: "org/demo",
+      git_ref: "refs/runs/q1",
+      git_commit: "abcdef1234567890abcdef1234567890abcdef12",
+      allocated_nodes: [],
+      exit_codes: {},
+      result_dir: null,
+      assets_group: "ag-1",
+      stage_timings: { submit_ms: 4200 },
+      queue_priority: 1,
+      queue_pos: 1,
+      can_move_up: false,
+      cancel_requested: false,
+      created_at: nowSec - 120,
+      updated_at: nowSec - 120,
+      started_at: null,
+      finished_at: null,
+    },
+    {
+      task_id: "20261124-151000-u002-fin222",
+      version_id: "ver-f2",
+      user_id: "u002",
+      task_name: "slow-weights-job",
+      pool: "blue_pool",
+      worker: "blue",
+      status: "passed",
+      nnodes: 2,
+      ngpus_per_node: 8,
+      timeout_minute: 60,
+      image_ref: "registry/demo:v2",
+      image_digest: "sha256:2222",
+      gitea_repo: "org/demo",
+      git_ref: "refs/runs/f2",
+      git_commit: "1234567890abcdef1234567890abcdef12345678",
+      allocated_nodes: ["192.0.2.1:22", "192.0.2.4:22"],
+      exit_codes: { "0": 0, "1": 0 },
+      result_dir: "/mnt/results/u002/fin222",
+      assets_group: "ag-2",
+      stage_timings: { submit_ms: 5100, stage_a_ms: 14200, stage_b_ms: 74500, stage_c_ms: 9800 },
+      queue_priority: 1,
+      queue_pos: null,
+      can_move_up: false,
+      cancel_requested: false,
+      created_at: nowSec - 2400,
+      updated_at: nowSec - 1200,
+      started_at: nowSec - 2300,
+      finished_at: nowSec - 1200,
+    },
+  ];
+  await page.route("**/api/v1/public/tasks*", (route) => route.fulfill({ json: { tasks: cliTasks, now: nowSec } }));
+  await page.route("**/api/v1/public/task-timings*", (route) => route.fulfill({
+    json: {
+      sample_tasks: 2,
+      now: nowSec,
+      stages: {
+        submit_ms: { key: "submit_ms", label: "提交", sla_ms: 15000, count: 2, p50: 4650, p95: 5055, sla_pass: true },
+        stage_a_ms: { key: "stage_a_ms", label: "阶段 A（拉取/检出）", sla_ms: 30000, count: 1, p50: 14200, p95: 14200, sla_pass: true },
+        stage_b_ms: { key: "stage_b_ms", label: "阶段 B（权重加载）", sla_ms: 60000, count: 1, p50: 74500, p95: 74500, sla_pass: false },
+        stage_c_ms: { key: "stage_c_ms", label: "阶段 C（结果回传）", sla_ms: 30000, count: 1, p50: 9800, p95: 9800, sla_pass: true },
+      },
+    },
+  }));
+
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.clock.setFixedTime(new Date("2026-11-24T08:00:00Z"));
+  await page.goto("/#/queue");
+
+  const queuedCliRow = page.getByRole("row", { name: "CLI 任务 20261124-155000-u001-que111", exact: true });
+  await expect(queuedCliRow).toBeVisible();
+  await expect(queuedCliRow.locator("td").nth(0)).toContainText("CLI#1");
+  await expect(queuedCliRow.locator("td").nth(3)).toContainText("最大 8 卡");
+  await expect(queuedCliRow.locator("td").nth(4)).toContainText("20261124-155000-u001-que111");
+  await expect(queuedCliRow).not.toContainText("4.2s");
+
+  const finishedCliRow = page.getByRole("row", { name: "CLI 任务 20261124-151000-u002-fin222", exact: true });
+  await expect(finishedCliRow).toBeVisible();
+  await expect(finishedCliRow.locator("td").nth(0)).toContainText("CLI#-1");
+  await expect(finishedCliRow.locator("td").nth(3)).toContainText("最大 16 卡");
+  await expect(finishedCliRow).not.toContainText("1m 14.5s");
+
+  await finishedCliRow.click();
+  const detailPanel = page.locator(".cli-expanded-panel");
+  await expect(detailPanel).toBeVisible();
+  await expect(detailPanel).toContainText("1m 14.5s");
+  await expect(detailPanel).toContainText("/mnt/results/u002/fin222");
+  await expect(detailPanel).toContainText("ver-f2");
+
+  // Jump to EfficiencyView and locate task back in QueueView.
+  await page.getByRole("link", { name: "任务效率分析" }).click();
+  await expect(page.getByRole("heading", { name: "任务效率分析" })).toBeVisible();
+  await expect(page.getByText("P95 超阈值")).toBeVisible();
+  await page.getByRole("button", { name: "定位任务" }).first().click();
+  await expect(page.getByRole("heading", { name: "任务队列" })).toBeVisible();
+  await expect(page.locator(".cli-expanded-panel")).toContainText("ver-f2");
 });

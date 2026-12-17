@@ -1,0 +1,623 @@
+import { ArrowDown, ArrowRight, ArrowSquareOut, ArrowUp, CaretUpDown, Copy, FunnelSimple, Minus, Plus } from "@phosphor-icons/react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { allocationEntries, clock, plannedTime, poolId, repositories, workflowKey } from "./formal-data.js";
+import { actionsUrl, computeElapsedMinutes, initialWorkflowHistorySize, queuedChildren, terminalStatuses, workflowHistoryPageSize } from "./workflows.js";
+import {
+  STAGE_TIMING_SPECS,
+  canCancelCliTask,
+  canMoveUpCliTask,
+  cliMaxCards,
+  formatAllocatedNodes,
+  formatStageDuration,
+} from "./cli-tasks.js";
+import { buildQueueEntries, matchesQueueFilters, QUEUE_COLUMNS, sortQueueEntries } from "./queue-model.js";
+import { copyToClipboard } from "./Dialogs.jsx";
+import { Details, Status, Tag, WorkflowTime } from "./Views.jsx";
+
+const cardHoursFormat = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
+const columnCount = QUEUE_COLUMNS.length + 1;
+
+const SOURCE_TONE = { CLI: "blue", GitHub: "gray", GitCode: "amber" };
+
+function CasePhase({ item, config, nodes }) {
+  const queued = item.status === "排队中";
+  const planned = queued ? plannedTime(item, config, nodes) : null;
+  const planText = item.projectionStatus === "WAITING_EXTERNAL"
+    ? "等待外部释放"
+    : planned == null ? "暂无估算" : `预计 ${clock(planned)}`;
+  return <>
+    <Status value={item.status} />
+    {queued && <small>{planText} · 顺位 {item.position}</small>}
+  </>;
+}
+
+function CaseDuration({ item }) {
+  const elapsed = item.elapsed == null ? null : computeElapsedMinutes({ elapsed: item.elapsed });
+  if (elapsed == null) return "—";
+  if (terminalStatuses.has(item.status)) return `${elapsed} 分钟`;
+  return <>已用 {elapsed} 分钟
+    <small>{item.estimate ? `预计 ${item.estimate} 分钟 · ${item.samples} 个样本` : "暂无估算"}</small>
+  </>;
+}
+
+function CasesTable({ run, config, nodes, open }) {
+  return <table className="data-table cases-table" aria-label={`Workflow #${run.id} 的子用例`}>
+    <thead>
+      <tr>
+        <th scope="col">用例</th>
+        <th scope="col">阶段</th>
+        <th scope="col">申请资源</th>
+        <th scope="col">实际分配／设备 ID</th>
+        <th scope="col">开始／结束</th>
+        <th scope="col">耗时</th>
+      </tr>
+    </thead>
+    <tbody>{run.cases.map((item) => {
+      const allocations = allocationEntries(item, null, nodes);
+      return <tr key={item.historyId ?? item.id}>
+        <td>
+          <button className="text-button case-detail" onClick={() => open(item.historyId
+            ? { type: "history", runKey: workflowKey(run), historyId: item.historyId }
+            : { type: "case", caseId: item.id })}>{item.name}</button>
+          {item.isTest && <small>TEST · {item.reporterId}</small>}
+          {item.archived && <small>归档</small>}
+        </td>
+        <td><CasePhase item={item} config={config} nodes={nodes} /></td>
+        <td>{item.worker} / {item.pool} · {item.nodes} 节点 · {item.cards} 卡</td>
+        <td>{allocations.length
+          ? <div className="case-allocations">
+              {allocations.map((entry, idx) => <div className="case-allocation" key={`${entry.host}-${entry.group ?? idx}`}>
+                <code>{entry.host}</code>
+                {entry.group && <> <small>{entry.group}</small></>}
+                {idx < allocations.length - 1 && <span className="sr-only">、</span>}
+              </div>)}
+            </div>
+          : <span className="subtle">—</span>}</td>
+        <td className="case-times"><WorkflowTime value={item.start} /><span className="subtle"> / </span><WorkflowTime value={item.end} /></td>
+        <td><CaseDuration item={item} /></td>
+      </tr>;
+    })}</tbody>
+  </table>;
+}
+
+function CliTaskExpandedPanel({ task, go }) {
+  const [copied, setCopied] = useState(false);
+  const timings = task.stage_timings || {};
+  const maxCards = cliMaxCards(task);
+  const totalOverhead = STAGE_TIMING_SPECS.reduce((sum, spec) => {
+    const val = timings[spec.key];
+    return typeof val === "number" && Number.isFinite(val) && val >= 0 ? sum + val : sum;
+  }, 0);
+  const exitEntries = Object.entries(task.exit_codes || {});
+  const exitSummary = exitEntries.length
+    ? exitEntries.map(([rank, code]) => `rank ${rank}: ${code}`).join(" · ")
+    : "—";
+  const commandEntries = Object.entries(task.commands || {});
+  const envCount = Object.keys(task.env?.global || {}).length
+    + Object.values(task.env?.nodes || {}).reduce((sum, map) => sum + Object.keys(map || {}).length, 0);
+
+  return <div className="cli-expanded-panel" aria-label={`CLI 任务 ${task.task_id} 详情`}>
+    <section className="cli-expanded-stages">
+      <div className="cli-expanded-head">
+        <div>
+          <h3>四阶段耗时明细</h3>
+          <span className="subtle">提交 / 拉取检出 / 权重加载 / 结果回传</span>
+        </div>
+        <button className="text-button small-text" onClick={() => go("efficiency", task.pool)}>
+          在「任务效率分析」查看 {task.pool} 统计 <ArrowRight size={14} />
+        </button>
+      </div>
+      <div className="stage-cards-grid">
+        {STAGE_TIMING_SPECS.map((spec) => {
+          const val = timings[spec.key];
+          const hasVal = typeof val === "number" && Number.isFinite(val) && val >= 0;
+          const warn = hasVal && val > spec.slaMs;
+          const fill = hasVal ? Math.min(100, Math.max(4, Math.round((val / spec.slaMs) * 100))) : 0;
+          return <article key={spec.key} className={`stage-card ${warn ? "stage-card-warn" : ""}`}>
+            <div className="stage-card-top">
+              <h4>{spec.short} · {spec.label}</h4>
+              {hasVal
+                ? <Tag tone={warn ? "amber" : "teal"}>{warn ? `超阈值 +${formatStageDuration(val - spec.slaMs)}` : "达标"}</Tag>
+                : <Tag tone="gray">待上报</Tag>}
+            </div>
+            <div className="cli-stage-value">
+              <strong className={`mono ${warn ? "stage-metric-warn" : ""}`}>{hasVal ? formatStageDuration(val) : "—"}</strong>
+              <span className="subtle mono">SLA &lt;= {Math.round(spec.slaMs / 1000)}s</span>
+            </div>
+            <div className="stage-bar-track" aria-hidden="true">
+              <span className={`stage-bar-fill stage-tone-${spec.short.toLowerCase()} ${warn ? "is-warn" : ""}`} style={{ width: `${fill}%` }} />
+            </div>
+          </article>;
+        })}
+      </div>
+      {totalOverhead > 0 && <div className="cli-overhead-bar">
+        <div className="cli-overhead-meta subtle">
+          <span>四阶段累计非计算开销</span>
+          <strong className="mono">{formatStageDuration(totalOverhead)}</strong>
+        </div>
+        <div className="proportion-track" aria-hidden="true">
+          {STAGE_TIMING_SPECS.map((spec) => {
+            const val = timings[spec.key];
+            if (typeof val !== "number" || val <= 0) return null;
+            return <span key={spec.key} className={`proportion-seg stage-tone-${spec.short.toLowerCase()}`}
+              style={{ width: `${(val / totalOverhead) * 100}%` }}
+              title={`${spec.short} · ${spec.label}: ${formatStageDuration(val)}`} />;
+          })}
+        </div>
+      </div>}
+    </section>
+
+    <div className="cli-expanded-meta-grid">
+      <section className="cli-meta-card">
+        <h3>执行资源与产物</h3>
+        <Details entries={[
+          ["申请规格", <span key="shape" className="mono">{task.nnodes ?? 1} 节点 × {task.ngpus_per_node ?? 8} 卡/节点（最大 {maxCards} 卡）</span>],
+          ["分配节点", <span key="nodes" className="mono">{formatAllocatedNodes(task.allocated_nodes)}</span>],
+          ["版本 ID", <code key="ver">{task.version_id || "—"}</code>],
+          ["产物目录", task.result_dir
+            ? <span key="dir" className="cli-copy-inline">
+                <code className="cli-result-dir" title={task.result_dir}>{task.result_dir}</code>
+                <button type="button" className="button small" onClick={async () => {
+                  try {
+                    await copyToClipboard(task.result_dir);
+                    setCopied(true);
+                    window.setTimeout(() => setCopied(false), 1600);
+                  } catch {
+                    // Clipboard unavailable; user can select manually.
+                  }
+                }}><Copy size={13} />{copied ? "已复制" : "复制"}</button>
+              </span>
+            : "—"],
+          ["资源组", <span key="ag" className="mono">{task.assets_group || "—"}</span>],
+          ["超时上限", <span key="to" className="mono">{task.timeout_minute} 分钟</span>],
+          ["退出码", <span key="ec" className="mono">{exitSummary}</span>],
+        ]} />
+      </section>
+
+      <section className="cli-meta-card">
+        <h3>镜像与代码版本</h3>
+        <Details entries={[
+          ["容器镜像", <code key="img">{task.image_ref || "—"}</code>],
+          ["镜像摘要", <code key="dig">{task.image_digest || "—"}</code>],
+          ["代码仓", <span key="repo" className="mono">{task.gitea_repo || "—"}</span>],
+          ["Git Ref", <span key="ref" className="mono">{task.git_ref || "—"}</span>],
+          ["Commit", <code key="sha">{task.git_commit ? task.git_commit.slice(0, 12) : "—"}</code>],
+        ]} />
+        {commandEntries.length > 0
+          ? <div className="cli-commands-preview">
+              <div className="subtle">执行命令（环境变量 {envCount} 项）</div>
+              {commandEntries.map(([rank, cmd]) => <pre key={rank} className="cli-command-line"><code>rank {rank}: {cmd}</code></pre>)}
+            </div>
+          : <p className="subtle cli-commands-note">执行命令与环境变量仅管理员登录后可见。</p>}
+      </section>
+    </div>
+  </div>;
+}
+
+function WorkflowActions({ run, summary, sequence, canManage, open, cancellation, priority }) {
+  const prompt = (type) => open(canManage ? { type, runKey: workflowKey(run) } : { type: "login" });
+  const queued = queuedChildren(run.cases, run);
+  const canMoveUp = !run.isTest && (run.canMoveUp ?? (sequence >= 2 && queued.length > 0));
+  return <div className="workflow-actions">
+    {!run.isTest && sequence > 0 && queued.length > 0 && !cancellation && (
+      <button className="button small" disabled={!canMoveUp || sequence === 1} onClick={() => prompt("expedite")}
+        title={sequence === 1 ? "已在队首" : "与前一位 Workflow 交换顺序"}>
+        {sequence === 1 ? "已在队首" : canManage ? "插队" : "登录后插队"}
+      </button>
+    )}
+    {priority && <button className="text-button small-text" onClick={() => open({ type: "priority-receipt", runKey: workflowKey(run) })}>插队回执</button>}
+    {cancellation
+      ? <button className="button small" onClick={() => open({ type: "cancel-receipt", runKey: workflowKey(run) })}>取消进度</button>
+      : summary.active && run.cancelSupported && (
+        <button className="button small danger-subtle" onClick={() => prompt("cancel")}>{canManage ? "取消" : "登录后取消"}</button>
+      )}
+  </div>;
+}
+
+function CliActions({ task, busy, canManage, open, onMoveUp }) {
+  const isQueued = task.status === "queued";
+  const movable = canMoveUpCliTask(task);
+  const cancellable = canCancelCliTask(task);
+  return <div className="workflow-actions">
+    {isQueued && (
+      <button className="button small" disabled={busy || !movable}
+        title={!movable ? "已在当前资源池队首" : "与同池前一位 CLI 任务交换顺序"}
+        onClick={() => (canManage ? onMoveUp(task) : open({ type: "login" }))}>
+        {!movable ? "已在队首" : canManage ? "插队" : "登录后插队"}
+      </button>
+    )}
+    {cancellable && (
+      <button className="button small danger-subtle" disabled={busy}
+        onClick={() => open(canManage ? { type: "cli-cancel", taskId: task.task_id } : { type: "login" })}>
+        {canManage ? "取消" : "登录后取消"}
+      </button>
+    )}
+  </div>;
+}
+
+function SortHeader({ column, sort, change }) {
+  const direction = sort?.key === column.key ? sort.direction : null;
+  const Icon = direction === "ascending" ? ArrowUp : direction === "descending" ? ArrowDown : CaretUpDown;
+  return <th scope="col" aria-sort={direction ?? undefined}>
+    <button className="column-sort" onClick={() => change(column.key)} aria-label={`按${column.label}排序`} title="点击切换升序、降序和队列默认顺序">
+      {column.label}<Icon size={12} weight={direction ? "bold" : "regular"} />
+    </button>
+  </th>;
+}
+
+function computeVerticalScrollDelta(blockTop, blockBottom, viewTop, viewBottom, margin = 20) {
+  const pad = Math.min(margin, Math.max(0, (viewBottom - viewTop) / 4));
+  const safeTop = viewTop + pad;
+  const safeBottom = viewBottom - pad;
+  if (blockTop < safeTop) return blockTop - safeTop;
+  if (blockBottom > safeBottom) return Math.min(blockBottom - safeBottom, blockTop - safeTop);
+  return 0;
+}
+
+function revealExpandedRow(parentRow, expandedRow, scrollContainer) {
+  if (scrollContainer && scrollContainer.scrollHeight > scrollContainer.clientHeight + 1) {
+    const containerRect = scrollContainer.getBoundingClientRect();
+    const theadHeight = scrollContainer.querySelector("thead")?.getBoundingClientRect().height ?? 0;
+    const parentRect = parentRow.getBoundingClientRect();
+    const expandedRect = expandedRow.getBoundingClientRect();
+    const innerDelta = computeVerticalScrollDelta(parentRect.top, expandedRect.bottom, containerRect.top + theadHeight, containerRect.bottom, 12);
+    if (innerDelta !== 0) scrollContainer.scrollTop += innerDelta;
+  }
+  const viewportHeight = Math.min(window.innerHeight, document.documentElement.clientHeight || window.innerHeight);
+  const parentRect = parentRow.getBoundingClientRect();
+  const expandedRect = expandedRow.getBoundingClientRect();
+  const windowDelta = computeVerticalScrollDelta(parentRect.top, expandedRect.bottom, 0, viewportHeight, 20);
+  if (windowDelta !== 0) window.scrollBy(0, windowDelta);
+}
+
+export function QueueView({
+  model = "", initialSource = "", locateTaskId = null, onLocateHandled,
+  cases, nodes, clusterPools = [], config, cancellations, priorities, queue,
+  cliTasks = [], cliTasksError = "", busyCliTaskId = null, onMoveUpCliTask,
+  history, historyHasMore, historyLoaded, historyLoading, historyTotal, truncatedByCapacity, purgedNotice,
+  loadMoreHistory, onHistoryFiltersChange, canManage, open, go,
+}) {
+  const [filters, setFilters] = useState({ source: initialSource, model, repo: "", pool: "", status: "", keyword: "" });
+  const [columnFilters, setColumnFilters] = useState({});
+  const [showColumns, setShowColumns] = useState(false);
+  const [sort, setSort] = useState(null);
+  const [limit, setLimit] = useState(initialWorkflowHistorySize);
+  const [historyCollapsed, setHistoryCollapsed] = useState(false);
+  const [expanded, setExpanded] = useState({});
+  const [highlightedKey, setHighlightedKey] = useState(null);
+  const tableScrollRef = useRef(null);
+  const tableRef = useRef(null);
+  const pendingRevealKey = useRef(null);
+
+  useEffect(() => setSort(null), [priorities]);
+
+  useEffect(() => {
+    if (!locateTaskId) return;
+    const entryKey = `cli:${locateTaskId}`;
+    setFilters({ source: "", model: "", repo: "", pool: "", status: "", keyword: "" });
+    setColumnFilters({});
+    setHistoryCollapsed(false);
+    setLimit((current) => Math.max(current, workflowHistoryPageSize));
+    setExpanded((previous) => ({ ...previous, [entryKey]: true }));
+    setHighlightedKey(entryKey);
+    pendingRevealKey.current = entryKey;
+    onLocateHandled?.();
+  }, [locateTaskId, onLocateHandled]);
+
+  useLayoutEffect(() => {
+    const key = pendingRevealKey.current;
+    if (!key) return;
+    pendingRevealKey.current = null;
+    const rows = tableRef.current?.tBodies?.[0]?.rows;
+    const parentRow = rows ? Array.from(rows).find((row) => row.dataset.entryKey === key) : null;
+    const expandedRow = parentRow?.nextElementSibling;
+    if (!parentRow || !expandedRow?.classList.contains("expanded-cases")) return;
+    revealExpandedRow(parentRow, expandedRow, tableScrollRef.current);
+  }, [expanded, highlightedKey]);
+
+  const updateFilter = (field, value) => {
+    const next = { ...filters, [field]: value, ...(field === "model" ? { repo: "" } : {}) };
+    setFilters(next);
+    if (field === "model" || field === "repo" || field === "source" || field === "pool") {
+      setLimit(initialWorkflowHistorySize);
+      const platform = next.source === "GitHub" || next.source === "GitCode" ? next.source : "";
+      onHistoryFiltersChange?.({ model: next.model, repo: next.repo, platform, pool: next.pool });
+    }
+    if (field === "status" && value === "history") setHistoryCollapsed(false);
+  };
+
+  const clearAllFilters = () => {
+    const reset = { source: "", model: "", repo: "", pool: "", status: "", keyword: "" };
+    setFilters(reset);
+    setColumnFilters({});
+    setLimit(initialWorkflowHistorySize);
+    onHistoryFiltersChange?.({ model: "", repo: "", platform: "", pool: "" });
+  };
+
+  const changeSort = (key) => setSort((previous) => {
+    if (previous?.key !== key) return { key, direction: "ascending" };
+    if (previous.direction === "ascending") return { key, direction: "descending" };
+    return null;
+  });
+
+  const { active, history: finished } = buildQueueEntries({
+    cases, nodes, workflowOrder: queue, history, cliTasks,
+  });
+
+  const activeMatches = active.filter((entry) => matchesQueueFilters(entry, filters, columnFilters));
+  const historicalMatches = finished.filter((entry) => matchesQueueFilters(entry, filters, columnFilters));
+  const windowedHistory = sortQueueEntries(historicalMatches, sort).slice(0, limit);
+  const shownHistory = historyCollapsed ? [] : windowedHistory;
+  const visibleHistory = sort ? shownHistory : shownHistory.slice().reverse();
+  const visibleActive = sort ? sortQueueEntries(activeMatches, sort) : activeMatches;
+  const visible = sort ? sortQueueEntries([...shownHistory, ...activeMatches], sort) : null;
+
+  const canLoadMoreHistory = filters.status !== "active" && filters.source !== "CLI" && !historyCollapsed
+    && (!historyLoaded || limit < historicalMatches.length || historyHasMore);
+
+  const loadHistory = async () => {
+    if (!historyLoaded) {
+      await loadMoreHistory();
+      return;
+    }
+    if (limit < historicalMatches.length || await loadMoreHistory()) {
+      setLimit((count) => count + workflowHistoryPageSize);
+    }
+  };
+
+  const allEntries = [...active, ...finished];
+  const repos = [...new Set([
+    ...repositories.filter(({ name }) => !filters.model || name === filters.model).flatMap(({ sources }) => sources),
+    ...allEntries.filter((entry) => !filters.model || entry.model === filters.model).map((entry) => entry.repo).filter(Boolean),
+  ])].sort();
+  const pools = [...new Set([
+    ...allEntries.flatMap((entry) => entry.pools),
+    ...nodes.filter(({ worker, pool }) => worker && pool).map(({ worker, pool }) => poolId(worker, pool)),
+    ...clusterPools.filter(({ worker, pool }) => worker && pool).map(({ worker, pool }) => poolId(worker, pool)),
+  ])].sort();
+
+  const activeColumnFilters = Object.values(columnFilters).filter((value) => value.trim()).length;
+  const hasTopFilters = Boolean(filters.source || filters.model || filters.repo || filters.pool || filters.status || filters.keyword.trim());
+  const clientOnlyFiltered = Boolean(filters.status === "active" || filters.source === "CLI" || filters.keyword.trim() || activeColumnFilters > 0);
+  const cliFinishedMatches = historicalMatches.filter((entry) => entry.kind === "cli").length;
+  const totalHistory = clientOnlyFiltered ? historicalMatches.length : (historyTotal + cliFinishedMatches);
+
+  const toggleExpand = (entryKey) => {
+    const isOpen = Boolean(expanded[entryKey]);
+    pendingRevealKey.current = isOpen ? null : entryKey;
+    setHighlightedKey(null);
+    setExpanded((previous) => ({ ...previous, [entryKey]: !isOpen }));
+  };
+
+  const renderEntry = (entry) => {
+    const isOpen = Boolean(expanded[entry.key]);
+    const Expand = isOpen ? Minus : Plus;
+    const isWorkflow = entry.kind === "workflow";
+    const rowAria = isWorkflow
+      ? `Workflow #${entry.run.id} · 尝试 ${entry.run.attempt}`
+      : `CLI 任务 ${entry.task.task_id}`;
+    const expandAria = isWorkflow
+      ? `${isOpen ? "收起" : "展开"} Workflow #${entry.run.id} 的子用例`
+      : `${isOpen ? "收起" : "展开"} CLI 任务 ${entry.task.task_id} 详情`;
+
+    return <Fragment key={entry.key}>
+      <tr
+        aria-label={rowAria}
+        data-entry-key={entry.key}
+        data-workflow-key={isWorkflow ? entry.workflowKey : undefined}
+        data-cli-task-id={!isWorkflow ? entry.taskId : undefined}
+        className={`queue-entry-row ${isOpen ? "run-expanded" : ""} ${highlightedKey === entry.key ? "row-located" : ""}`}
+        onClick={(event) => {
+          if (event.target.closest("a, button, input, select")) return;
+          toggleExpand(entry.key);
+        }}
+      >
+        <td>
+          <div className="workflow-sequence">
+            <button className="expand-workflow" aria-label={expandAria} aria-expanded={isOpen}
+              onClick={() => toggleExpand(entry.key)}>
+              <Expand size={15} weight="bold" />
+            </button>
+            <span className={`mono ${!entry.active ? "subtle" : ""}`} title={entry.seqHint}>{entry.seqLabel}</span>
+          </div>
+        </td>
+        <td><WorkflowTime value={entry.submitted} /></td>
+        <td>
+          <div className="queue-source-line">
+            <Tag tone={SOURCE_TONE[entry.source] || "gray"}>{entry.source}</Tag>
+            <strong>{entry.repo || "—"}</strong>
+          </div>
+          {entry.repoSub && <small className={!isWorkflow ? "mono" : undefined}>{entry.repoSub}</small>}
+        </td>
+        <td className="workflow-pools">
+          {entry.pools.length
+            ? entry.pools.map((pool) => <span key={pool}>{pool.replace("/", " / ")}</span>)
+            : <span className="subtle">—</span>}
+          <small className="mono">最大 {entry.maxCards} 卡</small>
+        </td>
+        <td className="workflow-action-id">
+          {isWorkflow ? <>
+            <div className="workflow-action-line">
+              {entry.run.isTest && <Tag tone="amber">TEST</Tag>}
+              <a className="text-button run-id" href={actionsUrl(entry.run)} target="_blank" rel="noreferrer" title={`平台 Actions 链接 · ${entry.run.id}`}>
+                {entry.identityPrimary} <ArrowSquareOut size={13} />
+              </a>
+            </div>
+            <small title={entry.identitySecondary}>{entry.identitySecondary}</small>
+          </> : <>
+            <code className="cli-task-id">{entry.identityPrimary}</code>
+            <small title={entry.identitySecondary}>{entry.identitySecondary}</small>
+          </>}
+        </td>
+        <td title={isWorkflow && entry.active ? "尚未产生最终结果，执行阶段见子用例" : undefined}>
+          <Status value={entry.status} />
+        </td>
+        <td>
+          <span className={!isWorkflow ? "mono" : undefined}>{entry.actor}</span>
+          {entry.triggerSub && <small>{entry.triggerSub}</small>}
+        </td>
+        <td className="case-times">
+          <WorkflowTime value={entry.start} />
+          <span className="subtle"> / </span>
+          <WorkflowTime value={entry.end} />
+        </td>
+        <td title={isWorkflow ? "Σ（各子用例实际分配卡数 × 实际执行分钟数）÷ 60，单位为卡·小时" : "按最大卡数与执行时长估算的卡·小时"}>
+          {entry.elapsed != null
+            ? <span className="mono">{entry.elapsed} 分钟</span>
+            : entry.cardHours != null
+              ? <span className="mono">{cardHoursFormat.format(entry.cardHours)} 卡·时</span>
+              : <span className="subtle">—</span>}
+          {entry.cardHours != null && entry.elapsed != null && (
+            <small className="mono">
+              {cardHoursFormat.format(entry.cardHours)} 卡·时
+              {entry.cardHoursAsOfNow && " · 截至当前"}
+              {entry.cardHoursPartial && " · 统计不完整"}
+            </small>
+          )}
+          {entry.cardHours != null && entry.elapsed == null && <>
+            {entry.cardHoursAsOfNow && <small>截至当前</small>}
+            {entry.cardHoursPartial && <small>统计不完整</small>}
+          </>}
+        </td>
+        <td>
+          {isWorkflow
+            ? <WorkflowActions run={entry.run} summary={entry.summary} sequence={entry.seq} canManage={canManage} open={open}
+                cancellation={cancellations[entry.workflowKey]} priority={priorities[entry.workflowKey]} />
+            : <CliActions task={entry.task} busy={busyCliTaskId === entry.taskId} canManage={canManage} open={open} onMoveUp={onMoveUpCliTask} />}
+        </td>
+      </tr>
+      {isOpen && <tr className="expanded-cases">
+        <td colSpan={columnCount}>
+          {isWorkflow
+            ? <CasesTable run={entry.run} nodes={nodes} config={config} open={open} />
+            : <CliTaskExpandedPanel task={entry.task} go={go} />}
+        </td>
+      </tr>}
+    </Fragment>;
+  };
+
+  const renderedCount = visible ? visible.length : (visibleHistory.length + visibleActive.length);
+
+  return <main className="standard-view">
+    <div className="page-heading">
+      <div>
+        <h1>任务队列</h1>
+        <p>统一查看 CLI 任务与代码仓 Workflow；历史记录位于上方可折叠，活动队列位于下方。点击行可展开四阶段耗时、产物目录或子用例明细。</p>
+      </div>
+      <button className="button small" onClick={() => go("efficiency")}>
+        任务效率分析 <ArrowRight size={15} />
+      </button>
+    </div>
+
+    <div className="workflow-filters" aria-label="任务队列筛选">
+      <label>来源
+        <select value={filters.source} onChange={(event) => updateFilter("source", event.target.value)}>
+          <option value="">全部来源</option>
+          <option value="CLI">CLI</option>
+          <option value="GitHub">GitHub</option>
+          <option value="GitCode">GitCode</option>
+        </select>
+      </label>
+      <label>模型
+        <select value={filters.model} onChange={(event) => updateFilter("model", event.target.value)}>
+          <option value="">全部模型</option>
+          {repositories.map(({ name }) => <option key={name}>{name}</option>)}
+        </select>
+      </label>
+      <label>仓库
+        <select value={filters.repo} onChange={(event) => updateFilter("repo", event.target.value)}>
+          <option value="">全部仓库</option>
+          {repos.map((repo) => <option key={repo}>{repo}</option>)}
+        </select>
+      </label>
+      <label>资源池
+        <select value={filters.pool} onChange={(event) => updateFilter("pool", event.target.value)}>
+          <option value="">全部资源池</option>
+          {pools.map((pool) => <option key={pool} value={pool}>{pool.replace("/", " / ")}</option>)}
+        </select>
+      </label>
+      <label>状态
+        <select value={filters.status} onChange={(event) => updateFilter("status", event.target.value)}>
+          <option value="">活动与历史</option>
+          <option value="active">仅活动</option>
+          <option value="running">运行中</option>
+          <option value="queued">排队中</option>
+          <option value="history">仅历史</option>
+        </select>
+      </label>
+      <label>搜索
+        <input type="text" className="cli-user-filter" placeholder="用户 / 任务 ID / 标题" value={filters.keyword}
+          onChange={(event) => updateFilter("keyword", event.target.value)} />
+      </label>
+      <button className="button small" aria-expanded={showColumns} onClick={() => setShowColumns((value) => !value)}>
+        <FunnelSimple size={16} />列筛选{activeColumnFilters > 0 && `（${activeColumnFilters}）`}
+      </button>
+      {(hasTopFilters || activeColumnFilters > 0) && (
+        <button className="text-button" onClick={clearAllFilters}>清除筛选</button>
+      )}
+    </div>
+
+    {cliTasksError && <p className="stage-timings-status form-error" role="alert">CLI 任务加载失败：{cliTasksError}</p>}
+
+    <div className="workflow-count subtle">
+      <div className="workflow-count-main">
+        <span role="status">
+          {activeMatches.length} 个活动任务 · {historyLoading && !historyLoaded ? "正在加载历史记录" : `已显示 ${shownHistory.length} / ${totalHistory} 条历史记录`}
+        </span>
+        {windowedHistory.length > 0 && (
+          <button className="button small" aria-expanded={!historyCollapsed} onClick={() => setHistoryCollapsed((value) => !value)}>
+            {historyCollapsed ? "展开历史记录" : "折叠历史记录"}
+          </button>
+        )}
+        {canLoadMoreHistory && (
+          <button className="button small" onClick={loadHistory} disabled={historyLoading}>
+            {historyLoading ? "加载中…" : historyLoaded ? `再加载 ${workflowHistoryPageSize} 条历史` : "加载最近 5 条历史"}
+          </button>
+        )}
+      </div>
+      <div className="workflow-count-main">
+        {sort && <button className="text-button" onClick={() => setSort(null)}>恢复队列顺序</button>}
+        <span>北京时间 (UTC+8)</span>
+      </div>
+    </div>
+
+    <div className="table-scroll workflow-table-scroll" ref={tableScrollRef}>
+      <table className="data-table workflow-grid unified-queue-grid" aria-label="任务队列" ref={tableRef}>
+        <thead>
+          <tr>
+            {QUEUE_COLUMNS.map((column) => <SortHeader key={column.key} column={column} sort={sort} change={changeSort} />)}
+            <th scope="col">操作</th>
+          </tr>
+          {showColumns && <tr className="workflow-column-filters">
+            {QUEUE_COLUMNS.map(({ key, label, numeric }) => <th key={key}>
+              <input type="text" aria-label={`筛选${label}`} placeholder={numeric ? "如 >=8" : "筛选"}
+                title={numeric ? "支持等值及 >、>=、<、<=" : `筛选${label}`}
+                value={columnFilters[key] ?? ""}
+                onChange={(event) => setColumnFilters((previous) => ({ ...previous, [key]: event.target.value }))} />
+            </th>)}
+            <th />
+          </tr>}
+        </thead>
+        <tbody>
+          {visible
+            ? visible.map(renderEntry)
+            : <>
+                {visibleHistory.map(renderEntry)}
+                {visibleHistory.length > 0 && visibleActive.length > 0 && (
+                  <tr className="queue-divider-row">
+                    <td colSpan={columnCount}>▲ 以上为已结束历史记录（可折叠） · ▼ 以下为当前活动任务队列（运行中 → 排队中）</td>
+                  </tr>
+                )}
+                {visibleActive.map(renderEntry)}
+              </>}
+          {historyLoaded && !historyCollapsed && !historyHasMore && truncatedByCapacity && purgedNotice && (
+            <tr><td colSpan={columnCount} className="empty subtle">{purgedNotice}</td></tr>
+          )}
+          {!renderedCount && <tr><td className="empty" colSpan={columnCount}>
+            {historyLoading ? "正在加载历史记录…" : historyCollapsed && windowedHistory.length ? "历史记录已折叠" : "当前筛选没有找到任务"}
+          </td></tr>}
+        </tbody>
+      </table>
+    </div>
+  </main>;
+}

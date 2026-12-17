@@ -8,7 +8,7 @@ import { commandStatusLabel, commandStatusTone } from "./command-status.js";
 import { cliStatusLabel, cliTaskShape } from "./cli-tasks.js";
 import { actionsUrl, computeElapsedMinutes } from "./workflows.js";
 
-async function copyToClipboard(value) {
+export async function copyToClipboard(value) {
   if (navigator.clipboard?.writeText) {
     try {
       await navigator.clipboard.writeText(value);
@@ -165,7 +165,7 @@ export function CaseDialog({ item, run: suppliedRun, nodes, config, access = "pu
   const deviceSummary = allocEntries.length > 1
     ? allocEntries.map((entry) => `${entry.host}: ${entry.devicesText || entry.group || "—"}`).join(" / ")
     : allocEntries[0]?.devicesText || allocEntries[0]?.group || "—";
-  const action = <button className="button" onClick={() => { close(); go("models", run.model); }}>查看代码仓任务 <ArrowRight size={16} /></button>;
+  const action = <button className="button" onClick={() => { close(); go("queue", run.model); }}>查看任务队列 <ArrowRight size={16} /></button>;
   return <TaskDetailFrame title={item.name} subtitle={`${run.action} #${run.id} · ${run.repo}`} status={item.status}
     close={close} inline={inline} action={action}>
     <TaskDetailColumn title="Workflow"><RunDetails run={run} runUrl={detail?.run_url || item.runUrl} /></TaskDetailColumn>

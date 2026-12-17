@@ -1,3 +1,5 @@
+import { computeElapsedMinutes } from "./workflows.js";
+
 export const CLI_STATUS_LABEL = {
   queued: "排队中",
   staging: "准备中",
@@ -10,6 +12,14 @@ export const CLI_STATUS_LABEL = {
 };
 
 export const ACTIVE_CLI_STATUSES = new Set(["queued", "staging", "running", "cancelling"]);
+export const IN_FLIGHT_CLI_STATUSES = new Set(["staging", "running", "cancelling"]);
+
+export const STAGE_TIMING_SPECS = [
+  { key: "submit_ms", short: "0", label: "提交", slaMs: 15_000 },
+  { key: "stage_a_ms", short: "A", label: "拉取/检出", slaMs: 30_000 },
+  { key: "stage_b_ms", short: "B", label: "权重加载", slaMs: 60_000 },
+  { key: "stage_c_ms", short: "C", label: "结果回传", slaMs: 30_000 },
+];
 
 export function cliStatusLabel(status) {
   return CLI_STATUS_LABEL[status] || status || "排队中";
@@ -17,6 +27,25 @@ export function cliStatusLabel(status) {
 
 export function cliTaskShape(task) {
   return `${task?.nnodes ?? 1}x${task?.ngpus_per_node ?? 8}`;
+}
+
+export function cliMaxCards(task) {
+  return Math.max(0, Number(task?.nnodes ?? 1) * Number(task?.ngpus_per_node ?? 8));
+}
+
+export function cliDurationMinutes(task, nowMs = Date.now()) {
+  if (!task || task.started_at == null) return null;
+  const start = task.started_at * 1000;
+  const end = task.finished_at != null ? task.finished_at * 1000 : null;
+  if (end == null && !IN_FLIGHT_CLI_STATUSES.has(task.status)) return null;
+  return computeElapsedMinutes({ start, end }, nowMs);
+}
+
+export function cliCardHours(task, nowMs = Date.now()) {
+  const elapsed = cliDurationMinutes(task, nowMs);
+  const cards = cliMaxCards(task);
+  if (elapsed == null || !cards) return null;
+  return Number(((elapsed * cards) / 60).toFixed(2));
 }
 
 export function formatAllocatedNodes(nodes) {
@@ -32,21 +61,6 @@ export function canMoveUpCliTask(task) {
   return Boolean(task?.status === "queued" && task.can_move_up);
 }
 
-export function filterCliTasks(tasks = [], filters = {}) {
-  const poolFilter = (filters.pool || "").trim();
-  const userFilter = (filters.user || "").trim().toLowerCase();
-  const statusFilter = (filters.status || "").trim();
-  return tasks.filter((task) => {
-    if (poolFilter && task.pool !== poolFilter) return false;
-    if (userFilter && !String(task.user_id || "").toLowerCase().includes(userFilter)) return false;
-    if (statusFilter === "active") return ACTIVE_CLI_STATUSES.has(task.status);
-    if (statusFilter === "finished") return !ACTIVE_CLI_STATUSES.has(task.status);
-    if (statusFilter === "running") return task.status === "running" || task.status === "staging" || task.status === "cancelling";
-    if (statusFilter && task.status !== statusFilter) return false;
-    return true;
-  });
-}
-
 export function formatStageDuration(ms) {
   if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "—";
   if (ms < 1000) return `${Math.round(ms)}ms`;
@@ -55,4 +69,96 @@ export function formatStageDuration(ms) {
   const minutes = Math.floor(tenths / 600);
   const seconds = ((tenths % 600) / 10).toFixed(1);
   return `${minutes}m ${seconds}s`;
+}
+
+export function percentile(values, p) {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const index = (sorted.length - 1) * p;
+  const lo = Math.floor(index);
+  const hi = Math.ceil(index);
+  const value = lo === hi ? sorted[lo] : sorted[lo] + (sorted[hi] - sorted[lo]) * (index - lo);
+  return Math.round(value * 100) / 100;
+}
+
+function validTiming(task, key) {
+  const value = task?.stage_timings?.[key];
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+export function summarizeStageTimings(tasks = [], serverStages = null) {
+  return STAGE_TIMING_SPECS.map((spec) => {
+    const server = serverStages?.[spec.key];
+    const slaMs = typeof server?.sla_ms === "number" ? server.sla_ms : spec.slaMs;
+    const values = tasks.map((task) => validTiming(task, spec.key)).filter((val) => val != null);
+    const passCount = values.filter((val) => val <= slaMs).length;
+    const count = server?.count ?? values.length;
+    const p50 = server ? server.p50 : percentile(values, 0.5);
+    const p95 = server ? server.p95 : percentile(values, 0.95);
+    const slaPass = server ? server.sla_pass : (p95 == null ? null : p95 <= slaMs);
+    return {
+      ...spec,
+      label: server?.label || `${spec.short} · ${spec.label}`,
+      slaMs,
+      count,
+      p50,
+      p95,
+      slaPass,
+      passRate: values.length ? Math.round((passCount / values.length) * 100) : null,
+    };
+  });
+}
+
+export function taskTimingSummary(task, stageKey = "") {
+  const specs = stageKey ? STAGE_TIMING_SPECS.filter((s) => s.key === stageKey) : STAGE_TIMING_SPECS;
+  let totalMs = 0;
+  let overCount = 0;
+  let worstRatio = 0;
+  for (const spec of STAGE_TIMING_SPECS) {
+    const value = validTiming(task, spec.key);
+    if (value != null) totalMs += value;
+  }
+  for (const spec of specs) {
+    const value = validTiming(task, spec.key);
+    if (value != null && value > spec.slaMs) {
+      overCount += 1;
+      worstRatio = Math.max(worstRatio, value / spec.slaMs);
+    }
+  }
+  return { totalMs, overCount, worstRatio };
+}
+
+export function summarizePoolTimings(tasks = []) {
+  const byPool = new Map();
+  for (const task of tasks) {
+    if (!task?.pool) continue;
+    const list = byPool.get(task.pool) ?? [];
+    list.push(task);
+    byPool.set(task.pool, list);
+  }
+  return [...byPool.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([pool, items]) => {
+      const stages = summarizeStageTimings(items);
+      const measured = items.filter((item) => STAGE_TIMING_SPECS.some((s) => validTiming(item, s.key) != null));
+      const slowCount = measured.filter((item) => taskTimingSummary(item).overCount > 0).length;
+      return {
+        pool,
+        count: items.length,
+        stages,
+        slowCount,
+        allPassRate: measured.length ? Math.round(((measured.length - slowCount) / measured.length) * 100) : null,
+      };
+    });
+}
+
+export function rankTimingTasks(tasks = [], { pool = "", stage = "", onlySlow = false } = {}) {
+  return tasks
+    .filter((task) => (!pool || task.pool === pool) && (!stage || validTiming(task, stage) != null))
+    .map((task) => ({ task, meta: taskTimingSummary(task, stage) }))
+    .filter(({ meta }) => !onlySlow || meta.overCount > 0)
+    .sort((a, b) =>
+      b.meta.worstRatio - a.meta.worstRatio
+      || b.meta.totalMs - a.meta.totalMs
+      || (b.task.created_at ?? 0) - (a.task.created_at ?? 0));
 }

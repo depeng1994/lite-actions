@@ -346,7 +346,7 @@ export async function loadControlCenter(access = "public") {
       request(`/${access}/models`),
       request(`/${access}/cluster`),
       request(`/${access}/workflows?history_limit=0`),
-      request(access === "admin" ? "/tasks" : "/public/tasks").catch((error) => {
+      request(access === "admin" ? "/tasks?limit=200" : "/public/tasks?limit=200").catch((error) => {
         cliTasksError = error?.message || "加载 CLI 任务失败";
         return {tasks: []};
       }),
