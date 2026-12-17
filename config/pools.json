@@ -60,9 +60,9 @@
         "priority": 0,
         "environments": {
           "cann_master_torchtitan_master_xyj": {
-            "container_id": "f8c37203c91c0045bee48b80c84d4d2eda1d20b7910ead13bb3eb06c5e9775bc",
-            "image_id": "sha256:4af1a99434aa47248bf2c5a7f2fc900cb159929b6030297cea3bf76d0be67207",
-            "image_ref": "cann_master_torchtitan_master_xyj:mountfix-20260810"
+            "container_id": "be2c5a1661d9c5349e5e29942054d0b2ff694ca8ed0b391a269b159a142a4259",
+            "image_id": "sha256:26941f9f74c33cde809cdea6f9c13e6905cf6d0b474a2b74f0bc4ceb987968c7",
+            "image_ref": "cann_master_torchtitan_master_xyj:restore-20261217"
           }
         },
         "machine_fingerprint": "43e4df8f792c4ebcda9738b7931df774adf92da798c55e86737f933e30a9820e",
