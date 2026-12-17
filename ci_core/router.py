@@ -2303,7 +2303,10 @@ class Router:
         blocked_pools = set()
         # Before launch, a leased Smoke can still return to the head of its pool.
         for key in self.active:
-            item = records[key]["item"]
+            rec = records.get(key)
+            if rec is None:
+                continue
+            item = rec["item"]
             if (
                 item["kind"] == "npu_smoke"
                 and item["target_pool"]
@@ -2394,6 +2397,7 @@ class Router:
                 (records[k]["item"]["kind"] in {"worker_probe", *LIFECYCLE_KINDS})
                 == light
                 for k in self.active
+                if k in records
             )
             if count >= (1 if light else 4):
                 if pool:
