@@ -137,7 +137,7 @@ function useTaskDetail(access, taskUid, live) {
   return detail;
 }
 
-function InlineDetail({ id, title, subtitle, status, close, action, children }) {
+function InlineDetail({ id, title, subtitle, status, close, action, footer, children }) {
   return <section className="inline-detail" id={id} aria-labelledby={`${id}-title`}>
     <header className="inline-detail-header">
       <div className="inline-detail-heading">
@@ -148,6 +148,7 @@ function InlineDetail({ id, title, subtitle, status, close, action, children }) 
       <div className="inline-detail-actions">{action}<DialogClose close={close} /></div>
     </header>
     <div className="inline-detail-columns">{children}</div>
+    {footer && <div className="inline-detail-footer">{footer}</div>}
   </section>;
 }
 
@@ -537,9 +538,11 @@ export function CliTaskTimelineDetail({
     {locateCliTask ? "在任务队列中查看" : "查看任务队列"} <ArrowRight size={16} />
   </button>;
 
+  const hasCommands = Object.keys(task.commands || {}).length > 0;
   return <InlineDetail id={id} title={task.task_name || task.task_id}
     subtitle={`CLI 任务 · ${task.task_id} · ${poolDisplay}`}
-    status={<><Tag tone="blue">CLI</Tag><Status value={cliStatusLabel(task.status)} /></>} close={close} action={action}>
+    status={<><Tag tone="blue">CLI</Tag><Status value={cliStatusLabel(task.status)} /></>} close={close} action={action}
+    footer={hasCommands ? <CliCommandsPreview task={task} /> : null}>
     <TaskDetailColumn title="任务信息">
       <Details entries={[
         ["任务名", task.task_name || "—"],
@@ -549,7 +552,7 @@ export function CliTaskTimelineDetail({
         ["代码仓", <span key="repo" className="mono">{task.gitea_repo || "—"}</span>],
         ["Git Ref", <span key="ref" className="mono">{task.git_ref || "—"}</span>],
         ["Commit", <code key="sha" title={task.git_commit || undefined}>{task.git_commit ? task.git_commit.slice(0, 12) : "—"}</code>],
-        ["容器镜像", <code key="img" className="cli-result-dir" title={task.image_ref || undefined}>{task.image_ref || "—"}</code>],
+        ["容器镜像", <code key="img" title={task.image_ref || undefined}>{task.image_ref || "—"}</code>],
         ["镜像摘要", <code key="dig" title={task.image_digest || undefined}>{task.image_digest ? task.image_digest.slice(0, 24) : "—"}</code>],
       ]} />
     </TaskDetailColumn>
@@ -562,7 +565,7 @@ export function CliTaskTimelineDetail({
         ["超时上限", <span key="to" className="mono">{task.timeout_minute != null ? `${task.timeout_minute} 分钟` : "—"}</span>],
         ["资源组", <span key="ag" className="mono">{task.assets_group || "—"}</span>],
         ["退出码", <span key="ec" className="mono">{formatCliExitCodes(task.exit_codes)}</span>],
-        ["产物目录", <CopyCode key="dir" value={task.result_dir} className="cli-result-dir" title={task.result_dir || undefined} />],
+        ["产物目录", <CopyCode key="dir" value={task.result_dir} title={task.result_dir || undefined} />],
       ]} />
     </TaskDetailColumn>
     <TaskDetailColumn title="时间与阶段耗时（北京时间）">
@@ -583,7 +586,6 @@ export function CliTaskTimelineDetail({
         ...(totalOverhead > 0 ? [["四阶段累计开销", <span key="ov" className="mono">{formatStageDuration(totalOverhead)}</span>]] : []),
       ]} />
     </TaskDetailColumn>
-    <CliCommandsPreview task={task} className="inline-cards" />
   </InlineDetail>;
 }
 
@@ -613,7 +615,31 @@ export function ResourceDetail({ id, target, blockStart, cases, nodes, config, c
     ? <button className="button" onClick={() => go("cluster")}>查看集群管理 <ArrowRight size={16} /></button>
     : null;
   return <InlineDetail id={id} title={target.label} subtitle={`${target.worker} / ${target.pool}`}
-    status={status} close={close} action={action}>
+    status={status} close={close} action={action}
+    footer={cardRows.length > 0 ? <section className="inline-occupancy" aria-labelledby={`${id}-cards`}>
+      <h3 id={`${id}-cards`}>实时各卡占用</h3>
+      <div className="table-scroll"><table className="data-table">
+        <thead><tr>{showHostCol && <th scope="col">节点</th>}<th scope="col">卡号</th><th scope="col">状态</th>
+          <th scope="col">占用用户</th><th scope="col">容器</th><th scope="col">进程 / 显存</th></tr></thead>
+        <tbody>
+          {cardRows.map(({ member, card }) => {
+            const users = [...new Set(card.occupants.map((occ) => occ.username).filter(Boolean))];
+            const containers = [...new Set(card.occupants.map((occ) => occ.container_name).filter(Boolean))];
+            const procs = card.occupants
+              .map((occ) => occ.process_name ? `${occ.process_name}${occ.memory_mb != null ? ` (${occ.memory_mb} MB)` : ""}` : null)
+              .filter(Boolean);
+            return <tr key={`${member.id}/card/${card.device_id}`}>
+              {showHostCol && <td className="mono">{displayNodeHost(member)}</td>}
+              <th scope="row" className="mono">NPU {card.device_id}</th>
+              <td><Tag tone={card.state === "busy" ? "amber" : "teal"}>{card.state === "busy" ? "占用中" : "空闲"}</Tag></td>
+              <td className="mono">{users.length ? users.join("、") : "—"}</td>
+              <td className="mono">{containers.length ? containers.join("、") : "—"}</td>
+              <td className="mono">{procs.length ? procs.join("、") : "—"}</td>
+            </tr>;
+          })}
+        </tbody>
+      </table></div>
+    </section> : null}>
     <TaskDetailColumn title="配置">
       <Details entries={[
         ...(config.notes?.[clusterNoteKey(target)] ? [["备注", config.notes[clusterNoteKey(target)]]] : []),
@@ -647,30 +673,6 @@ export function ResourceDetail({ id, target, blockStart, cases, nodes, config, c
         </tbody>
       </table></div>
     </section>
-    {cardRows.length > 0 && <section className="inline-occupancy inline-cards" aria-labelledby={`${id}-cards`}>
-      <h3 id={`${id}-cards`}>实时各卡占用</h3>
-      <div className="table-scroll"><table className="data-table">
-        <thead><tr>{showHostCol && <th scope="col">节点</th>}<th scope="col">卡号</th><th scope="col">状态</th>
-          <th scope="col">占用用户</th><th scope="col">容器</th><th scope="col">进程 / 显存</th></tr></thead>
-        <tbody>
-          {cardRows.map(({ member, card }) => {
-            const users = [...new Set(card.occupants.map((occ) => occ.username).filter(Boolean))];
-            const containers = [...new Set(card.occupants.map((occ) => occ.container_name).filter(Boolean))];
-            const procs = card.occupants
-              .map((occ) => occ.process_name ? `${occ.process_name}${occ.memory_mb != null ? ` (${occ.memory_mb} MB)` : ""}` : null)
-              .filter(Boolean);
-            return <tr key={`${member.id}/card/${card.device_id}`}>
-              {showHostCol && <td className="mono">{displayNodeHost(member)}</td>}
-              <th scope="row" className="mono">NPU {card.device_id}</th>
-              <td><Tag tone={card.state === "busy" ? "amber" : "teal"}>{card.state === "busy" ? "占用中" : "空闲"}</Tag></td>
-              <td className="mono">{users.length ? users.join("、") : "—"}</td>
-              <td className="mono">{containers.length ? containers.join("、") : "—"}</td>
-              <td className="mono">{procs.length ? procs.join("、") : "—"}</td>
-            </tr>;
-          })}
-        </tbody>
-      </table></div>
-    </section>}
   </InlineDetail>;
 }
 

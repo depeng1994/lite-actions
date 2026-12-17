@@ -139,7 +139,7 @@ function CliTaskExpandedPanel({ task, go }) {
           ["申请规格", <span key="shape" className="mono">{task.nnodes ?? 1} 节点 × {task.ngpus_per_node ?? 8} 卡/节点（最大 {maxCards} 卡）</span>],
           ["分配节点", <span key="nodes" className="mono">{formatAllocatedNodes(task.allocated_nodes)}</span>],
           ["版本 ID", <code key="ver">{task.version_id || "—"}</code>],
-          ["产物目录", <CopyCode key="dir" value={task.result_dir} className="cli-result-dir" title={task.result_dir || undefined} />],
+          ["产物目录", <CopyCode key="dir" value={task.result_dir} title={task.result_dir || undefined} />],
           ["资源组", <span key="ag" className="mono">{task.assets_group || "—"}</span>],
           ["超时上限", <span key="to" className="mono">{task.timeout_minute != null ? `${task.timeout_minute} 分钟` : "—"}</span>],
           ["退出码", <span key="ec" className="mono">{formatCliExitCodes(task.exit_codes)}</span>],

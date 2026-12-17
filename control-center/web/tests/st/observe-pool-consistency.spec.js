@@ -245,6 +245,25 @@ test("clicking a CLI task occupancy bar on #/pools expands rich CLI task details
   await expect(detail).toContainText("2026-11-24 15:25:00");
   await expect(detail).toContainText("torchrun --nnodes=2 train.py");
 
+  // Regression: on wide viewports, full-width commands footer must not prevent the 3 detail columns
+  // from expanding across the panel (CSS Grid auto-fit + grid-column: 1 / -1 bug).
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  const layout = await detail.evaluate((panel) => {
+    const grid = panel.querySelector(".inline-detail-columns");
+    const cols = [...grid.querySelectorAll(":scope > .task-detail-column")].map((el) => el.getBoundingClientRect());
+    const footer = panel.querySelector(".inline-detail-footer")?.getBoundingClientRect() || null;
+    const gridRect = grid.getBoundingClientRect();
+    const style = getComputedStyle(grid);
+    const contentWidth = gridRect.width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+    return { gridRect, contentWidth, cols, footer };
+  });
+  expect(layout.cols).toHaveLength(3);
+  expect(layout.cols[0].width).toBeGreaterThan(500);
+  expect(Math.abs(layout.cols[0].width - layout.cols[2].width)).toBeLessThan(4);
+  expect(layout.cols[2].right - layout.cols[0].left).toBeGreaterThan(layout.contentWidth - 8);
+  expect(layout.footer).not.toBeNull();
+  expect(layout.footer.top).toBeGreaterThanOrEqual(layout.cols[0].bottom - 1);
+
   await detail.getByRole("button", { name: /在任务队列中查看/ }).click();
   await expect(page).toHaveURL(/#\/queue$/);
   await expect(page.locator(".cli-expanded-panel")).toContainText("ver-8e9d-16p");
