@@ -1,3 +1,4 @@
+import { cliMaxCards, cliStatusLabel, IN_FLIGHT_CLI_STATUSES } from "./cli-tasks.js";
 import { deviceRangeLabel, repositories as liveRepositories, runs as liveRuns, timelineRuns as liveTimelineRuns, workflowKey } from "./formal-data.js";
 import { computeElapsedMinutes } from "./workflows.js";
 
@@ -305,6 +306,32 @@ function runFromWorkflow(row, nodesByRef, projectionIndex, archived = false) {
   return run;
 }
 
+function cliTaskToCase(task, nodesByRef) {
+  const allocations = task.allocation || [];
+  const first = allocations[0];
+  const nodeId = first ? (nodesByRef.get(first.node_ref)?.id || first.node_ref || first.host_id || first.display_host_id || null) : null;
+  const finished = task.finished_at != null && !IN_FLIGHT_CLI_STATUSES.has(task.status);
+  return {
+    id: `cli:${task.task_id}`,
+    isCli: true,
+    cliTaskId: task.task_id,
+    name: task.task_name || task.task_id,
+    repo: task.gitea_repo || "—",
+    user: task.user_id || "—",
+    status: cliStatusLabel(task.status),
+    worker: workerLabel(task.worker_id),
+    pool: task.pool,
+    cards: cliMaxCards(task),
+    timeoutMinute: task.timeout_minute ?? null,
+    node: nodeId,
+    allocations,
+    timelineStarted: task.started_at == null ? null : task.started_at / 60,
+    timelineFinished: finished ? task.finished_at / 60 : null,
+    start: task.started_at == null ? null : task.started_at * 1000,
+    end: finished ? task.finished_at * 1000 : null,
+  };
+}
+
 function groupTimelineTasks(tasks, nodesByRef) {
   const groups = new Map();
   for (const task of tasks) {
@@ -363,7 +390,8 @@ export async function loadControlCenter(access = "public") {
     const historyTasks = timeline.history_task_uids?.map((uid) => timeline.tasks_by_uid?.[uid]).filter(Boolean)
       ?? timeline.history_tasks ?? [];
     const timelineHistoryRuns = groupTimelineTasks(historyTasks.filter((task) => !caseIds.has(task.task_uid)), nodesByRef);
-    const timelineCases = [...cases, ...timelineHistoryRuns.flatMap((run) => run.cases)];
+    const timelineCliCases = (timeline.cli_tasks || []).map((task) => cliTaskToCase(task, nodesByRef));
+    const timelineCases = [...cases, ...timelineHistoryRuns.flatMap((run) => run.cases), ...timelineCliCases];
     const repositories = modelTabs.map((model) => ({name: model.slug, sources: (model.repos || []).map((repo) => repo.repo)}));
     const workflowOrder = activeRuns
       .filter((run) => (run.sequence ?? 0) > 0)

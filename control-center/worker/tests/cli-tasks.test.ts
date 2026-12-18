@@ -2,7 +2,7 @@ import {beforeAll, beforeEach, expect, test} from "vitest";
 import type {Context, Env} from "../src/router";
 import {moveCliTaskUp, resolveEffectiveTimeoutLimitMin} from "../src/services/tasks";
 import type {SqlStore} from "../src/storage/sqlStore";
-import type {CliTaskView} from "../src/types/api";
+import type {CliTaskView, Timeline} from "../src/types/api";
 import {hmac, sha256} from "../src/utils/crypto";
 import {bindings, db, migrate, request, sessionCookie, signIn} from "./db";
 
@@ -458,4 +458,165 @@ test("cli task timeout clamps at dispatch time by busy/idle policy (22:00-09:00 
   expect(pubResp.status).toBe(200);
   const pubBody = await pubResp.json<{config: Record<string, {qrun_policy?: unknown}>}>();
   expect(pubBody.config["a5-share-blue"]?.qrun_policy).toEqual(tightPolicy);
+});
+
+test("timeline projects active and historical CLI tasks as LEASED solid blocks even when NPU probe reports idle", async () => {
+  const host275 = "123.60.114.238:10275";
+  const host283 = "123.60.114.238:10283";
+  const multiHost = "113.46.17.205:153";
+  const poolsCfg = {
+    "a5-share-blue": {
+      type: "ascend-a5", owner: "blue", enabled: true, visibility: "authenticated", process_indexing: "card",
+      nodes: [
+        {host_id: host275, allocation_groups: [{devices: [0, 1, 2, 3, 4, 5, 6, 7], verified: true}]},
+        {host_id: host283, allocation_groups: [{devices: [0, 1, 2, 3, 4, 5, 6, 7], verified: true}]},
+      ],
+    },
+    a3_public_blue: {
+      type: "ascend-a3", owner: "blue", enabled: true, visibility: "public", process_indexing: "card-die",
+      nodes: [
+        {
+          host_id: multiHost,
+          allocation_groups: [
+            {devices: [0, 1, 2, 3, 4, 5, 6, 7], verified: true},
+            {devices: [8, 9, 10, 11, 12, 13, 14, 15], verified: true},
+          ],
+        },
+      ],
+    },
+  };
+  const cfgJson = JSON.stringify(poolsCfg);
+  await db.prepare("DELETE FROM pools_configs").run();
+  await db.prepare("INSERT INTO pools_configs VALUES(2,?,?, '{}','test',?,NULL)")
+    .bind(await sha256(cfgJson), cfgJson, BASE_NOW).run();
+  await db.prepare("DELETE FROM workers").run();
+  await db.prepare(`INSERT INTO workers(
+      worker_id,instance_id,applied_rev,code_sha,health_ok,active_count,queued_count,last_heartbeat_at,last_egress_used,updated_at
+    ) VALUES('blue','inst-blue',2,'sha-blue',1,0,0,?,0,?)`)
+    .bind(BASE_NOW + 300, BASE_NOW + 300).run();
+  await db.prepare("DELETE FROM device_group_states").run();
+  // Host collector reports NPU idle on 10283 while a CPU-only CLI probe task is running there.
+  await db.prepare(`INSERT INTO device_group_states(
+      worker_id,pool_name,host_id,devices_json,occupancy_state,probe_at,quarantined,updated_at
+    ) VALUES('blue','a5-share-blue',?,'[0,1,2,3,4,5,6,7]','idle',?,0,?)`)
+    .bind(host283, BASE_NOW + 295, BASE_NOW + 295).run();
+
+  // 1. Active single-node CLI task on 10283 (CPU-only probe, zero NPU occupancy).
+  await request("/tasks", {
+    headers: hostHeaders("z00894965"),
+    data: makePayload({
+      task_id: "20261218-130544-z00894965-ccb4", task_name: "bf-probe",
+      gitea_repo: "z00894965/bf-probe-repo", nnodes: 1, ngpus_per_node: 8, timeout_minute: 4,
+      commands: {"0": "sleep 120"},
+    }),
+    now: BASE_NOW,
+  }, envConfig);
+  expect((await request("/worker/tasks/20261218-130544-z00894965-ccb4/report", {
+    headers: workerHeaders("blue"),
+    data: {status: "running", allocated_nodes: [host283]},
+    now: BASE_NOW + 180,
+  }, envConfig)).status).toBe(200);
+
+  // 2. Finished 2-node CLI task on 10275 + 10283 within history window.
+  await request("/tasks", {
+    headers: hostHeaders("alice"),
+    data: makePayload({task_id: "t-cli-hist-2n", task_name: "hist-16p", nnodes: 2, ngpus_per_node: 8}),
+    now: BASE_NOW - 1000,
+  }, envConfig);
+  await request("/worker/tasks/t-cli-hist-2n/report", {
+    headers: workerHeaders("blue"),
+    data: {status: "running", allocated_nodes: [host275, host283]},
+    now: BASE_NOW - 900,
+  }, envConfig);
+  await request("/worker/tasks/t-cli-hist-2n/report", {
+    headers: workerHeaders("blue"),
+    data: {status: "passed", allocated_nodes: [host275, host283], exit_codes: {"0": 0, "1": 0}},
+    now: BASE_NOW - 300,
+  }, envConfig);
+
+  // 3. Two active 8P CLI tasks on a public 2-group host: later-started t-pub-g1 has live evidence
+  // on group 0 (0-7), while earlier-started t-pub-g0 has no NPU evidence; two-pass assignment must
+  // place t-pub-g1 on 0-7 and t-pub-g0 on 8-15 without stacking.
+  for (const [id, ts] of [["t-pub-g0", BASE_NOW + 100], ["t-pub-g1", BASE_NOW + 120]] as const) {
+    await request("/tasks", {
+      headers: hostHeaders("bob"),
+      data: makePayload({
+        task_id: id, task_name: id, pool: "a3_public_blue", nnodes: 1, ngpus_per_node: 8, commands: {"0": "echo ok"},
+      }),
+      now: ts,
+    }, envConfig);
+    await request(`/worker/tasks/${id}/report`, {
+      headers: workerHeaders("blue"),
+      data: {status: "running", allocated_nodes: [multiHost]},
+      now: ts + 5,
+    }, envConfig);
+  }
+  await db.prepare(`INSERT INTO device_group_states(
+      worker_id,pool_name,host_id,devices_json,occupancy_state,probe_at,quarantined,occupants_json,updated_at
+    ) VALUES('blue','a3_public_blue',?,'[0,1,2,3,4,5,6,7]','busy',?,0,?,?)`)
+    .bind(
+      multiHost,
+      BASE_NOW + 295,
+      JSON.stringify([{username: "bob", container_name: "la-t-pub-g1-n0", cards: [0, 1, 2, 3, 4, 5, 6, 7]}]),
+      BASE_NOW + 295,
+    ).run();
+
+  const adminHist = await (await request("/admin/timeline?history_hours=72", {
+    cookie: adminCookie, now: BASE_NOW + 300,
+  }, envConfig)).json<Timeline>();
+  const a5Pool = adminHist.workers.find(w => w.worker_id === "blue")?.pools.find(p => p.pool_name === "a5-share-blue");
+  const node275 = a5Pool?.nodes.find(n => n.host_id === host275);
+  const node283 = a5Pool?.nodes.find(n => n.host_id === host283);
+  expect(node283?.device_groups[0].state).toBe("LEASED");
+  expect(node283?.device_groups[0].solid_blocks).toEqual(expect.arrayContaining([
+    expect.objectContaining({task_uid: "cli:20261218-130544-z00894965-ccb4", group_count: 1, is_primary_row: true, total_cards: 8}),
+    expect.objectContaining({task_uid: "cli:t-cli-hist-2n", group_count: 2, total_cards: 16}),
+  ]));
+  expect(node275?.device_groups[0].solid_blocks).toEqual(expect.arrayContaining([
+    expect.objectContaining({task_uid: "cli:t-cli-hist-2n", group_count: 2, total_cards: 16}),
+  ]));
+  const activeCli = adminHist.cli_tasks?.find(t => t.task_id === "20261218-130544-z00894965-ccb4");
+  expect(activeCli).toMatchObject({
+    task_name: "bf-probe",
+    user_id: "z00894965",
+    gitea_repo: "z00894965/bf-probe-repo",
+    worker_id: "blue",
+    pool: "a5-share-blue",
+    status: "running",
+    started_at: BASE_NOW + 180,
+    finished_at: null,
+  });
+  expect(activeCli?.allocation).toEqual([
+    expect.objectContaining({node_ref: node283?.node_ref, host_id: host283, devices: [0, 1, 2, 3, 4, 5, 6, 7]}),
+  ]);
+  const histCli = adminHist.cli_tasks?.find(t => t.task_id === "t-cli-hist-2n");
+  expect(histCli?.allocation).toHaveLength(2);
+
+  // Two active 8P CLI tasks on 2-group node occupy distinct groups: evidence-backed t-pub-g1 takes 0-7, t-pub-g0 takes 8-15.
+  const a3Pool = adminHist.workers.find(w => w.worker_id === "blue")?.pools.find(p => p.pool_name === "a3_public_blue");
+  const a3Node = a3Pool?.nodes[0];
+  expect(a3Node?.device_groups.map(g => g.state)).toEqual(["LEASED", "LEASED"]);
+  expect(adminHist.cli_tasks?.find(t => t.task_id === "t-pub-g1")?.allocation[0].devices).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+  expect(adminHist.cli_tasks?.find(t => t.task_id === "t-pub-g0")?.allocation[0].devices).toEqual([8, 9, 10, 11, 12, 13, 14, 15]);
+
+  // history_hours=0 includes active CLI tasks only (no finished history CLI tasks).
+  const adminLive = await (await request("/admin/timeline", {
+    cookie: adminCookie, now: BASE_NOW + 300,
+  }, envConfig)).json<Timeline>();
+  expect(adminLive.cli_tasks?.map(t => t.task_id).sort()).toEqual([
+    "20261218-130544-z00894965-ccb4", "t-pub-g0", "t-pub-g1",
+  ]);
+
+  // Public timeline excludes authenticated-pool CLI tasks and masks host IPs on public pools.
+  const pubTimeline = await (await request("/public/timeline?history_hours=72", {
+    now: BASE_NOW + 300,
+  }, envConfig)).json<Timeline>();
+  expect(pubTimeline.cli_tasks?.map(t => t.task_id).sort()).toEqual(["t-pub-g0", "t-pub-g1"]);
+  const pubCli = pubTimeline.cli_tasks?.find(t => t.task_id === "t-pub-g0");
+  const pubA3Node = pubTimeline.workers.find(w => w.worker_id === "blue")?.pools.find(p => p.pool_name === "a3_public_blue")?.nodes[0];
+  expect(pubCli?.allocation[0].node_ref).toBe(pubA3Node?.node_ref);
+  expect(pubCli?.allocation[0].host_id).toBeUndefined();
+  expect(pubCli?.allocation[0].display_host_id).toBe("113.xxx.xxx.205:153");
+  expect((pubCli as unknown as Record<string, unknown>).commands).toBeUndefined();
+  expect((pubCli as unknown as Record<string, unknown>).env).toBeUndefined();
 });

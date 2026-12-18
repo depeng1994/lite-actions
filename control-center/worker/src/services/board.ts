@@ -2,7 +2,7 @@ import {installation, supportsCancel} from "./cancelPlatform";
 import {isPublicRepo, modelMap} from "../modelMap";
 import {type Context, HttpError} from "../router";
 import type {SqlStatement} from "../storage/sqlStore";
-import type {CaseKind, DeviceGroup, ModelRepo, ModelTab, OccupancyBlock, OccupancyOccupant, Phase, Projection, Provider, TaskDetail, TaskSummary, Timeline, WorkflowList, WorkflowResult, WorkflowRow, WorkerId} from "../types/api";
+import type {CaseKind, CliTaskStatus, DeviceGroup, ModelRepo, ModelTab, OccupancyBlock, OccupancyOccupant, Phase, Projection, Provider, TaskDetail, TaskSummary, Timeline, TimelineCliTask, WorkflowList, WorkflowResult, WorkflowRow, WorkerId} from "../types/api";
 import {pepper} from "./auth";
 import {aggregateHealth, type GroupRow, isPoolVisible, normalizeOccupants, occupantOwnerKey, offline, overlaps, parseOccupants, type Pools, projectDevice, type RawAllocation, type WorkerRow, workerStatus} from "./deviceState";
 import {refreshWorkflowRuns, type WorkflowIdentity as IngestWorkflowIdentity} from "./ingest";
@@ -496,6 +496,55 @@ function shouldCoalesceOccupancy(prev: OccupancyBlock, next: OccupancyBlock): bo
   return closedUnobserved && gap <= UNOBSERVED_COALESCE_MAX_GAP_SEC;
 }
 
+type CliTimelineRow = {
+  task_id: string; task_name: string; user_id: string; gitea_repo: string; pool: string;
+  status: CliTaskStatus; nnodes: number; ngpus_per_node: number; timeout_minute: number;
+  allocated_nodes_json: string; created_at: number;
+  started_at: number | null; finished_at: number | null;
+};
+type CliLease = CliTimelineRow & {allocated_hosts: string[]};
+
+function parseAllocatedHosts(raw: string | null | undefined): string[] {
+  if (!raw || raw === "[]") return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === "string" && item.length > 0)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function cliMatchesOccupants(taskId: string, occupants?: OccupancyOccupant[]): boolean {
+  if (!occupants?.length) return false;
+  const prefix = `la-${taskId}-n`;
+  return occupants.some(occ => {
+    const name = occ.container_name;
+    return Boolean(name && name.startsWith(prefix) && /^\d+$/.test(name.slice(prefix.length)));
+  });
+}
+
+function resolveCliGroupIndexes(
+  cli: CliLease,
+  groups: {devices: number[]}[],
+  evidenceMatches: number[],
+  claimedGroups: Set<number>,
+  isActive: boolean,
+): number[] {
+  if (!groups.length) return [];
+  if (groups.length === 1) return [0];
+  const totalCards = groups.reduce((sum, group) => sum + group.devices.length, 0);
+  if (cli.ngpus_per_node >= totalCards) return groups.map((_, index) => index);
+  if (evidenceMatches.length) return evidenceMatches;
+  const candidate = isActive
+    ? groups.findIndex((group, index) => !claimedGroups.has(index) && group.devices.length >= cli.ngpus_per_node)
+    : -1;
+  if (candidate >= 0) return [candidate];
+  const fallback = groups.findIndex(group => group.devices.length >= cli.ngpus_per_node);
+  return [fallback >= 0 ? fallback : 0];
+}
+
 export async function timeline(context: Context): Promise<Timeline> {
   const {DB: db} = context.env;
   const requestedHistoryHours = context.url.searchParams.get("history_hours");
@@ -512,6 +561,11 @@ export async function timeline(context: Context): Promise<Timeline> {
     db.prepare("SELECT * FROM device_group_states"),
     db.prepare("SELECT * FROM queue_orders ORDER BY worker_id,pool_name,kind,queue_pos,task_uid"),
     db.prepare("SELECT worker_id,scope,pool_name,host_id,devices_json FROM cluster_drain_targets"),
+    db.prepare(`SELECT task_id,task_name,user_id,gitea_repo,pool,status,nnodes,ngpus_per_node,timeout_minute,
+        allocated_nodes_json,created_at,started_at,finished_at
+      FROM cli_tasks
+      WHERE status IN ('staging','running','cancelling') AND allocated_nodes_json != '[]'
+      ORDER BY COALESCE(started_at,created_at) ASC, task_id ASC`),
   ];
   if (historyHours > 0) {
     const since = context.now - historyHours * 3600;
@@ -526,17 +580,32 @@ export async function timeline(context: Context): Promise<Timeline> {
       UNION ALL
       SELECT * FROM device_occupancy_intervals WHERE close_reason IS NULL AND ended_at IS NULL AND last_busy_at<?
       ) AS visible_intervals WHERE started_at<=? ORDER BY started_at`).bind(since, since, context.now));
+    statements.push(db.prepare(`SELECT task_id,task_name,user_id,gitea_repo,pool,status,nnodes,ngpus_per_node,timeout_minute,
+        allocated_nodes_json,created_at,started_at,finished_at
+      FROM cli_tasks
+      WHERE status IN ('passed','failed','timed_out','cancelled')
+        AND started_at IS NOT NULL AND finished_at IS NOT NULL
+        AND finished_at >= ? AND finished_at <= ?
+        AND allocated_nodes_json != '[]'
+      ORDER BY finished_at DESC, task_id DESC
+      LIMIT 2000`).bind(since, context.now));
   }
   const results = await db.batch(statements);
-  const [health, versions, activeRows, observations, queueRows, drains] = results.slice(0, 6).map(result => result.results ?? []) as unknown as
-    [WorkerRow[], Revision[], TaskRow[], GroupRow[], QueueRow[], Array<{worker_id: WorkerId; scope: string; pool_name: string; host_id: string | null; devices_json: string | null}>];
+  const [health, versions, activeRows, observations, queueRows, drains, activeCliRows] = results.slice(0, 7).map(result => result.results ?? []) as unknown as
+    [WorkerRow[], Revision[], TaskRow[], GroupRow[], QueueRow[], Array<{worker_id: WorkerId; scope: string; pool_name: string; host_id: string | null; devices_json: string | null}>, CliTimelineRow[]];
   // The tasks of a repository marked authenticated stay with signed-in readers.
   const visible = (rows: TaskRow[]) => rows.filter(task => repoVisible(context, task.provider, task.repo));
   const tasks = visible(activeRows);
-  const historyTasks = historyHours > 0 ? visible((results[6]?.results ?? []) as unknown as TaskRow[]) : [];
-  const occupancyRows = (results[7]?.results ?? []) as unknown as Array<OccupancyBlock & {
+  const historyTasks = historyHours > 0 ? visible((results[7]?.results ?? []) as unknown as TaskRow[]) : [];
+  const occupancyRows = (results[8]?.results ?? []) as unknown as Array<OccupancyBlock & {
     worker_id: WorkerId; pool_name: string; host_id: string; devices_json: string; occupants_json?: string | null;
   }>;
+  const historyCliRows = historyHours > 0 ? ((results[9]?.results ?? []) as unknown as CliTimelineRow[]) : [];
+  const toCliLeases = (rows: CliTimelineRow[]): CliLease[] => rows
+    .map(row => ({...row, allocated_hosts: parseAllocatedHosts(row.allocated_nodes_json)}))
+    .filter(row => row.allocated_hosts.length > 0);
+  const activeCliLeases = toCliLeases(activeCliRows);
+  const historyCliLeases = toCliLeases(historyCliRows);
   const occupancy = new Map<string, OccupancyBlock[]>();
   for (const {worker_id, pool_name, host_id, devices_json, occupants_json, ...block} of occupancyRows) {
     const key = JSON.stringify([worker_id, pool_name, host_id, devices_json]);
@@ -572,6 +641,7 @@ export async function timeline(context: Context): Promise<Timeline> {
       row.worker_id === zone && row.scope === "device_group" && row.pool_name === poolName && row.host_id === host && row.devices_json === key);
   };
   const blocks = new Map<string, DeviceGroup[]>();
+  const cliTimelineMap = new Map<string, TimelineCliTask>();
   const projections: Projection[] = [];
 
   const workers = await Promise.all(ZONES.map(async zone => {
@@ -592,20 +662,76 @@ export async function timeline(context: Context): Promise<Timeline> {
       for (const node of pool.nodes) {
         const identity = await nodeIdentity(pepper(context), node.host_id, Boolean(context.principal));
         const device_groups: DeviceGroup[] = [];
-        for (const group of node.allocation_groups ?? []) {
+        const nodeGroups = node.allocation_groups ?? [];
+        const groupMeta = nodeGroups.map(group => {
           const ids = group.devices.slice().sort((a, b) => a - b);
           const matchesGroup = (lease: {task: TaskRow; allocation: RawAllocation[]}) =>
             lease.task.worker_id === zone && lease.task.target_pool === pool_name && overlaps(node.host_id, ids, lease.allocation);
-          const activeForGroup = activeLeases.filter(matchesGroup);
           const groupKey = JSON.stringify([zone, pool_name, node.host_id, JSON.stringify(ids)]);
           const observation = probe.get(groupKey);
+          const occBlocks = historyHours > 0 ? (occupancy.get(groupKey) ?? []) : [];
+          return {
+            group,
+            ids,
+            matchesGroup,
+            activeForGroup: activeLeases.filter(matchesGroup),
+            observation,
+            occBlocks,
+            liveOccupants: parseOccupants(observation?.occupants_json),
+          };
+        });
+        const cliActiveByGroup = nodeGroups.map(() => [] as CliLease[]);
+        const cliHistoryByGroup = nodeGroups.map(() => [] as CliLease[]);
+        if (!pool.observe_only && nodeGroups.length) {
+          const claimedGroups = new Set<number>(
+            groupMeta.flatMap((meta, index) => (meta.activeForGroup.length > 0 ? [index] : [])),
+          );
+          const totalNodeCards = nodeGroups.reduce((sum, group) => sum + group.devices.length, 0);
+          const evidenceForCli = (cli: CliLease, isActive: boolean) => groupMeta.flatMap((meta, index) => {
+            const matchedLive = isActive && cliMatchesOccupants(cli.task_id, meta.liveOccupants);
+            const matchedHistory = meta.occBlocks.some(block => cliMatchesOccupants(cli.task_id, block.occupants));
+            return matchedLive || matchedHistory ? [index] : [];
+          });
+          // Two-pass assignment for active CLI tasks: place deterministic (single-group, full-node,
+          // or evidence-backed) leases first so unattributed fallback leases never steal their groups.
+          const nodeActiveCli = activeCliLeases.filter(cli => cli.pool === pool_name && cli.allocated_hosts.includes(node.host_id));
+          const deferredActiveCli: CliLease[] = [];
+          for (const cli of nodeActiveCli) {
+            const evidence = evidenceForCli(cli, true);
+            if (nodeGroups.length === 1 || cli.ngpus_per_node >= totalNodeCards || evidence.length > 0) {
+              for (const index of resolveCliGroupIndexes(cli, nodeGroups, evidence, claimedGroups, true)) {
+                cliActiveByGroup[index].push(cli);
+                claimedGroups.add(index);
+              }
+            } else {
+              deferredActiveCli.push(cli);
+            }
+          }
+          for (const cli of deferredActiveCli) {
+            for (const index of resolveCliGroupIndexes(cli, nodeGroups, [], claimedGroups, true)) {
+              cliActiveByGroup[index].push(cli);
+              claimedGroups.add(index);
+            }
+          }
+          for (const cli of historyCliLeases) {
+            if (cli.pool !== pool_name || !cli.allocated_hosts.includes(node.host_id)) continue;
+            const indexes = resolveCliGroupIndexes(cli, nodeGroups, evidenceForCli(cli, false), claimedGroups, false);
+            for (const index of indexes) cliHistoryByGroup[index].push(cli);
+          }
+        }
+        for (let groupIdx = 0; groupIdx < groupMeta.length; groupIdx += 1) {
+          const {group, ids, matchesGroup, activeForGroup, observation, occBlocks} = groupMeta[groupIdx];
+          const activeCliForGroup = cliActiveByGroup[groupIdx];
+          const historyCliForGroup = cliHistoryByGroup[groupIdx];
           const groupDraining = isGroupDraining(zone, pool_name, node.host_id, ids);
           const display = projectDevice(context.now, {
-            worker, pool, node, group, observation, leased: activeForGroup.length > 0, draining: groupDraining,
+            worker, pool, node, group, observation,
+            leased: activeForGroup.length > 0 || activeCliForGroup.length > 0,
+            draining: groupDraining,
           });
-          if (historyHours > 0) display.occupancy_blocks = occupancy.get(groupKey) ?? [];
+          if (historyHours > 0) display.occupancy_blocks = occBlocks;
           let release_at = context.now;
-          let uncertain = false;
+          let uncertain = activeCliForGroup.length > 0;
           for (const {task, detail} of activeForGroup) {
             const start_at = task.running_at ?? task.reserved_at ?? task.started_at ?? context.now;
             const ending = detail.estimated_sec === null ? context.now : start_at + detail.estimated_sec;
@@ -621,6 +747,37 @@ export async function timeline(context: Context): Promise<Timeline> {
               is_primary_row: related.length === 0, group_count: 0,
             });
             related.push(display);
+          }
+          for (const cli of [...activeCliForGroup, ...historyCliForGroup]) {
+            const start_at = cli.started_at ?? cli.created_at;
+            const uid = `cli:${cli.task_id}`;
+            const related = blocks.get(uid) ?? [];
+            blocks.set(uid, related);
+            display.solid_blocks.push({
+              task_uid: uid, start_at, total_cards: cli.nnodes * cli.ngpus_per_node,
+              is_primary_row: related.length === 0, group_count: 0,
+            });
+            related.push(display);
+            let entry = cliTimelineMap.get(cli.task_id);
+            if (!entry) {
+              entry = {
+                task_id: cli.task_id,
+                task_name: cli.task_name,
+                user_id: cli.user_id,
+                gitea_repo: cli.gitea_repo,
+                worker_id: zone,
+                pool: cli.pool,
+                status: cli.status,
+                nnodes: cli.nnodes,
+                ngpus_per_node: cli.ngpus_per_node,
+                timeout_minute: cli.timeout_minute,
+                started_at: start_at,
+                finished_at: cli.finished_at,
+                allocation: [],
+              };
+              cliTimelineMap.set(cli.task_id, entry);
+            }
+            entry.allocation.push({...identity, devices: ids});
           }
           physical.push({host_id: node.host_id, devices: ids});
           states.push({...display, paused: display.paused || !pool.enabled || !group.verified, release_at, uncertain});
@@ -682,7 +839,7 @@ export async function timeline(context: Context): Promise<Timeline> {
   for (const tasksForPool of Object.values(queued_by_pool)) tasksForPool.sort((left, right) =>
     (left.queue_pos ?? Number.MAX_SAFE_INTEGER) - (right.queue_pos ?? Number.MAX_SAFE_INTEGER));
   return {workers, now: context.now, zero_card_tasks: details.filter(task => task.kind === "worker_probe"), projections,
-    tasks_by_uid, queued_by_pool,
+    tasks_by_uid, queued_by_pool, cli_tasks: [...cliTimelineMap.values()],
     ...(context.url.searchParams.get("compact_history") === "1"
       ? {history_task_uids: historyDetails.map(task => task.task_uid)}
       : {history_tasks: historyDetails})};

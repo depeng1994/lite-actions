@@ -136,7 +136,7 @@ function ResourceLabel({ row, folded, changeFold, config, selectScope, showResou
   </div>;
 }
 
-function OccupancyHistory({ row, clockState, cliTaskById, selectedCliTaskId, onSelectCliTask, showResource }) {
+function OccupancyHistory({ row, clockState, cliTaskById, cliLeaseIds, selectedCliTaskId, onSelectCliTask, showResource }) {
   const { now, timelineStart, timelineEnd } = clockState;
   const width = timelineEnd - timelineStart;
   return (row.node?.occupancyBlocks?.[row.group] || []).map((block) => {
@@ -147,6 +147,7 @@ function OccupancyHistory({ row, clockState, cliTaskById, selectedCliTaskId, onS
     const summary = formatOccupantSummary(block.occupants);
     const detailText = formatOccupantsTooltip(block.occupants);
     const cliTaskId = extractCliTaskIdFromOccupants(block.occupants);
+    if (block.occupants?.length === 1 && cliTaskId && cliLeaseIds?.has(cliTaskId)) return null;
     const cliTask = cliTaskId ? cliTaskById?.get(cliTaskId) : null;
     const selected = Boolean(cliTaskId && selectedCliTaskId === cliTaskId);
     const lastBusy = timelineLabel(block.last_busy_at / 60, true);
@@ -179,10 +180,11 @@ function OccupancyHistory({ row, clockState, cliTaskById, selectedCliTaskId, onS
 
 const LeaseBar = memo(function LeaseBar({ item, run, rows, config, nodes, clockState, plotWidth, selected, onSelect }) {
   const { now: timelineNow, timelineStart, timelineEnd } = clockState;
+  const liveNow = Math.max(timelineNow, (clockState.nowMs ?? timelineNow * 60000) / 60000);
   const marker = (minute) => `${(minute - timelineStart) / Math.max(1, timelineEnd - timelineStart) * 100}%`;
   const queued = item.status === "排队中";
-  const actual = item.node && ["准备中", "运行中", "清理中"].includes(item.status);
-  const ended = item.node && item.timelineFinished != null && ["成功", "失败", "已取消"].includes(item.status);
+  const actual = item.node && ["准备中", "运行中", "清理中", "取消中"].includes(item.status);
+  const ended = item.node && item.timelineFinished != null && ["成功", "失败", "超时", "已取消"].includes(item.status);
   const poolRows = rows.filter((row) => row.node && row.worker === item.worker && row.pool === item.pool);
   const resourceRowsList = queued
     ? poolRows.filter((row) => row.node.id === item.plannedNode && item.plannedGroups?.includes(row.group))
@@ -195,15 +197,22 @@ const LeaseBar = memo(function LeaseBar({ item, run, rows, config, nodes, clockS
   if (start == null) return null;
   const projectedEnd = queued
     ? item.timelinePlannedEnd ?? (item.estimate ? start + item.estimate : null)
-    : actual && item.estimate && item.timelineStarted != null && item.timelineStarted + item.estimate > timelineNow
+    : actual && item.estimate && item.timelineStarted != null && item.timelineStarted + item.estimate > liveNow
       ? item.timelineStarted + item.estimate
       : null;
-  const finish = ended ? item.timelineFinished : projectedEnd ?? timelineNow;
+  const clampedActualEnd = actual && start <= liveNow + 1 ? Math.max(liveNow, start) : liveNow;
+  const finish = ended ? item.timelineFinished : projectedEnd ?? clampedActualEnd;
   const visibleStart = Math.max(start, timelineStart);
-  const total = Math.min(finish, timelineEnd) - visibleStart;
-  if (total <= 0) return null;
+  let total = Math.min(finish, timelineEnd) - visibleStart;
+  if (total <= 0) {
+    if (actual && start <= liveNow + 1 && visibleStart < timelineEnd) {
+      total = Math.min(timelineEnd - visibleStart, 1 / 60);
+    } else {
+      return null;
+    }
+  }
   const compact = total / (timelineEnd - timelineStart) * plotWidth < 84;
-  const solid = queued ? 0 : Math.max(0, Math.min(100, (timelineNow - visibleStart) / total * 100));
+  const solid = queued ? 0 : (!projectedEnd ? 100 : Math.max(0, Math.min(100, (liveNow - visibleStart) / total * 100)));
   const elapsed = actual
     ? computeElapsedMinutes(
         item.start != null || item.started != null || item.elapsed != null
@@ -219,19 +228,28 @@ const LeaseBar = memo(function LeaseBar({ item, run, rows, config, nodes, clockS
     left: marker(visibleStart),
     width: marker(timelineStart + total),
   };
-  const ariaLabel = `${run.repo} #${run.pr ?? run.id} · ${item.name} · ${item.status} · ${resourceRowsList.map((row) => `${displayNodeHost(row.node)} 设备组 ${row.group}`).join("、")}`;
-  return resourceRowsList.map((row) => <button key={row.key} className={`lease ${item.worker.toLowerCase()} ${selected ? "lease-selected" : ""} ${ended ? "lease-ended" : ""} ${compact ? "lease-compact" : ""}`}
+  const rowsText = resourceRowsList.map((row) => `${displayNodeHost(row.node)} 设备组 ${row.group}`).join("、");
+  const ariaLabel = item.isCli
+    ? `CLI · ${item.name} (${item.cliTaskId}) · ${item.status} · ${rowsText}`
+    : `${run.repo} #${run.pr ?? run.id} · ${item.name} · ${item.status} · ${rowsText}`;
+  return resourceRowsList.map((row) => <button key={row.key} className={`lease ${item.worker.toLowerCase()} ${item.isCli ? "lease-cli" : ""} ${selected ? "lease-selected" : ""} ${ended ? "lease-ended" : ""} ${compact ? "lease-compact" : ""}`}
     aria-label={ariaLabel} title={`${ariaLabel}\n${startLabel} → ${finishLabel}`}
     data-midpoint={visibleStart + total / 2}
     aria-pressed={selected} aria-controls={selected ? "timeline-detail" : undefined}
-    onClick={() => onSelect(item.id)} style={{ ...style, top: row.top + 6, height: row.height - 12 }}>
+    onClick={() => onSelect(item.isCli ? item.cliTaskId : item.id, targetFor(row.node, row.group))} style={{ ...style, top: row.top + 6, height: row.height - 12 }}>
     {!queued && <span className="lease-actual" />}
     {projectedEnd && <span className="lease-planned" />}
-    {!compact && <span className="lease-label">
-      <strong>{item.name} · {item.cards}P</strong>
-      <small>{run.repo} <span className="lease-author">· @{run.author ?? run.actor} #{run.pr ?? run.id}</span> / {run.action} #{run.id}</small>
-      {actual && <small className="lease-meta">{item.status} · 已用 {elapsed ?? 0} 分钟 · {item.estimate ? `预计 ${item.estimate} 分钟（${item.samples} 样本）` : "暂无估算"}</small>}
-    </span>}
+    {!compact && (item.isCli
+      ? <span className="lease-label">
+          <strong><span className="lease-cli-badge">CLI</span> {item.name} · {item.cards}P</strong>
+          <small>{item.repo} <span className="lease-author">· @{item.user}</span> / {item.cliTaskId}</small>
+          {actual && <small className="lease-meta">{item.status} · 已用 {elapsed ?? 0} 分钟{item.timeoutMinute ? ` · 上限 ${item.timeoutMinute} 分钟` : ""}</small>}
+        </span>
+      : <span className="lease-label">
+          <strong>{item.name} · {item.cards}P</strong>
+          <small>{run.repo} <span className="lease-author">· @{run.author ?? run.actor} #{run.pr ?? run.id}</span> / {run.action} #{run.id}</small>
+          {actual && <small className="lease-meta">{item.status} · 已用 {elapsed ?? 0} 分钟 · {item.estimate ? `预计 ${item.estimate} 分钟（${item.samples} 样本）` : "暂无估算"}</small>}
+        </span>)}
     {!compact && start > timelineStart && <span className="lease-time lease-start">{startLabel}</span>}
     {actual && projectedEnd && <span className="lease-time lease-end">{finishLabel}</span>}
   </button>);
@@ -390,6 +408,10 @@ export function PoolsView({ nodes, cases, timelineCases, cliTasks = [], config, 
   const chartCases = timelineCases || cases;
   const runByKey = useMemo(() => new Map([...timelineRuns].reverse().map((run) => [workflowKey(run), run])), [chartCases]);
   const cliTaskById = useMemo(() => new Map((cliTasks || []).map((task) => [task.task_id, task])), [cliTasks]);
+  const cliLeaseIds = useMemo(
+    () => new Set(chartCases.filter((item) => item.isCli && item.cliTaskId).map((item) => item.cliTaskId)),
+    [chartCases],
+  );
   const selectedItem = selected?.caseId && chartCases.find((item) => item.id === selected.caseId);
   const selectedRun = selectedItem && runByKey.get(selectedItem.run);
   const selectedNode = selected?.target
@@ -400,7 +422,7 @@ export function PoolsView({ nodes, cases, timelineCases, cliTasks = [], config, 
     : null;
   const closeDetail = () => setSelected(null);
   const selectCase = useCallback((caseId) => setSelected({ caseId }), []);
-  const selectCliTask = useCallback((cliTaskId, target, blockStart) => setSelected({ cliTaskId, target, blockStart }), []);
+  const selectCliTask = useCallback((cliTaskId, target, blockStart = null) => setSelected({ cliTaskId, target, blockStart }), []);
   const showResource = (target, blockStart) => setSelected({ target, blockStart });
   const detail = selectedRun ? renderTimelineDetail(selectedItem, selectedRun, closeDetail)
     : selected?.cliTaskId && selectedNode && renderCliTaskDetail
@@ -634,7 +656,7 @@ export function PoolsView({ nodes, cases, timelineCases, cliTasks = [], config, 
               <div className="chart-coordinates">
                 {ticks.map((minute) => <i key={minute} className="grid-line" style={{ left: marker(minute) }} />)}
                 {rows.map((row) => <OccupancyHistory key={row.key} row={row} clockState={clockState}
-                  cliTaskById={cliTaskById} selectedCliTaskId={selected?.cliTaskId}
+                  cliTaskById={cliTaskById} cliLeaseIds={cliLeaseIds} selectedCliTaskId={selected?.cliTaskId}
                   onSelectCliTask={selectCliTask} showResource={showResource} />)}
                 {rows.filter((row) => row.occupancy && row.occupancy !== "leased").map((row) => (
                   <button key={row.key} type="button" className={`occupancy-marker occupancy-${row.occupancy}`}
@@ -643,6 +665,12 @@ export function PoolsView({ nodes, cases, timelineCases, cliTasks = [], config, 
                     onClick={() => showResource(targetFor(row.node, row.group))} />
                 ))}
                 {chartCases.map((item) => {
+                  if (item.isCli) {
+                    return <LeaseBar key={item.id} item={item}
+                      rows={rows} config={config} nodes={nodes} clockState={clockState} plotWidth={plotWidth}
+                      selected={selected?.cliTaskId === item.cliTaskId}
+                      onSelect={selectCliTask} />;
+                  }
                   const run = runByKey.get(item.run);
                   return run ? <LeaseBar key={item.id} item={item} run={run}
                     rows={rows} config={config} nodes={nodes} clockState={clockState} plotWidth={plotWidth}

@@ -276,3 +276,119 @@ test("clicking a CLI task occupancy bar on #/pools expands rich CLI task details
   await expect(page.locator("#timeline-detail")).toHaveCount(0);
   await expect(page.locator("body")).not.toContainText("torchrun --nnodes=2 train.py");
 });
+
+test("running CLI task without host NPU occupancy still renders as a LEASED bar on #/pools and opens CLI detail", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await loginAsSuper(page);
+  const nowSec = Math.floor(Date.parse("2026-11-24T08:00:00Z") / 1000);
+  const cliTaskId = "20261124-074500-z00894965-ccb4";
+  const cliTask = {
+    task_id: cliTaskId,
+    version_id: "ver-ccb4-probe",
+    user_id: "z00894965",
+    task_name: "bf-probe",
+    pool: "blue_pool",
+    worker: "blue",
+    status: "running",
+    nnodes: 1,
+    ngpus_per_node: 2,
+    timeout_minute: 4,
+    image_ref: "10.200.0.209:5000/test/torchtitan@sha256:" + "b".repeat(64),
+    image_digest: "sha256:" + "b".repeat(64),
+    gitea_repo: "z00894965/bf-probe-repo",
+    git_ref: `refs/runs/${cliTaskId}`,
+    git_commit: "187549b57fa81234567890abcdef1234567890ab",
+    allocated_nodes: ["192.0.2.1:22"],
+    exit_codes: {},
+    result_dir: null,
+    assets_group: null,
+    stage_timings: { submit_ms: 49 },
+    commands: { "0": "sleep 180" },
+    env: {},
+    queue_priority: 1,
+    queue_pos: null,
+    can_move_up: false,
+    cancel_requested: false,
+    can_start: false,
+    created_at: nowSec - 900,
+    updated_at: nowSec - 120,
+    started_at: nowSec - 600,
+    finished_at: null,
+  };
+
+  await page.route("**/api/v1/admin/timeline*", async (route) => {
+    const response = await route.fetch();
+    const payload = await response.json();
+    const pool = payload.workers.find((w) => w.worker_id === "blue")?.pools.find((p) => p.pool_name === "blue_pool");
+    const targetNode = pool?.nodes.find((n) => n.host_id === "192.0.2.1:22");
+    const targetGroup = targetNode?.device_groups?.find((g) => g.devices.join(",") === "8,9");
+    if (targetNode && targetGroup) {
+      targetGroup.state = "LEASED";
+      // Also attach a matching single-occupant occupancy block to verify it is deduplicated behind the CLI lease bar.
+      targetGroup.occupancy_blocks = [{
+        started_at: cliTask.started_at + 10,
+        last_busy_at: nowSec - 10,
+        ended_at: null,
+        close_reason: null,
+        occupants: [{ username: "z00894965", container_name: `la-${cliTaskId}-n0`, cards: [8, 9] }],
+      }];
+      targetGroup.solid_blocks = [{
+        task_uid: `cli:${cliTaskId}`,
+        start_at: cliTask.started_at,
+        total_cards: 2,
+        is_primary_row: true,
+        group_count: 1,
+      }];
+      payload.cli_tasks = [{
+        task_id: cliTaskId,
+        task_name: cliTask.task_name,
+        user_id: cliTask.user_id,
+        gitea_repo: cliTask.gitea_repo,
+        worker_id: "blue",
+        pool: "blue_pool",
+        status: "running",
+        nnodes: 1,
+        ngpus_per_node: 2,
+        timeout_minute: 4,
+        started_at: cliTask.started_at,
+        finished_at: null,
+        allocation: [{
+          node_ref: targetNode.node_ref,
+          display_host_id: targetNode.display_host_id,
+          host_id: targetNode.host_id,
+          devices: targetGroup.devices,
+        }],
+      }];
+    }
+    await route.fulfill({ response, json: payload });
+  });
+  await page.route("**/api/v1/tasks?*", (route) => route.fulfill({ json: { tasks: [cliTask], now: nowSec } }));
+  await page.route(`**/api/v1/tasks/${cliTaskId}`, (route) => route.fulfill({ json: cliTask }));
+
+  await page.goto("/#/pools");
+  const targetLeaf = page.locator(".tree-leaf").filter({ hasText: "192.0.2.1:22 设备组 8–9" });
+  await expect(targetLeaf.locator(".occupancy-leased")).toBeVisible();
+
+  const cliLease = page.getByRole("button", { name: new RegExp(`CLI · bf-probe \\(${cliTaskId}\\) · 运行中`) });
+  await expect(cliLease).toHaveCount(1);
+  await expect(cliLease).toHaveClass(/lease-cli/);
+  await expect(cliLease).toBeVisible();
+  // Matching single-occupant occupancy bar must not render a duplicate button underneath the CLI lease bar.
+  await expect(page.locator(".occupancy-history").filter({ hasText: `la-${cliTaskId}-n0` })).toHaveCount(0);
+
+  // Zoom in until the 10-minute bar exits compact mode and verify visible CLI label text.
+  const zoomIn = page.getByRole("button", { name: "W 放大" });
+  for (let i = 0; i < 4; i += 1) await zoomIn.click();
+  await expect(cliLease).toContainText("CLI");
+  await expect(cliLease).toContainText("bf-probe");
+  await expect(cliLease).toContainText("z00894965/bf-probe-repo");
+  await cliLease.click();
+  await expect(page.locator('[aria-pressed="true"]')).toHaveCount(1);
+
+  const detail = page.locator("#timeline-detail");
+  await expect(detail.getByRole("heading", { name: "bf-probe" })).toBeVisible();
+  await expect(detail).toContainText(cliTaskId);
+  await expect(detail).toContainText("z00894965/bf-probe-repo");
+  await expect(detail).toContainText("192.0.2.1:22");
+  await expect(detail).toContainText("sleep 180");
+});
