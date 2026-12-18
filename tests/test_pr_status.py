@@ -196,12 +196,14 @@ class PrFeedbackEndToEndST(unittest.TestCase):
     def _run_resolve_script(
         self,
         *,
-        comment_body: str = "/pr-test",
+        profile: str = "full",
+        comment_id: str = "987654",
         comment_author: str = "depeng1994",
         pr_author: str = "depeng1994",
         head_repo: str = "depeng1994/lite-actions",
         approved: bool = True,
         fail_reaction: bool = False,
+        collaborator_perm: str = "none",
     ):
         wf_path = (
             Path(__file__).resolve().parents[1]
@@ -243,6 +245,8 @@ class PrFeedbackEndToEndST(unittest.TestCase):
                 "if '/reviews' in joined:\n"
                 f"    print(json.dumps([[{{'approved': {approved!r}}}]]))\n"
                 "    sys.exit(0)\n"
+                "if '/collaborators/' in joined:\n"
+                f"    print({collaborator_perm!r}); sys.exit(0)\n"
                 "if '/pulls/' in joined:\n"
                 f"    print({json.dumps(pr_json)!r}); sys.exit(0)\n"
                 "sys.exit(0)\n",
@@ -275,17 +279,13 @@ class PrFeedbackEndToEndST(unittest.TestCase):
                 "GITHUB_REPOSITORY": self.REPO,
                 "GITHUB_RUN_ID": "12345",
                 "GITHUB_OUTPUT": str(gh_output),
-                "EVENT_NAME": "issue_comment",
-                "INPUT_PR_NUMBER": "",
+                "INPUT_PR_NUMBER": "63",
                 "INPUT_GITCODE_REPO": "",
                 "INPUT_GITCODE_REF": "",
-                "INPUT_PROFILE": "",
-                "ISSUE_PR_NUMBER": "63",
-                "COMMENT_ID": "987654",
-                "COMMENT_BODY": comment_body,
-                "COMMENT_AUTHOR": comment_author,
-                "REVIEW_PR_NUMBER": "",
-                "REVIEW_AUTHOR": "",
+                "INPUT_PROFILE": profile,
+                "COMMENT_ID": comment_id,
+                "INPUT_TRIGGER_ACTOR": comment_author,
+                "GITHUB_ACTOR": "depeng1994",
                 "PR_MAINTAINERS": "depeng1994",
             }
             proc = subprocess.run(
@@ -304,7 +304,7 @@ class PrFeedbackEndToEndST(unittest.TestCase):
 
     def test_st_pr_test_comment_gives_immediate_feedback_on_accept_and_reject(self):
         # 正常触发：贴 rocket，不额外刷拒绝评论
-        proc, calls = self._run_resolve_script(comment_body="/pr-test")
+        proc, calls = self._run_resolve_script(profile="full")
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         self.assertTrue(
             any("/reactions" in " ".join(c) and "content=rocket" in c for c in calls)
@@ -312,9 +312,7 @@ class PrFeedbackEndToEndST(unittest.TestCase):
         self.assertFalse(any("/issues/63/comments" in " ".join(c) for c in calls))
 
         # Reaction API 失败时降级放行，不阻断测试启动
-        proc_degraded, _ = self._run_resolve_script(
-            comment_body="/pr-test", fail_reaction=True
-        )
+        proc_degraded, _ = self._run_resolve_script(profile="full", fail_reaction=True)
         self.assertEqual(proc_degraded.returncode, 0, proc_degraded.stderr)
 
         # 未 Approve 的外部 Fork PR 被拒时：贴 confused 并回帖说明原因
@@ -338,6 +336,50 @@ class PrFeedbackEndToEndST(unittest.TestCase):
                 for c in calls_rej
             )
         )
+
+        # Webhook 派发下 GITHUB_ACTOR 是维护者，但评论者是非协作者路人：必须拒绝，不得继承维护者身份
+        proc_stranger, calls_stranger = self._run_resolve_script(
+            pr_author="depeng1994",
+            comment_author="random_stranger",
+            collaborator_perm="read",
+        )
+        self.assertNotEqual(proc_stranger.returncode, 0)
+        self.assertTrue(
+            any(
+                "/reactions" in " ".join(c) and "content=confused" in c
+                for c in calls_stranger
+            )
+        )
+        self.assertTrue(
+            any(
+                "/issues/63/comments" in " ".join(c)
+                and any("Only PR author" in a for a in c)
+                for c in calls_stranger
+            )
+        )
+
+        # 评论触发（COMMENT_ID 非空）却缺失 trigger_actor：必须直接拒绝，严禁静默回退到维护者 GITHUB_ACTOR
+        proc_empty_actor, calls_empty_actor = self._run_resolve_script(
+            pr_author="depeng1994",
+            comment_author="",
+        )
+        self.assertNotEqual(proc_empty_actor.returncode, 0)
+        self.assertTrue(
+            any(
+                "/reactions" in " ".join(c) and "content=confused" in c
+                for c in calls_empty_actor
+            )
+        )
+
+        # 手动 workflow_dispatch（无 COMMENT_ID）：放行且不调用评论 reaction API
+        proc_manual, calls_manual = self._run_resolve_script(
+            comment_id="",
+            comment_author="",
+        )
+        self.assertEqual(
+            proc_manual.returncode, 0, proc_manual.stderr + proc_manual.stdout
+        )
+        self.assertFalse(any("/reactions" in " ".join(c) for c in calls_manual))
 
     # =========================================================================
     # ST-3：拦截仅贴 reaction 导致用户难以找到 Actions 进度页的故障模式：

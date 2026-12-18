@@ -17,6 +17,7 @@ export interface Env {
   GITHUB_APP_PRIVATE_KEY?: string;
   GITHUB_APP_INSTALLATION_ID?: string;
   GITHUB_GATE_TOKEN?: string;
+  GITHUB_WEBHOOK_SECRET?: string;
   GATE_COORD_KEY_HASH?: string;
   GITCODE_GATE_TOKEN?: string;
   GATE_TRUSTED_OWNERS?: string;
@@ -59,28 +60,39 @@ export class HttpError extends Error {
   }
 }
 
+export async function readBodyBytes(request: Request, maxBytes: number): Promise<Uint8Array> {
+  const reader = request.body?.getReader();
+  if (!reader) return new Uint8Array(0);
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  while (true) {
+    const {value, done} = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel();
+      throw new HttpError(413, "BODY_TOO_LARGE");
+    }
+    chunks.push(value);
+  }
+  const combined = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
+}
+
 export async function body(context: Context, maxBytes?: number): Promise<Record<string, unknown>> {
   const limit = maxBytes ?? (context.workerId ? 1999 : context.hostAuthorized ? 16 * 1024 : 128 * 1024);
-  const reader = context.request.body?.getReader();
-  if (!reader) throw new HttpError(400, "INVALID_JSON");
-  const decoder = new TextDecoder("utf-8", {fatal: true, ignoreBOM: false});
-  let size = 0;
-  let text = "";
+  if (!context.request.body) throw new HttpError(400, "INVALID_JSON");
+  const raw = await readBodyBytes(context.request, limit);
   try {
-    while (true) {
-      const {value, done} = await reader.read();
-      if (done) break;
-      size += value.length;
-      if (size > limit) {
-        await reader.cancel();
-        throw new HttpError(413, "BODY_TOO_LARGE");
-      }
-      text += decoder.decode(value, {stream: true});
-    }
-    const result = JSON.parse(text + decoder.decode());
+    const result = JSON.parse(new TextDecoder("utf-8", {fatal: true, ignoreBOM: false}).decode(raw));
     if (result && typeof result === "object" && !Array.isArray(result)) return result;
-  } catch (error) {
-    if (error instanceof HttpError) throw error;
+  } catch {
+    // Fall through to unified INVALID_JSON error.
   }
   throw new HttpError(400, "INVALID_JSON");
 }

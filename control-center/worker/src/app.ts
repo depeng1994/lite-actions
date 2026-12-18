@@ -10,6 +10,7 @@ import {hostRoutes} from "./routes/host";
 import {prGateRoutes} from "./routes/prGate";
 import {taskRoutes} from "./routes/tasks";
 import {userRoutes} from "./routes/users";
+import {webhookRoutes} from "./routes/webhooks";
 import {workerRoutes} from "./routes/worker";
 import {trackCancellations} from "./services/cancellations";
 import {reconcilePrGateIntents} from "./services/prGate";
@@ -29,6 +30,7 @@ workerRoutes(router);
 hostRoutes(router);
 prGateRoutes(router);
 taskRoutes(router);
+webhookRoutes(router);
 
 const publicCache = new PublicCache();
 const publicHeaders = {"Cache-Control": "public, max-age=10", "Content-Type": "application/json"};
@@ -94,6 +96,7 @@ export async function handleRequest(request: Request, env: Env, options: HandleO
     return env.ASSETS.fetch(new Request(indexUrl, request));
   }
   const isPublic = url.pathname.startsWith("/api/v1/public/");
+  const isWebhook = url.pathname.startsWith("/api/v1/webhooks/");
   const key = url.href;
   const now = options.now ?? Math.floor(Date.now() / 1000);
   const context: Context = {
@@ -113,7 +116,7 @@ export async function handleRequest(request: Request, env: Env, options: HandleO
       const cached = publicCache.get(key);
       if (cached !== undefined) return new Response(cached, {headers: publicHeaders});
     }
-    const mutating = !isPublic && ["POST", "DELETE", "PATCH", "PUT"].includes(request.method);
+    const mutating = !isPublic && !isWebhook && ["POST", "DELETE", "PATCH", "PUT"].includes(request.method);
     if (mutating) await requireWriteQuota(context);
     const response = await router.dispatch(context);
     const schedule = options.scheduleBackground;
