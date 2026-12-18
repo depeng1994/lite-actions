@@ -107,7 +107,18 @@ jobs:
           gitcode_ref="${INPUT_GITCODE_REF:-master}"
           pr_number="$INPUT_PR_NUMBER"
           profile="${INPUT_PROFILE:-full}"
-          trigger_actor="${INPUT_TRIGGER_ACTOR:-${GITHUB_ACTOR:-}}"
+          if [ -n "${COMMENT_ID:-}" ]; then
+            if ! printf '%s' "$COMMENT_ID" | grep -Eq '^[0-9]+$'; then
+              echo "::error::Invalid comment_id: $COMMENT_ID"
+              exit 1
+            fi
+            if [ -z "${INPUT_TRIGGER_ACTOR:-}" ]; then
+              reject_request "trigger_actor is required when triggered by a PR comment"
+            fi
+            trigger_actor="$INPUT_TRIGGER_ACTOR"
+          else
+            trigger_actor="${GITHUB_ACTOR:-}"
+          fi
           if [ -z "$pr_number" ]; then
             reject_request "PR number is required"
           fi
@@ -125,7 +136,7 @@ jobs:
           # The request plan must use the SHA recorded on the GitHub workflow
           # run. The lifecycle carries the PR head separately and the Worker
           # uses it when preparing the sandboxed Test Worker checkout.
-          if [ -n "${COMMENT_ID:-}" ] && [ -n "${trigger_actor:-}" ]; then
+          if [ -n "${COMMENT_ID:-}" ]; then
             comment_lc=$(printf '%s' "$trigger_actor" | tr '[:upper:]' '[:lower:]')
             author_lc=$(printf '%s' "$pr_author" | tr '[:upper:]' '[:lower:]')
             if [ "$comment_lc" != "$author_lc" ] && ! printf ',%s,' "$PR_MAINTAINERS" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]' | grep -qF ",$comment_lc,"; then
