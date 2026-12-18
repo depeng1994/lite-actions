@@ -511,7 +511,9 @@ class BackfillSchedulingST(unittest.TestCase):
                 t_rec["run"]["_ci_source"] = {"source_sha": "a" * 40}
                 router.state.update(t_keys[0], run=t_rec["run"])
                 with router._prep_lock:
-                    router._prep_results[t_keys[0]]["checked_at"] = 0.0
+                    router._prep_results[t_keys[0]]["checked_at"] = (
+                        time.monotonic() - 120.0
+                    )
                 with patch.object(
                     router,
                     "_refresh_freshness",

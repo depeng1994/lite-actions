@@ -25,7 +25,12 @@ from ci_core.github import GitHubClient, MultiRepoGitHubClient, authorization
 from ci_core.permissions import PRIVATE_DIR_MODE, WORKER_UMASK
 from ci_core.resources import single_agent
 from ci_core.router import Router
-from ci_core.worker_activity import activity_lock, try_lock
+from ci_core.worker_activity import (
+    activity_lock,
+    try_lock,
+    upgrade_lock,
+    upgrade_requested,
+)
 
 ROOT = Path(__file__).resolve().parent
 
@@ -128,7 +133,12 @@ def main():
         if ready_file and not is_test
         else nullcontext()
     )
-    with single_agent(lock_path), work_lock as activity:
+    upg_lock = (
+        upgrade_lock(Path(ready_file), create=True)
+        if ready_file and not is_test
+        else nullcontext()
+    )
+    with single_agent(lock_path), work_lock as activity, upg_lock as upgrade_signal:
         wake = threading.Event()
         if broker_client is not None:
             router = Router(
@@ -244,20 +254,59 @@ def main():
         poll_fut = None
         flush_fut = None
         next_poll = 0
+        drain_logged = False
+
+        def _pump_with_activity_guard():
+            nonlocal drain_logged
+            if activity is not None and not router.has_active_work():
+                if upgrade_requested(upgrade_signal):
+                    if not drain_logged:
+                        logging.info(
+                            "upgrade requested; freezing new task admissions until active work completes"
+                        )
+                        drain_logged = True
+                    router.admit_new = False
+                    return
+                if not try_lock(activity):
+                    return
+            draining = upgrade_requested(upgrade_signal)
+            if draining and not drain_logged:
+                logging.info(
+                    "upgrade requested; freezing new task admissions until active work completes"
+                )
+                drain_logged = True
+            elif not draining and drain_logged:
+                logging.info("upgrade request cleared; resuming task admissions")
+                drain_logged = False
+            router.admit_new = not draining
+            try:
+                router.pump()
+            finally:
+                if activity is not None and not router.has_active_work():
+                    try:
+                        if draining and router.has_pending_reports():
+                            router.flush()
+                    finally:
+                        fcntl.flock(activity.fileno(), fcntl.LOCK_UN)
+
         try:
             while True:
-                if activity is not None and not try_lock(activity):
-                    wake.wait(1)
-                    wake.clear()
-                    continue
                 wake.clear()
                 tick_succeeded = False
                 retry_delay = None
                 try:
                     if a.once:
-                        router.tick()
-                        router.control_healthy = True
-                        tick_succeeded = True
+                        if activity is None or try_lock(activity):
+                            try:
+                                router.tick()
+                                router.control_healthy = True
+                                tick_succeeded = True
+                            finally:
+                                if (
+                                    activity is not None
+                                    and not router.has_active_work()
+                                ):
+                                    fcntl.flock(activity.fileno(), fcntl.LOCK_UN)
                     else:
                         if poll_fut is not None and poll_fut.done():
                             try:
@@ -277,7 +326,7 @@ def main():
                             flush_fut = None
                         if control:
                             router.consume_control()
-                        router.pump()
+                        _pump_with_activity_guard()
                         now = time.monotonic()
                         if now >= next_poll and poll_fut is None and flush_fut is None:
                             next_poll = now + poll_seconds
@@ -297,7 +346,7 @@ def main():
                                 tick_succeeded = True
                                 if control:
                                     router.consume_control()
-                                router.pump()
+                                _pump_with_activity_guard()
                         if (
                             poll_fut is None
                             and flush_fut is None
@@ -336,13 +385,6 @@ def main():
                         )
                     except Exception:
                         logging.exception("worker readiness publication failed")
-                bg_busy = poll_fut is not None or flush_fut is not None
-                if (
-                    activity is not None
-                    and not router.has_active_work()
-                    and not bg_busy
-                ):
-                    fcntl.flock(activity.fileno(), fcntl.LOCK_UN)
                 if a.once:
                     break
                 bg_running = (poll_fut is not None and not poll_fut.done()) or (
@@ -355,6 +397,10 @@ def main():
                 )
                 if retry_delay is not None:
                     wait_seconds = min(wait_seconds, retry_delay)
+                if upgrade_requested(upgrade_signal):
+                    wait_seconds = min(
+                        wait_seconds, 0.25 if not router.has_active_work() else 1.0
+                    )
                 wake.wait(wait_seconds)
         except KeyboardInterrupt:
             pass

@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -44,7 +44,7 @@ from auto_update.version_switch import (
     wait_ready,
 )
 from ci_core.permissions import PRIVATE_DIR_MODE, PRIVATE_FILE_MODE
-from ci_core.worker_activity import activity_lock, try_lock
+from ci_core.worker_activity import activity_lock, request_upgrade, wait_for_lock
 
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _TERMINAL = {
@@ -71,6 +71,7 @@ class Settings:
     log_file: Path
     lock_file: Path
     ready_timeout: int
+    drain_timeout: int = 0
     control_center_unit: str = ""
     control_center_health_url: str = DEFAULT_CC_HEALTH_URL
     control_center_ready_timeout: int = 30
@@ -79,6 +80,11 @@ class Settings:
     def from_env(cls) -> "Settings":
         e = os.environ
         root = Path(e.get("LITE_ACTIONS_UPDATE_ROOT", "/opt/lite-actions"))
+        raw_drain = e.get("LITE_ACTIONS_UPDATE_DRAIN_TIMEOUT", "").strip()
+        try:
+            drain_timeout = int(raw_drain) if raw_drain else 900
+        except ValueError as exc:
+            raise UpdateError("invalid_drain_timeout") from exc
         data = cls(
             root=root,
             source=e.get(
@@ -111,6 +117,7 @@ class Settings:
                 )
             ),
             ready_timeout=int(e.get("LITE_ACTIONS_UPDATE_READY_TIMEOUT", "120")),
+            drain_timeout=drain_timeout,
             control_center_unit=e.get(
                 "LITE_ACTIONS_UPDATE_CONTROL_CENTER_UNIT", ""
             ).strip(),
@@ -136,6 +143,8 @@ class Settings:
             raise UpdateError("invalid_install_root")
         if data.ready_timeout < 1 or data.ready_timeout > 600:
             raise UpdateError("invalid_ready_timeout")
+        if data.drain_timeout < 0 or data.drain_timeout > 1200:
+            raise UpdateError("invalid_drain_timeout")
         validate_unit(data.unit)
         validate_source(data.source, data.ref)
         if data.control_center_unit:
@@ -386,13 +395,22 @@ def _run(settings: Settings) -> int:
         if settings.control_center_unit and not has_built_control_center(target_path):
             build_control_center(target_path)
         _transition(settings, txn, "PREPARED")
-        with activity_lock(settings.ready_file) as activity:
-            if activity is not None and not try_lock(activity):
-                _transition(settings, txn, "DEFERRED_BUSY")
-                _audit(
-                    settings, "DEFERRED_BUSY", old_sha=old_sha, target_sha=target_sha
-                )
-                return 0
+        with ExitStack() as stack:
+            activity = stack.enter_context(activity_lock(settings.ready_file))
+            if activity is not None:
+                stack.enter_context(request_upgrade(settings.ready_file))
+                start_drain = time.monotonic()
+                if not wait_for_lock(activity, timeout=settings.drain_timeout):
+                    _transition(settings, txn, "DEFERRED_BUSY")
+                    _audit(
+                        settings,
+                        "DEFERRED_BUSY",
+                        old_sha=old_sha,
+                        target_sha=target_sha,
+                        drain_wait_ms=int((time.monotonic() - start_drain) * 1000),
+                    )
+                    return 0
+                times["drain_wait_ms"] = int((time.monotonic() - start_drain) * 1000)
             _transition(settings, txn, "STOPPING")
             stop_started = True
             start_stop = time.monotonic()

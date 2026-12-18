@@ -418,6 +418,7 @@ class Router:
         self._prewarm_done = {}
         self._image_resolver = OffCardImageResolver()
         self.unavailable_runs = set()
+        self.admit_new = True
         clear = [
             key for key, record in active_at_start.items() if record.get("quarantined")
         ]
@@ -2513,6 +2514,15 @@ class Router:
         self._reap_post_tasks()
         self._apply_pending_cancels()
         records = self.state.read_active()
+        queued = ordered_queued(records)
+        if not getattr(self, "admit_new", True):
+            if getattr(self, "_coordinator_active", False) is True:
+                self.coordinator.clear_production_waiters_for_owner(self.worker)
+            queued = [
+                (k, r) for k, r in queued if r["item"]["kind"] == "test_worker_cleanup"
+            ]
+            if not queued:
+                return
         blocked_pools = set()
         # Before launch, a leased Smoke can still return to the head of its pool.
         for key in self.active:
@@ -2526,7 +2536,6 @@ class Router:
                 and not self.preflight[key].is_set()
             ):
                 blocked_pools.add((item["target_pool"], True))
-        queued = ordered_queued(records)
         active_or_queued = {
             k
             for k, r in records.items()
