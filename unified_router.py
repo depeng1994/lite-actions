@@ -283,9 +283,11 @@ def main():
                 router.pump()
             finally:
                 if activity is not None and not router.has_active_work():
-                    if draining and router.has_pending_reports():
-                        router.flush()
-                    fcntl.flock(activity.fileno(), fcntl.LOCK_UN)
+                    try:
+                        if draining and router.has_pending_reports():
+                            router.flush()
+                    finally:
+                        fcntl.flock(activity.fileno(), fcntl.LOCK_UN)
 
         try:
             while True:
