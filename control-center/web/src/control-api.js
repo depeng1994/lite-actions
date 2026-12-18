@@ -309,15 +309,7 @@ function runFromWorkflow(row, nodesByRef, projectionIndex, archived = false) {
 function cliTaskToCase(task, nodesByRef) {
   const allocations = task.allocation || [];
   const first = allocations[0];
-  const displayAllocHost = first ? (first.host_id || first.display_host_id || "未知节点") : null;
-  const node = first ? nodesByRef.get(first.node_ref) || {
-    id: first.node_ref || displayAllocHost,
-    displayHost: displayAllocHost,
-    hostId: first.host_id || null,
-    worker: workerLabel(task.worker_id),
-    pool: task.pool,
-    cards: first.devices?.length || task.ngpus_per_node,
-  } : null;
+  const nodeId = first ? (nodesByRef.get(first.node_ref)?.id || first.node_ref || first.host_id || first.display_host_id || null) : null;
   const finished = task.finished_at != null && !IN_FLIGHT_CLI_STATUSES.has(task.status);
   return {
     id: `cli:${task.task_id}`,
@@ -331,15 +323,12 @@ function cliTaskToCase(task, nodesByRef) {
     pool: task.pool,
     cards: cliMaxCards(task),
     timeoutMinute: task.timeout_minute ?? null,
-    node: node?.id || null,
+    node: nodeId,
     allocations,
     timelineStarted: task.started_at == null ? null : task.started_at / 60,
     timelineFinished: finished ? task.finished_at / 60 : null,
     start: task.started_at == null ? null : task.started_at * 1000,
     end: finished ? task.finished_at * 1000 : null,
-    elapsed: null,
-    estimate: null,
-    samples: 0,
   };
 }
 

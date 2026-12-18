@@ -136,7 +136,7 @@ function ResourceLabel({ row, folded, changeFold, config, selectScope, showResou
   </div>;
 }
 
-function OccupancyHistory({ row, clockState, cliTaskById, selectedCliTaskId, onSelectCliTask, showResource }) {
+function OccupancyHistory({ row, clockState, cliTaskById, cliLeaseIds, selectedCliTaskId, onSelectCliTask, showResource }) {
   const { now, timelineStart, timelineEnd } = clockState;
   const width = timelineEnd - timelineStart;
   return (row.node?.occupancyBlocks?.[row.group] || []).map((block) => {
@@ -147,6 +147,7 @@ function OccupancyHistory({ row, clockState, cliTaskById, selectedCliTaskId, onS
     const summary = formatOccupantSummary(block.occupants);
     const detailText = formatOccupantsTooltip(block.occupants);
     const cliTaskId = extractCliTaskIdFromOccupants(block.occupants);
+    if (block.occupants?.length === 1 && cliTaskId && cliLeaseIds?.has(cliTaskId)) return null;
     const cliTask = cliTaskId ? cliTaskById?.get(cliTaskId) : null;
     const selected = Boolean(cliTaskId && selectedCliTaskId === cliTaskId);
     const lastBusy = timelineLabel(block.last_busy_at / 60, true);
@@ -199,7 +200,8 @@ const LeaseBar = memo(function LeaseBar({ item, run, rows, config, nodes, clockS
     : actual && item.estimate && item.timelineStarted != null && item.timelineStarted + item.estimate > liveNow
       ? item.timelineStarted + item.estimate
       : null;
-  const finish = ended ? item.timelineFinished : projectedEnd ?? liveNow;
+  const clampedActualEnd = actual && start <= liveNow + 1 ? Math.max(liveNow, start) : liveNow;
+  const finish = ended ? item.timelineFinished : projectedEnd ?? clampedActualEnd;
   const visibleStart = Math.max(start, timelineStart);
   let total = Math.min(finish, timelineEnd) - visibleStart;
   if (total <= 0) {
@@ -234,7 +236,7 @@ const LeaseBar = memo(function LeaseBar({ item, run, rows, config, nodes, clockS
     aria-label={ariaLabel} title={`${ariaLabel}\n${startLabel} → ${finishLabel}`}
     data-midpoint={visibleStart + total / 2}
     aria-pressed={selected} aria-controls={selected ? "timeline-detail" : undefined}
-    onClick={() => onSelect(item.id, targetFor(row.node, row.group))} style={{ ...style, top: row.top + 6, height: row.height - 12 }}>
+    onClick={() => onSelect(item.isCli ? item.cliTaskId : item.id, targetFor(row.node, row.group))} style={{ ...style, top: row.top + 6, height: row.height - 12 }}>
     {!queued && <span className="lease-actual" />}
     {projectedEnd && <span className="lease-planned" />}
     {!compact && (item.isCli
@@ -406,6 +408,10 @@ export function PoolsView({ nodes, cases, timelineCases, cliTasks = [], config, 
   const chartCases = timelineCases || cases;
   const runByKey = useMemo(() => new Map([...timelineRuns].reverse().map((run) => [workflowKey(run), run])), [chartCases]);
   const cliTaskById = useMemo(() => new Map((cliTasks || []).map((task) => [task.task_id, task])), [cliTasks]);
+  const cliLeaseIds = useMemo(
+    () => new Set(chartCases.filter((item) => item.isCli && item.cliTaskId).map((item) => item.cliTaskId)),
+    [chartCases],
+  );
   const selectedItem = selected?.caseId && chartCases.find((item) => item.id === selected.caseId);
   const selectedRun = selectedItem && runByKey.get(selectedItem.run);
   const selectedNode = selected?.target
@@ -416,8 +422,7 @@ export function PoolsView({ nodes, cases, timelineCases, cliTasks = [], config, 
     : null;
   const closeDetail = () => setSelected(null);
   const selectCase = useCallback((caseId) => setSelected({ caseId }), []);
-  const selectCliTask = useCallback((cliTaskId, target, blockStart) => setSelected({ cliTaskId, target, blockStart }), []);
-  const selectCliLease = useCallback((id, target) => setSelected({ cliTaskId: id.slice(4), target, blockStart: null }), []);
+  const selectCliTask = useCallback((cliTaskId, target, blockStart = null) => setSelected({ cliTaskId, target, blockStart }), []);
   const showResource = (target, blockStart) => setSelected({ target, blockStart });
   const detail = selectedRun ? renderTimelineDetail(selectedItem, selectedRun, closeDetail)
     : selected?.cliTaskId && selectedNode && renderCliTaskDetail
@@ -651,7 +656,7 @@ export function PoolsView({ nodes, cases, timelineCases, cliTasks = [], config, 
               <div className="chart-coordinates">
                 {ticks.map((minute) => <i key={minute} className="grid-line" style={{ left: marker(minute) }} />)}
                 {rows.map((row) => <OccupancyHistory key={row.key} row={row} clockState={clockState}
-                  cliTaskById={cliTaskById} selectedCliTaskId={selected?.cliTaskId}
+                  cliTaskById={cliTaskById} cliLeaseIds={cliLeaseIds} selectedCliTaskId={selected?.cliTaskId}
                   onSelectCliTask={selectCliTask} showResource={showResource} />)}
                 {rows.filter((row) => row.occupancy && row.occupancy !== "leased").map((row) => (
                   <button key={row.key} type="button" className={`occupancy-marker occupancy-${row.occupancy}`}
@@ -664,7 +669,7 @@ export function PoolsView({ nodes, cases, timelineCases, cliTasks = [], config, 
                     return <LeaseBar key={item.id} item={item}
                       rows={rows} config={config} nodes={nodes} clockState={clockState} plotWidth={plotWidth}
                       selected={selected?.cliTaskId === item.cliTaskId}
-                      onSelect={selectCliLease} />;
+                      onSelect={selectCliTask} />;
                   }
                   const run = runByKey.get(item.run);
                   return run ? <LeaseBar key={item.id} item={item} run={run}

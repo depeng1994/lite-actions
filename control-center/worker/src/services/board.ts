@@ -499,7 +499,7 @@ function shouldCoalesceOccupancy(prev: OccupancyBlock, next: OccupancyBlock): bo
 type CliTimelineRow = {
   task_id: string; task_name: string; user_id: string; gitea_repo: string; pool: string;
   status: CliTaskStatus; nnodes: number; ngpus_per_node: number; timeout_minute: number;
-  allocated_nodes_json: string; created_at: number; updated_at: number;
+  allocated_nodes_json: string; created_at: number;
   started_at: number | null; finished_at: number | null;
 };
 type CliLease = CliTimelineRow & {allocated_hosts: string[]};
@@ -562,7 +562,7 @@ export async function timeline(context: Context): Promise<Timeline> {
     db.prepare("SELECT * FROM queue_orders ORDER BY worker_id,pool_name,kind,queue_pos,task_uid"),
     db.prepare("SELECT worker_id,scope,pool_name,host_id,devices_json FROM cluster_drain_targets"),
     db.prepare(`SELECT task_id,task_name,user_id,gitea_repo,pool,status,nnodes,ngpus_per_node,timeout_minute,
-        allocated_nodes_json,created_at,updated_at,started_at,finished_at
+        allocated_nodes_json,created_at,started_at,finished_at
       FROM cli_tasks
       WHERE status IN ('staging','running','cancelling') AND allocated_nodes_json != '[]'
       ORDER BY COALESCE(started_at,created_at) ASC, task_id ASC`),
@@ -581,7 +581,7 @@ export async function timeline(context: Context): Promise<Timeline> {
       SELECT * FROM device_occupancy_intervals WHERE close_reason IS NULL AND ended_at IS NULL AND last_busy_at<?
       ) AS visible_intervals WHERE started_at<=? ORDER BY started_at`).bind(since, since, context.now));
     statements.push(db.prepare(`SELECT task_id,task_name,user_id,gitea_repo,pool,status,nnodes,ngpus_per_node,timeout_minute,
-        allocated_nodes_json,created_at,updated_at,started_at,finished_at
+        allocated_nodes_json,created_at,started_at,finished_at
       FROM cli_tasks
       WHERE status IN ('passed','failed','timed_out','cancelled')
         AND started_at IS NOT NULL AND finished_at IS NOT NULL
@@ -686,15 +686,29 @@ export async function timeline(context: Context): Promise<Timeline> {
           const claimedGroups = new Set<number>(
             groupMeta.flatMap((meta, index) => (meta.activeForGroup.length > 0 ? [index] : [])),
           );
+          const totalNodeCards = nodeGroups.reduce((sum, group) => sum + group.devices.length, 0);
           const evidenceForCli = (cli: CliLease, isActive: boolean) => groupMeta.flatMap((meta, index) => {
             const matchedLive = isActive && cliMatchesOccupants(cli.task_id, meta.liveOccupants);
             const matchedHistory = meta.occBlocks.some(block => cliMatchesOccupants(cli.task_id, block.occupants));
             return matchedLive || matchedHistory ? [index] : [];
           });
-          for (const cli of activeCliLeases) {
-            if (cli.pool !== pool_name || !cli.allocated_hosts.includes(node.host_id)) continue;
-            const indexes = resolveCliGroupIndexes(cli, nodeGroups, evidenceForCli(cli, true), claimedGroups, true);
-            for (const index of indexes) {
+          // Two-pass assignment for active CLI tasks: place deterministic (single-group, full-node,
+          // or evidence-backed) leases first so unattributed fallback leases never steal their groups.
+          const nodeActiveCli = activeCliLeases.filter(cli => cli.pool === pool_name && cli.allocated_hosts.includes(node.host_id));
+          const deferredActiveCli: CliLease[] = [];
+          for (const cli of nodeActiveCli) {
+            const evidence = evidenceForCli(cli, true);
+            if (nodeGroups.length === 1 || cli.ngpus_per_node >= totalNodeCards || evidence.length > 0) {
+              for (const index of resolveCliGroupIndexes(cli, nodeGroups, evidence, claimedGroups, true)) {
+                cliActiveByGroup[index].push(cli);
+                claimedGroups.add(index);
+              }
+            } else {
+              deferredActiveCli.push(cli);
+            }
+          }
+          for (const cli of deferredActiveCli) {
+            for (const index of resolveCliGroupIndexes(cli, nodeGroups, [], claimedGroups, true)) {
               cliActiveByGroup[index].push(cli);
               claimedGroups.add(index);
             }
@@ -735,7 +749,7 @@ export async function timeline(context: Context): Promise<Timeline> {
             related.push(display);
           }
           for (const cli of [...activeCliForGroup, ...historyCliForGroup]) {
-            const start_at = cli.started_at ?? cli.updated_at ?? cli.created_at;
+            const start_at = cli.started_at ?? cli.created_at;
             const uid = `cli:${cli.task_id}`;
             const related = blocks.get(uid) ?? [];
             blocks.set(uid, related);

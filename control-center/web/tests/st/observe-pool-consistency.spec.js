@@ -324,7 +324,14 @@ test("running CLI task without host NPU occupancy still renders as a LEASED bar 
     const targetGroup = targetNode?.device_groups?.find((g) => g.devices.join(",") === "8,9");
     if (targetNode && targetGroup) {
       targetGroup.state = "LEASED";
-      targetGroup.occupancy_blocks = [];
+      // Also attach a matching single-occupant occupancy block to verify it is deduplicated behind the CLI lease bar.
+      targetGroup.occupancy_blocks = [{
+        started_at: cliTask.started_at + 10,
+        last_busy_at: nowSec - 10,
+        ended_at: null,
+        close_reason: null,
+        occupants: [{ username: "z00894965", container_name: `la-${cliTaskId}-n0`, cards: [8, 9] }],
+      }];
       targetGroup.solid_blocks = [{
         task_uid: `cli:${cliTaskId}`,
         start_at: cliTask.started_at,
@@ -366,6 +373,8 @@ test("running CLI task without host NPU occupancy still renders as a LEASED bar 
   await expect(cliLease).toHaveCount(1);
   await expect(cliLease).toHaveClass(/lease-cli/);
   await expect(cliLease).toBeVisible();
+  // Matching single-occupant occupancy bar must not render a duplicate button underneath the CLI lease bar.
+  await expect(page.locator(".occupancy-history").filter({ hasText: `la-${cliTaskId}-n0` })).toHaveCount(0);
 
   // Zoom in until the 10-minute bar exits compact mode and verify visible CLI label text.
   const zoomIn = page.getByRole("button", { name: "W 放大" });
@@ -374,6 +383,7 @@ test("running CLI task without host NPU occupancy still renders as a LEASED bar 
   await expect(cliLease).toContainText("bf-probe");
   await expect(cliLease).toContainText("z00894965/bf-probe-repo");
   await cliLease.click();
+  await expect(page.locator('[aria-pressed="true"]')).toHaveCount(1);
 
   const detail = page.locator("#timeline-detail");
   await expect(detail.getByRole("heading", { name: "bf-probe" })).toBeVisible();

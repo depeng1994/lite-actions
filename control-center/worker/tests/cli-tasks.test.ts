@@ -534,7 +534,9 @@ test("timeline projects active and historical CLI tasks as LEASED solid blocks e
     now: BASE_NOW - 300,
   }, envConfig);
 
-  // 3. Two active 8P CLI tasks on a public 2-group host share distinct groups and mask host_id for public viewers.
+  // 3. Two active 8P CLI tasks on a public 2-group host: later-started t-pub-g1 has live evidence
+  // on group 0 (0-7), while earlier-started t-pub-g0 has no NPU evidence; two-pass assignment must
+  // place t-pub-g1 on 0-7 and t-pub-g0 on 8-15 without stacking.
   for (const [id, ts] of [["t-pub-g0", BASE_NOW + 100], ["t-pub-g1", BASE_NOW + 120]] as const) {
     await request("/tasks", {
       headers: hostHeaders("bob"),
@@ -549,6 +551,15 @@ test("timeline projects active and historical CLI tasks as LEASED solid blocks e
       now: ts + 5,
     }, envConfig);
   }
+  await db.prepare(`INSERT INTO device_group_states(
+      worker_id,pool_name,host_id,devices_json,occupancy_state,probe_at,quarantined,occupants_json,updated_at
+    ) VALUES('blue','a3_public_blue',?,'[0,1,2,3,4,5,6,7]','busy',?,0,?,?)`)
+    .bind(
+      multiHost,
+      BASE_NOW + 295,
+      JSON.stringify([{username: "bob", container_name: "la-t-pub-g1-n0", cards: [0, 1, 2, 3, 4, 5, 6, 7]}]),
+      BASE_NOW + 295,
+    ).run();
 
   const adminHist = await (await request("/admin/timeline?history_hours=72", {
     cookie: adminCookie, now: BASE_NOW + 300,
@@ -581,12 +592,12 @@ test("timeline projects active and historical CLI tasks as LEASED solid blocks e
   const histCli = adminHist.cli_tasks?.find(t => t.task_id === "t-cli-hist-2n");
   expect(histCli?.allocation).toHaveLength(2);
 
-  // Two active 8P CLI tasks on 2-group node occupy distinct groups 0-7 and 8-15.
+  // Two active 8P CLI tasks on 2-group node occupy distinct groups: evidence-backed t-pub-g1 takes 0-7, t-pub-g0 takes 8-15.
   const a3Pool = adminHist.workers.find(w => w.worker_id === "blue")?.pools.find(p => p.pool_name === "a3_public_blue");
   const a3Node = a3Pool?.nodes[0];
   expect(a3Node?.device_groups.map(g => g.state)).toEqual(["LEASED", "LEASED"]);
-  expect(adminHist.cli_tasks?.find(t => t.task_id === "t-pub-g0")?.allocation[0].devices).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
-  expect(adminHist.cli_tasks?.find(t => t.task_id === "t-pub-g1")?.allocation[0].devices).toEqual([8, 9, 10, 11, 12, 13, 14, 15]);
+  expect(adminHist.cli_tasks?.find(t => t.task_id === "t-pub-g1")?.allocation[0].devices).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+  expect(adminHist.cli_tasks?.find(t => t.task_id === "t-pub-g0")?.allocation[0].devices).toEqual([8, 9, 10, 11, 12, 13, 14, 15]);
 
   // history_hours=0 includes active CLI tasks only (no finished history CLI tasks).
   const adminLive = await (await request("/admin/timeline", {
