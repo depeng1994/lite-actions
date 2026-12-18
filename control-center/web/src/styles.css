@@ -218,6 +218,7 @@ code, .mono { font-family: var(--mono); font-size: .94em; letter-spacing: -.25px
 .lease-label { display: grid; gap: 1px; padding: 0 9px; overflow: hidden; line-height: 1.2; }
 .lease-label strong, .lease-label small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; letter-spacing: -.12px; }
 .lease-label strong { font-size: 13px; font-weight: 710; }
+.lease-cli-badge { display: inline-block; margin-inline-end: 4px; padding: 0 4px; border-radius: 3px; background: color-mix(in srgb, var(--bar-stroke) 22%, transparent); font-size: 11px; font-weight: 750; vertical-align: 1px; }
 .lease-author { font-weight: 560; }
 .lease-label small { font-size: 12px; }
 .lease-label .lease-meta { font-size: 11px; }

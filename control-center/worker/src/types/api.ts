@@ -125,6 +125,21 @@ export interface Overview {
   queued_count: number;
   page_refresh_sec: 30;
 }
+export interface TimelineCliTask {
+  task_id: string;
+  task_name: string;
+  user_id: string;
+  gitea_repo: string;
+  worker_id: WorkerId;
+  pool: string;
+  status: CliTaskStatus;
+  nnodes: number;
+  ngpus_per_node: number;
+  timeout_minute: number;
+  started_at: number;
+  finished_at: number | null;
+  allocation: Allocation[];
+}
 export interface Timeline {
   workers: (WorkerStatus & {
     pools: {
@@ -143,6 +158,7 @@ export interface Timeline {
   projections: Projection[];
   tasks_by_uid: Record<string, TaskSummary>;
   queued_by_pool: Record<string, TaskSummary[]>;
+  cli_tasks?: TimelineCliTask[];
   history_tasks?: TaskSummary[];
   history_task_uids?: string[];
   now: number;
