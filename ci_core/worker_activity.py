@@ -1,47 +1,46 @@
 """Coordinate Worker job admission with the local automatic updater."""
 
 import fcntl
+import os
+import stat
 import time
 from contextlib import contextmanager
 
-from ci_core.permissions import DIAGNOSTIC_DIR_MODE
+from ci_core.permissions import DIAGNOSTIC_DIR_MODE, PRIVATE_FILE_MODE
 
 
-def _open_lock_stream(path, *, create=False):
+@contextmanager
+def _named_lock(ready_file, suffix: str, *, create: bool = False):
+    path = ready_file.with_name(ready_file.name + suffix)
     if create:
         path.parent.mkdir(mode=DIAGNOSTIC_DIR_MODE, parents=True, exist_ok=True)
-    if path.is_symlink():
-        raise OSError("unsafe_lock_link")
-    return path.open("ab" if create else "rb")
-
-
-@contextmanager
-def activity_lock(ready_file, *, create=False):
-    path = ready_file.with_name(ready_file.name + ".activity.lock")
+    flags = (os.O_RDWR | os.O_CREAT if create else os.O_RDONLY) | os.O_NOFOLLOW
     try:
-        stream = _open_lock_stream(path, create=create)
-    except FileNotFoundError:
-        if create:
-            raise
-        # Releases predating the activity lock can still be upgraded.
-        yield None
-        return
-    with stream:
-        yield stream
-
-
-@contextmanager
-def upgrade_lock(ready_file, *, create=False):
-    path = ready_file.with_name(ready_file.name + ".upgrade.lock")
-    try:
-        stream = _open_lock_stream(path, create=create)
+        fd = os.open(path, flags, PRIVATE_FILE_MODE)
     except FileNotFoundError:
         if create:
             raise
         yield None
         return
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("invalid_lock_file")
+        if create:
+            os.fchmod(fd, PRIVATE_FILE_MODE)
+        stream = os.fdopen(fd, "ab" if create else "rb")
+    except BaseException:
+        os.close(fd)
+        raise
     with stream:
         yield stream
+
+
+def activity_lock(ready_file, *, create: bool = False):
+    return _named_lock(ready_file, ".activity.lock", create=create)
+
+
+def upgrade_lock(ready_file, *, create: bool = False):
+    return _named_lock(ready_file, ".upgrade.lock", create=create)
 
 
 @contextmanager
@@ -67,7 +66,7 @@ def upgrade_requested(stream) -> bool:
     return False
 
 
-def try_lock(stream):
+def try_lock(stream) -> bool:
     try:
         fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:

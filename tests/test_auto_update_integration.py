@@ -361,15 +361,16 @@ class IntegrationTests(unittest.TestCase):
     ):
         from dataclasses import replace
 
+        from ci_core.self_smoke import CPU_TITLE, SELF_WORKFLOW
+        from ci_core.self_smoke import prepare as prepare_self
+        from ci_core.worker_activity import upgrade_lock, upgrade_requested
+
         old, old_sha = checkout(root, "old")
         new, new_sha = checkout(root, "new")
         (root / "current").symlink_to(old)
         cfg = replace(settings(root), drain_timeout=drain_timeout)
         cfg.state_dir.mkdir(parents=True, exist_ok=True)
         worker_state_dir = root / "worker"
-
-        from ci_core.self_smoke import CPU_TITLE, SELF_WORKFLOW
-        from ci_core.self_smoke import prepare as prepare_self
 
         # Two queued cpu-only self-smoke runs on the 1-slot light executor:
         # 9001 starts running immediately while 9002 remains QUEUED in SQLite.
@@ -456,7 +457,7 @@ class IntegrationTests(unittest.TestCase):
             def wait(self, timeout=None):
                 if stop_requested.is_set():
                     raise KeyboardInterrupt
-                res = self._ev.wait(min(timeout, 0.05) if timeout is not None else 0.05)
+                res = self._ev.wait(timeout)
                 if stop_requested.is_set():
                     raise KeyboardInterrupt
                 return res
@@ -466,6 +467,7 @@ class IntegrationTests(unittest.TestCase):
             for ev in wake_ref:
                 ev.set()
             worker_thread.join(timeout=10)
+            self.assertFalse(worker_thread.is_alive(), "worker thread did not stop")
 
         start_mock = Mock()
 
@@ -516,11 +518,7 @@ class IntegrationTests(unittest.TestCase):
                 prepare_release=lambda *_: new,
                 stop_worker=fake_stop_worker,
                 start_worker=start_mock,
-                wait_ready=lambda *args, **kwargs: (
-                    2002,
-                    0.05,
-                    0.06,
-                ),
+                wait_ready=lambda *args, **kwargs: (2002, 0.05, 0.06),
             ),
         ):
             worker_thread = threading.Thread(target=run_worker, daemon=True)
@@ -535,20 +533,28 @@ class IntegrationTests(unittest.TestCase):
             updater_thread = threading.Thread(target=run_updater, daemon=True)
             updater_thread.start()
 
-            if release_during_drain:
-                from ci_core.worker_activity import upgrade_lock, upgrade_requested
+            deadline = time.monotonic() + 5.0
+            locked = False
+            while time.monotonic() < deadline:
+                with upgrade_lock(cfg.ready_file) as ulock:
+                    if upgrade_requested(ulock):
+                        locked = True
+                        break
+                time.sleep(0.02)
+            self.assertTrue(locked, "updater did not acquire upgrade.lock")
 
-                deadline = time.monotonic() + 5.0
-                while time.monotonic() < deadline:
-                    with upgrade_lock(cfg.ready_file) as ulock:
-                        if upgrade_requested(ulock):
-                            break
-                    time.sleep(0.05)
+            if release_during_drain:
                 allow_task1_finish.set()
                 updater_thread.join(timeout=10)
+                self.assertFalse(updater_thread.is_alive(), "updater thread hung")
                 worker_thread.join(timeout=10)
+                self.assertFalse(worker_thread.is_alive(), "worker thread hung")
             else:
+                # Let drain_timeout expire while task_1 is still running; verify
+                # task_2 stayed frozen during drain and resumes right after DEFERRED_BUSY.
                 updater_thread.join(timeout=10)
+                self.assertFalse(updater_thread.is_alive(), "updater thread hung")
+                self.assertFalse(task2_started_on_old.is_set())
                 allow_task1_finish.set()
                 self.assertTrue(
                     task2_started_on_old.wait(10),
@@ -561,6 +567,7 @@ class IntegrationTests(unittest.TestCase):
                 for ev in wake_ref:
                     ev.set()
                 worker_thread.join(timeout=10)
+                self.assertFalse(worker_thread.is_alive(), "worker thread hung")
 
         self.assertEqual(worker_exc, [])
         self.assertEqual(updater_rc, [0])
@@ -660,6 +667,318 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual((res["root"] / "current").resolve(), res["old"])
             self.assertEqual(res["executed_old"], [9001, 9002])
             self.assertEqual(res["posted"], [(9001, "PASS"), (9002, "PASS")])
+
+    def test_st_upgrade_succeeds_during_slow_idle_poll_without_deferred_busy(self):
+        from dataclasses import replace
+
+        from ci_core.self_smoke import CPU_TITLE, SELF_WORKFLOW
+        from ci_core.self_smoke import prepare as prepare_self
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            old, old_sha = checkout(root, "old")
+            new, new_sha = checkout(root, "new")
+            (root / "current").symlink_to(old)
+            cfg = replace(settings(root), drain_timeout=0)
+            cfg.state_dir.mkdir(parents=True, exist_ok=True)
+            worker_state_dir = root / "worker"
+
+            run = {
+                "id": 9101,
+                "run_attempt": 1,
+                "head_sha": old_sha,
+                "name": "lite-ci-self-smoke",
+                "display_title": CPU_TITLE,
+                "path": f".github/workflows/{SELF_WORKFLOW}",
+                "status": "in_progress",
+                "_ci_repo": SELF_REPO,
+            }
+            plan = prepare_self(
+                {
+                    "GITHUB_REPOSITORY": SELF_REPO,
+                    "GITHUB_RUN_ID": "9101",
+                    "GITHUB_RUN_ATTEMPT": "1",
+                    "GITHUB_SHA": old_sha,
+                    "SELF_SMOKE_PROFILE": "cpu-only",
+                    "SELF_SMOKE_PLAN": str(root / "plan-9101.json"),
+                }
+            )
+            poll_entered = threading.Event()
+            allow_poll_finish = threading.Event()
+            stop_requested = threading.Event()
+            executed_old: list[int] = []
+            worker_exc: list[BaseException] = []
+            wake_ref: list[threading.Event] = []
+
+            def slow_running_workflows():
+                poll_entered.set()
+                allow_poll_finish.wait(10)
+                return [run]
+
+            client = FakeGitHubClient(head_sha=old_sha)
+            client.running_workflows = slow_running_workflows
+            client.ci_request = lambda _r: plan
+            client.workflow_status = lambda _rid: {"status": "in_progress"}
+
+            orig_event = threading.Event
+
+            class StoppableEvent:
+                def __init__(self):
+                    self._ev = orig_event()
+                    wake_ref.append(self._ev)
+
+                def set(self):
+                    self._ev.set()
+
+                def clear(self):
+                    self._ev.clear()
+
+                def is_set(self):
+                    return self._ev.is_set()
+
+                def wait(self, timeout=None):
+                    if stop_requested.is_set():
+                        raise KeyboardInterrupt
+                    res = self._ev.wait(timeout)
+                    if stop_requested.is_set():
+                        raise KeyboardInterrupt
+                    return res
+
+            def fake_stop_worker(_unit):
+                stop_requested.set()
+                allow_poll_finish.set()
+                for ev in wake_ref:
+                    ev.set()
+                worker_thread.join(timeout=10)
+                self.assertFalse(worker_thread.is_alive(), "worker thread did not stop")
+
+            def run_worker():
+                try:
+                    unified_router.main()
+                except BaseException as exc:  # pragma: no cover - surfaced below
+                    worker_exc.append(exc)
+
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "LITE_ACTIONS_READY_FILE": str(cfg.ready_file),
+                        "LITE_ACTIONS_AGENT_LOCK": str(root / "agent.lock"),
+                        "LITE_ACTIONS_RESOURCE_LOCK_ROOT": str(root / "resources"),
+                        "LITE_ACTIONS_RESULT_AUTHOR": "depeng1994",
+                        "LITE_ACTIONS_POLL_SECONDS": "15",
+                    },
+                    clear=True,
+                ),
+                patch.object(sys, "argv", ["unified_router.py", "--worker-id", "blue"]),
+                patch.object(signal, "signal"),
+                patch.object(os, "umask"),
+                patch.multiple(
+                    unified_router,
+                    threading=SimpleNamespace(Event=StoppableEvent),
+                    polled_repositories=lambda _worker: (SELF_REPO,),
+                    deployment=lambda _worker: (
+                        "blue",
+                        {
+                            "state_dir": str(worker_state_dir),
+                            "case_environments": {},
+                            "address": "192.0.2.10",
+                        },
+                    ),
+                    authorization=lambda: "fixture",
+                    GitHubClient=lambda *args, **kwargs: client,
+                ),
+                patch.object(
+                    Router,
+                    "work",
+                    lambda self_r, key, *a: executed_old.append(
+                        int(self_r.state.get(key)["run"]["id"])
+                    ),
+                ),
+                patch("ci_core.router.progress", return_value=1),
+                patch("ci_core.router.post"),
+                patch.multiple(
+                    "auto_update.update",
+                    check_source=lambda *_: new_sha,
+                    stage_source=lambda *_: new,
+                    _validate_candidate=lambda _: None,
+                    prepare_release=lambda *_: new,
+                    stop_worker=fake_stop_worker,
+                    start_worker=Mock(),
+                    wait_ready=lambda *args, **kwargs: (2003, 0.05, 0.06),
+                ),
+            ):
+                worker_thread = threading.Thread(target=run_worker, daemon=True)
+                worker_thread.start()
+                self.assertTrue(poll_entered.wait(10), "idle poll did not start")
+                # Even with drain_timeout=0 while idle worker is mid-poll_external(),
+                # activity.lock is NOT held -> updater upgrades immediately without DEFERRED_BUSY,
+                # and the newly discovered run 9101 is NOT launched by the old worker.
+                self.assertEqual(_run(cfg), 0)
+
+            self.assertEqual(worker_exc, [])
+            self.assertEqual(executed_old, [])
+            events = [
+                json.loads(line)["event"]
+                for line in cfg.log_file.read_text().splitlines()
+            ]
+            self.assertEqual(events, ["UPDATED"])
+            self.assertEqual((root / "current").resolve(), new)
+
+    def test_st_upgrade_drain_clears_production_waiters_and_allows_test_worker_cleanup(
+        self,
+    ):
+        from ci_core.resources import PhysicalResourceCoordinator, ResourceBusy
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            coord_root = root / "resources"
+            client = FakeGitHubClient(head_sha="a" * 40)
+            with patch.dict(
+                os.environ,
+                {
+                    "LITE_ACTIONS_STATE_DIR": str(root / "worker"),
+                    "LITE_ACTIONS_RESOURCE_LOCK_ROOT": str(coord_root),
+                },
+                clear=False,
+            ):
+                router = Router(
+                    ROOT,
+                    "blue",
+                    client,
+                    "depeng1994",
+                    deployment_config={
+                        "state_dir": str(root / "worker"),
+                        "case_environments": {},
+                        "address": "192.0.2.10",
+                    },
+                )
+                try:
+                    coord = router.coordinator
+                    self.assertIsInstance(coord, PhysicalResourceCoordinator)
+                    alloc = [{"host_id": "10.0.0.1:22", "devices": list(range(8))}]
+                    res_keys = [("10.0.0.1:22", d) for d in range(8)]
+                    coord.register_production_waiter(
+                        "prod-wait-key",
+                        owner_worker="blue",
+                        pool="a3_shared_blue",
+                        resources=res_keys,
+                    )
+                    # Before drain, Test Worker is blocked by PRODUCTION_PRIORITY.
+                    with self.assertRaises(ResourceBusy):
+                        coord.acquire(
+                            alloc,
+                            owner_worker="blue-test-id1a1",
+                            pool="a3_shared_blue",
+                            is_production=False,
+                            task_key="tw-task",
+                        )
+                    # Queue a cleanup item alongside a normal probe item; while frozen,
+                    # production waiters are cleared and ONLY test_worker_cleanup launches.
+                    cleanup_plan = prepare_pr_cleanup(
+                        {
+                            "GITHUB_REPOSITORY": SELF_REPO,
+                            "GITHUB_RUN_ID": "45765918151",
+                            "GITHUB_RUN_ATTEMPT": "1",
+                            "GITHUB_SHA": "a" * 40,
+                            "PR_NUMBER": "64",
+                            "PR_HEAD_SHA": "b" * 40,
+                            "SELF_SMOKE_PROFILE": "blue-only",
+                            "SELF_SMOKE_PLAN": str(root / "cleanup.json"),
+                        }
+                    )
+                    cleanup_run = {
+                        "id": cleanup_plan["run_id"],
+                        "run_attempt": 1,
+                        "head_sha": "a" * 40,
+                        "name": "lite-ci-pr-smoke",
+                        "path": f".github/workflows/{PR_SMOKE_WORKFLOW}",
+                        "status": "in_progress",
+                        "_ci_repo": SELF_REPO,
+                    }
+                    probe_run = {
+                        "id": 9202,
+                        "run_attempt": 1,
+                        "head_sha": "a" * 40,
+                        "name": "lite-ci-probe",
+                        "path": ".github/workflows/probe.yml",
+                        "status": "in_progress",
+                        "_ci_repo": SELF_REPO,
+                    }
+                    router.state.admit(
+                        [
+                            (
+                                "cleanup-key",
+                                {
+                                    "phase": "QUEUED",
+                                    "repo": SELF_REPO,
+                                    "run": cleanup_run,
+                                    "item": cleanup_plan["cases"][0],
+                                    "digest": cleanup_plan["plan_digest"],
+                                    "defaults": cleanup_plan["defaults"],
+                                    "queued_at": time.time(),
+                                    "admitted_at": time.time(),
+                                    "ready_at": time.time(),
+                                },
+                            )
+                        ]
+                    )
+                    router.state.admit(
+                        [
+                            (
+                                "probe-key",
+                                {
+                                    "phase": "QUEUED",
+                                    "repo": SELF_REPO,
+                                    "run": probe_run,
+                                    "item": {
+                                        "case_id": "case_probe",
+                                        "test_id": "t_probe",
+                                        "label": "probe",
+                                        "worker": "blue",
+                                        "kind": "worker_probe",
+                                        "target_pool": "",
+                                        "order": 0,
+                                    },
+                                    "digest": "d-probe",
+                                    "defaults": {},
+                                    "queued_at": time.time(),
+                                    "admitted_at": time.time(),
+                                    "ready_at": time.time(),
+                                },
+                            )
+                        ]
+                    )
+                    launched: list[str] = []
+                    with patch.object(
+                        router,
+                        "work",
+                        side_effect=lambda key, *a: (
+                            launched.append(key),
+                            router.finish(key, "PASS", 0, ["ok"], True),
+                        ),
+                    ):
+                        router.admit_new = False
+                        router.pump()
+                        for fut, _, _ in list(router.active.values()):
+                            fut.result(timeout=10)
+                        router.pump()
+
+                    # Production waiter was cleared -> Test Worker lease succeeds cleanly!
+                    lease = coord.acquire(
+                        alloc,
+                        owner_worker="blue-test-id1a1",
+                        pool="a3_shared_blue",
+                        is_production=False,
+                        task_key="tw-task",
+                    )
+                    self.assertIsNotNone(lease)
+                    lease.close()
+                    # Only test_worker_cleanup launched; normal probe stayed QUEUED.
+                    self.assertEqual(launched, ["cleanup-key"])
+                    self.assertEqual(router.state.get("probe-key")["phase"], "QUEUED")
+                finally:
+                    router.close()
 
 
 if __name__ == "__main__":

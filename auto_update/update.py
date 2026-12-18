@@ -80,6 +80,11 @@ class Settings:
     def from_env(cls) -> "Settings":
         e = os.environ
         root = Path(e.get("LITE_ACTIONS_UPDATE_ROOT", "/opt/lite-actions"))
+        raw_drain = e.get("LITE_ACTIONS_UPDATE_DRAIN_TIMEOUT", "").strip()
+        try:
+            drain_timeout = int(raw_drain) if raw_drain else 900
+        except ValueError as exc:
+            raise UpdateError("invalid_drain_timeout") from exc
         data = cls(
             root=root,
             source=e.get(
@@ -112,9 +117,7 @@ class Settings:
                 )
             ),
             ready_timeout=int(e.get("LITE_ACTIONS_UPDATE_READY_TIMEOUT", "120")),
-            drain_timeout=int(
-                e.get("LITE_ACTIONS_UPDATE_DRAIN_TIMEOUT", "").strip() or "1200"
-            ),
+            drain_timeout=drain_timeout,
             control_center_unit=e.get(
                 "LITE_ACTIONS_UPDATE_CONTROL_CENTER_UNIT", ""
             ).strip(),
@@ -140,7 +143,7 @@ class Settings:
             raise UpdateError("invalid_install_root")
         if data.ready_timeout < 1 or data.ready_timeout > 600:
             raise UpdateError("invalid_ready_timeout")
-        if data.drain_timeout < 0 or data.drain_timeout > 3600:
+        if data.drain_timeout < 0 or data.drain_timeout > 1200:
             raise UpdateError("invalid_drain_timeout")
         validate_unit(data.unit)
         validate_source(data.source, data.ref)

@@ -8,7 +8,7 @@
 - Service 调用固定的 /opt/lite-actions/bootstrap/update.sh；Bootstrap 固定本轮源码目录，执行 Python 模块 auto_update.update。
 - check_source.py 按完整 SHA 检测和检出，version_switch.py 通过 systemd 正常停止旧 Worker、原子替换 current、立即启动新进程并检查 Ready。
 - 事务保存在 /var/lib/lite-actions/auto-update，管理日志在 /var/log/lite-actions/management/updates.jsonl；Actions 日志及 NPU 状态独立保留。
-- 主 Worker 在执行任务或为 Test Worker 提供 Broker 服务期间持有活动锁（`worker-ready.json.activity.lock`）。自动更新器就绪后会持有升级排水锁（`worker-ready.json.upgrade.lock`），通知 Worker 冻结新任务准入（仅放行在途任务与已有 Test Worker 清理），并在 `LITE_ACTIONS_UPDATE_DRAIN_TIMEOUT`（默认 1200 秒）内等待在途任务完成后立即切换重启；排队中的任务保留在 SQLite 队列中，新版本启动后自动恢复调度。若超时仍未排水完成或更新器异常退出，内核自动释放排水锁，Worker 立即恢复准入并记录 `DEFERRED_BUSY`。首次从不支持活动锁的版本升级时，应选择 Worker 空闲窗口。
+- 主 Worker 仅在 `pump()` 准入与在途作业（含活跃 Test Worker）期间持有活动锁（`worker-ready.json.activity.lock`），外部轮询与结果刷写不占活动锁。自动更新器就绪后会持有升级排水锁（`worker-ready.json.upgrade.lock`），通知 Worker 冻结新任务准入并清理冻结生产任务的 `production_waiter`（仅放行在途任务与已有 Test Worker 清理），在 `LITE_ACTIONS_UPDATE_DRAIN_TIMEOUT`（默认 900 秒，上限 1200 秒，在 systemd `TimeoutStartSec=25min` 内为构建/切版/就绪留足余量）内等待在途任务完成后立即切换重启；排队中的任务保留在 SQLite 队列中，新版本启动后自动恢复调度。若超时仍未排水完成或更新器异常退出，内核自动释放排水锁，Worker 立即恢复准入并记录 `DEFERRED_BUSY`。首次从不支持活动锁的版本升级时，应选择 Worker 空闲窗口。
 
 ## 首次部署前提
 

@@ -418,6 +418,7 @@ class Router:
         self._prewarm_done = {}
         self._image_resolver = OffCardImageResolver()
         self.unavailable_runs = set()
+        self.admit_new = True
         clear = [
             key for key, record in active_at_start.items() if record.get("quarantined")
         ]
@@ -2507,14 +2508,16 @@ class Router:
             if current and current.get("phase") == "QUEUED":
                 self.finish(key, "CANCELLED", 130, [reason])
 
-    def pump(self, *, admit_new=True):
+    def pump(self):
         self._complete_active()
         self._reap_preparations()
         self._reap_post_tasks()
         self._apply_pending_cancels()
         records = self.state.read_active()
         queued = ordered_queued(records)
-        if not admit_new:
+        if not getattr(self, "admit_new", True):
+            if getattr(self, "_coordinator_active", False) is True:
+                self.coordinator.clear_production_waiters_for_owner(self.worker)
             queued = [
                 (k, r) for k, r in queued if r["item"]["kind"] == "test_worker_cleanup"
             ]
