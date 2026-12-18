@@ -17,6 +17,9 @@ export interface Env {
   GITHUB_APP_PRIVATE_KEY?: string;
   GITHUB_APP_INSTALLATION_ID?: string;
   GITHUB_GATE_TOKEN?: string;
+  GITHUB_WEBHOOK_SECRET?: string;
+  GITHUB_WEBHOOK_REPOS?: string;
+  GITHUB_PR_SMOKE_WORKFLOW?: string;
   GATE_COORD_KEY_HASH?: string;
   GITCODE_GATE_TOKEN?: string;
   GATE_TRUSTED_OWNERS?: string;

@@ -14,9 +14,12 @@ export function hex(bytes: ArrayBuffer): string {
 export async function sha256(value: string | ArrayBuffer): Promise<string> {
   return hex(await crypto.subtle.digest("SHA-256", typeof value === "string" ? encoder.encode(value) : value));
 }
-export async function hmac(pepper: string, message: string): Promise<string> {
+export async function hmac(pepper: string, message: string | Uint8Array): Promise<string> {
   const key = await crypto.subtle.importKey("raw", encoder.encode(pepper), {name: "HMAC", hash: "SHA-256"}, false, ["sign"]);
-  return hex(await crypto.subtle.sign("HMAC", key, encoder.encode(message)));
+  const payload = typeof message === "string"
+    ? encoder.encode(message)
+    : new Uint8Array(message.buffer as ArrayBuffer, message.byteOffset, message.byteLength);
+  return hex(await crypto.subtle.sign("HMAC", key, payload));
 }
 export function safeHashEqual(left: string, right: string | undefined): boolean {
   const valid = typeof right === "string" && /^[a-f0-9]{64}$/.test(right);

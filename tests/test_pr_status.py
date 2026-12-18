@@ -196,7 +196,7 @@ class PrFeedbackEndToEndST(unittest.TestCase):
     def _run_resolve_script(
         self,
         *,
-        comment_body: str = "/pr-test",
+        profile: str = "full",
         comment_author: str = "depeng1994",
         pr_author: str = "depeng1994",
         head_repo: str = "depeng1994/lite-actions",
@@ -275,17 +275,13 @@ class PrFeedbackEndToEndST(unittest.TestCase):
                 "GITHUB_REPOSITORY": self.REPO,
                 "GITHUB_RUN_ID": "12345",
                 "GITHUB_OUTPUT": str(gh_output),
-                "EVENT_NAME": "issue_comment",
-                "INPUT_PR_NUMBER": "",
+                "INPUT_PR_NUMBER": "63",
                 "INPUT_GITCODE_REPO": "",
                 "INPUT_GITCODE_REF": "",
-                "INPUT_PROFILE": "",
-                "ISSUE_PR_NUMBER": "63",
+                "INPUT_PROFILE": profile,
                 "COMMENT_ID": "987654",
-                "COMMENT_BODY": comment_body,
-                "COMMENT_AUTHOR": comment_author,
-                "REVIEW_PR_NUMBER": "",
-                "REVIEW_AUTHOR": "",
+                "INPUT_TRIGGER_ACTOR": comment_author,
+                "GITHUB_ACTOR": "depeng1994",
                 "PR_MAINTAINERS": "depeng1994",
             }
             proc = subprocess.run(
@@ -304,7 +300,7 @@ class PrFeedbackEndToEndST(unittest.TestCase):
 
     def test_st_pr_test_comment_gives_immediate_feedback_on_accept_and_reject(self):
         # 正常触发：贴 rocket，不额外刷拒绝评论
-        proc, calls = self._run_resolve_script(comment_body="/pr-test")
+        proc, calls = self._run_resolve_script(profile="full")
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         self.assertTrue(
             any("/reactions" in " ".join(c) and "content=rocket" in c for c in calls)
@@ -312,9 +308,7 @@ class PrFeedbackEndToEndST(unittest.TestCase):
         self.assertFalse(any("/issues/63/comments" in " ".join(c) for c in calls))
 
         # Reaction API 失败时降级放行，不阻断测试启动
-        proc_degraded, _ = self._run_resolve_script(
-            comment_body="/pr-test", fail_reaction=True
-        )
+        proc_degraded, _ = self._run_resolve_script(profile="full", fail_reaction=True)
         self.assertEqual(proc_degraded.returncode, 0, proc_degraded.stderr)
 
         # 未 Approve 的外部 Fork PR 被拒时：贴 confused 并回帖说明原因

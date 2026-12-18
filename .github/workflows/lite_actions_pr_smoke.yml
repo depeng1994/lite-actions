@@ -1,5 +1,5 @@
 name: lite-ci-pr-smoke
-run-name: "Lite Actions PR smoke: #${{ inputs.pr_number || github.event.issue.number || github.event.pull_request.number || 'dispatch' }}"
+run-name: "Lite Actions PR smoke: #${{ inputs.pr_number || 'dispatch' }}"
 on:
   workflow_dispatch:
     inputs:
@@ -23,10 +23,16 @@ on:
         required: false
         default: full
         options: [full, blue-only, cpu-only]
-  issue_comment:
-    types: [created]
-  pull_request_review:
-    types: [submitted]
+      comment_id:
+        description: 'Triggering PR comment ID (set by /pr-test webhook)'
+        type: string
+        required: false
+        default: ''
+      trigger_actor:
+        description: 'Triggering GitHub login (set by /pr-test webhook)'
+        type: string
+        required: false
+        default: ''
 permissions:
   contents: read
   actions: read
@@ -35,19 +41,7 @@ permissions:
   issues: write
 jobs:
   prepare:
-    if: >-
-      github.repository == 'depeng1994/lite-actions' && (
-        github.event_name == 'workflow_dispatch' ||
-        (
-          github.event_name == 'issue_comment' &&
-          github.event.issue.pull_request != null &&
-          startsWith(github.event.comment.body, '/pr-test')
-        ) ||
-        (
-          github.event_name == 'pull_request_review' &&
-          github.event.review.state == 'approved'
-        )
-      )
+    if: github.repository == 'depeng1994/lite-actions'
     runs-on: ubuntu-latest
     timeout-minutes: 360
     outputs:
@@ -58,6 +52,7 @@ jobs:
       pr_number: ${{ steps.resolve.outputs.pr_number }}
       pr_head_sha: ${{ steps.resolve.outputs.pr_head_sha }}
       pr_author: ${{ steps.resolve.outputs.pr_author }}
+      trigger_actor: ${{ steps.resolve.outputs.trigger_actor }}
       generation: ${{ steps.register.outputs.generation }}
       gitcode_repo: ${{ steps.resolve.outputs.gitcode_repo }}
       gitcode_ref: ${{ steps.resolve.outputs.gitcode_ref }}
@@ -67,23 +62,19 @@ jobs:
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
           INPUT_PR_NUMBER: ${{ inputs.pr_number }}
           INPUT_GITCODE_REPO: ${{ inputs.gitcode_repo }}
           INPUT_GITCODE_REF: ${{ inputs.gitcode_ref }}
           INPUT_PROFILE: ${{ inputs.profile }}
-          ISSUE_PR_NUMBER: ${{ github.event.issue.number }}
-          COMMENT_ID: ${{ github.event.comment.id }}
-          COMMENT_BODY: ${{ github.event.comment.body }}
-          COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
-          REVIEW_PR_NUMBER: ${{ github.event.pull_request.number }}
-          REVIEW_AUTHOR: ${{ github.event.review.user.login }}
+          COMMENT_ID: ${{ inputs.comment_id }}
+          INPUT_TRIGGER_ACTOR: ${{ inputs.trigger_actor }}
+          GITHUB_ACTOR: ${{ github.actor }}
           PR_MAINTAINERS: ${{ vars.LITE_CI_PR_MAINTAINERS || 'depeng1994' }}
         run: |
           set -euo pipefail
           post_comment_reaction() {
             local content="$1"
-            if [ "$EVENT_NAME" = "issue_comment" ] && [ -n "${COMMENT_ID:-}" ]; then
+            if [ -n "${COMMENT_ID:-}" ]; then
               gh api -X POST "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID/reactions" \
                 -f content="$content" >/dev/null 2>&1 || \
                 echo "::warning::Failed to post '$content' reaction on comment $COMMENT_ID"
@@ -92,7 +83,7 @@ jobs:
           reject_request() {
             local reason="$1"
             echo "::error::$reason"
-            if [ "$EVENT_NAME" = "issue_comment" ]; then
+            if [ -n "${COMMENT_ID:-}" ]; then
               post_comment_reaction "confused"
               if [ -n "${pr_number:-}" ]; then
                 local body_text
@@ -114,29 +105,9 @@ jobs:
           fi
           gitcode_repo="${INPUT_GITCODE_REPO:-depeng1994/torchtitan-npu}"
           gitcode_ref="${INPUT_GITCODE_REF:-master}"
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            pr_number="$INPUT_PR_NUMBER"
-            profile="${INPUT_PROFILE:-full}"
-          elif [ "$EVENT_NAME" = "issue_comment" ]; then
-            pr_number="$ISSUE_PR_NUMBER"
-            cmd_line=$(printf '%s' "$COMMENT_BODY" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
-            case "$cmd_line" in
-              "/pr-test"|"/pr-test full") profile="full" ;;
-              "/pr-test blue"|"/pr-test blue-only") profile="blue-only" ;;
-              "/pr-test cpu-only") profile="cpu-only" ;;
-              *)
-                reject_request "Unsupported /pr-test command; expected '/pr-test', '/pr-test full', '/pr-test blue', '/pr-test blue-only', or '/pr-test cpu-only'"
-                ;;
-            esac
-          elif [ "$EVENT_NAME" = "pull_request_review" ]; then
-            pr_number="$REVIEW_PR_NUMBER"
-            profile="full"
-            if ! printf ',%s,' "$PR_MAINTAINERS" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]' | grep -qF ",$(printf '%s' "$REVIEW_AUTHOR" | tr '[:upper:]' '[:lower:]'),"; then
-              reject_request "Approval auto-trigger requires a maintainer review (got @$REVIEW_AUTHOR)"
-            fi
-          else
-            reject_request "Unsupported event $EVENT_NAME"
-          fi
+          pr_number="$INPUT_PR_NUMBER"
+          profile="${INPUT_PROFILE:-full}"
+          trigger_actor="${INPUT_TRIGGER_ACTOR:-${GITHUB_ACTOR:-}}"
           if [ -z "$pr_number" ]; then
             reject_request "PR number is required"
           fi
@@ -154,11 +125,11 @@ jobs:
           # The request plan must use the SHA recorded on the GitHub workflow
           # run. The lifecycle carries the PR head separately and the Worker
           # uses it when preparing the sandboxed Test Worker checkout.
-          if [ "$EVENT_NAME" = "issue_comment" ]; then
-            comment_lc=$(printf '%s' "$COMMENT_AUTHOR" | tr '[:upper:]' '[:lower:]')
+          if [ -n "${COMMENT_ID:-}" ] && [ -n "${trigger_actor:-}" ]; then
+            comment_lc=$(printf '%s' "$trigger_actor" | tr '[:upper:]' '[:lower:]')
             author_lc=$(printf '%s' "$pr_author" | tr '[:upper:]' '[:lower:]')
             if [ "$comment_lc" != "$author_lc" ] && ! printf ',%s,' "$PR_MAINTAINERS" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]' | grep -qF ",$comment_lc,"; then
-              perm=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$COMMENT_AUTHOR/permission" --jq '.permission // "none"' 2>/dev/null || echo "none")
+              perm=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$trigger_actor/permission" --jq '.permission // "none"' 2>/dev/null || echo "none")
               if [ "$perm" != "admin" ] && [ "$perm" != "maintain" ] && [ "$perm" != "write" ]; then
                 reject_request "Only PR author (@$pr_author) or maintainers may trigger /pr-test on PR #$pr_number"
               fi
@@ -180,6 +151,7 @@ jobs:
             echo "pr_number=$pr_number"
             echo "pr_head_sha=$pr_head_sha"
             echo "pr_author=$pr_author"
+            echo "trigger_actor=$trigger_actor"
             echo "gitcode_repo=$gitcode_repo"
             echo "gitcode_ref=$gitcode_ref"
             echo "profile=$profile"
@@ -213,7 +185,7 @@ jobs:
           PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
           PR_HEAD_SHA: ${{ steps.resolve.outputs.pr_head_sha }}
           PR_AUTHOR: ${{ steps.resolve.outputs.pr_author }}
-          TRIGGER_ACTOR: ${{ github.actor }}
+          TRIGGER_ACTOR: ${{ steps.resolve.outputs.trigger_actor }}
           PROFILE: ${{ steps.resolve.outputs.profile }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -816,7 +788,7 @@ jobs:
           SMOKE_SELF_RESULT: ${{ needs.smoke_self.result }}
           SMOKE_GITCODE_RESULT: ${{ needs.smoke_gitcode.result }}
           CLEANUP_RC: ${{ steps.cleanup_wait.outputs.cleanup_rc }}
-          TRIGGER_ACTOR: ${{ github.actor }}
+          TRIGGER_ACTOR: ${{ needs.prepare.outputs.trigger_actor }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           SERVER_URL: ${{ github.server_url }}

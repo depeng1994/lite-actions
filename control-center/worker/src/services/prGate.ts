@@ -102,7 +102,7 @@ function suiteResults(value: unknown): Record<string, string> {
   return out;
 }
 
-async function resolveGitHubAuth(env: Env, repo: string, now: number, fetchFn: FetchLike): Promise<{
+export async function resolveGitHubAuth(env: Env, repo: string, now: number, fetchFn: FetchLike): Promise<{
   mode: "app" | "token";
   headers: HeadersInit;
 } | null> {
