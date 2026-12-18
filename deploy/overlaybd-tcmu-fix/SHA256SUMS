@@ -1,0 +1,4 @@
+3deb0421da23b5639e494a30b8756b88b5361f75fd908688a89f5898700da4aa  overlaybd-tcmu
+b9cfad59a368d939659817de916e981aa5554aff5028977dd3d4d441ef674d61  target_core_user.ko.xz
+1a899db5058cee949883de5b83ce2d4a4ef482a67aa69db759c8fd554388fe6a  01-photon-libtcmu-cmd-tail-release.patch
+5bba0a2d52d356133ea86c8fd200c0e29f6f302178ef86c6620310e50a5e1e3c  02-target-core-user-cmd-tail-acquire.patch

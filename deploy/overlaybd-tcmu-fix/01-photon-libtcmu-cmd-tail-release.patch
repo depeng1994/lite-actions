@@ -1,0 +1,55 @@
+diff --git a/libtcmu.cpp b/libtcmu.cpp
+index d8e7773..bb92e51 100644
+--- a/libtcmu.cpp
++++ b/libtcmu.cpp
+@@ -376,7 +376,8 @@ void tcmu_dev_flush_ring(struct tcmu_device *dev)
+ 	struct tcmu_mailbox *mb = dev->map;
+ 
+ 	LOG_DEBUG("[dev `] waiting for ring to clear", dev->tcm_dev_name);
+-	while (mb->cmd_head != mb->cmd_tail)
++	while (__atomic_load_n(&mb->cmd_head, __ATOMIC_ACQUIRE) !=
++	       __atomic_load_n(&mb->cmd_tail, __ATOMIC_ACQUIRE))
+ 		photon::thread_usleep(50000);
+ 	LOG_DEBUG("[dev `] ring clear", dev->tcm_dev_name);
+ }
+@@ -1289,10 +1290,18 @@ static int tcmu_sts_to_scsi(int tcmu_sts, uint8_t *sense)
+ 	return SAM_STAT_CHECK_CONDITION;
+ }
+ 
+-/* update the ring buffer's tail */
++/*
++ * Update the ring buffer's tail with release semantics so all prior writes to
++ * the data area, ent->hdr.cmd_id (rewritten in async/OOOC mode),
++ * ent->rsp.scsi_status, and ent->rsp.sense_buffer are globally visible before
++ * the kernel observes the updated mb->cmd_tail on weakly-ordered CPUs (e.g.
++ * aarch64). Pairs with smp_load_acquire(&mb->cmd_tail) in target_core_user.
++ */
+ #define TCMU_UPDATE_RB_TAIL(mb, ent) \
+ do { \
+-	mb->cmd_tail = (mb->cmd_tail + tcmu_hdr_get_len((ent)->hdr.len_op)) % mb->cmdr_size; \
++	uint32_t _cur_tail = __atomic_load_n(&(mb)->cmd_tail, __ATOMIC_RELAXED); \
++	uint32_t _new_tail = (_cur_tail + tcmu_hdr_get_len((ent)->hdr.len_op)) % (mb)->cmdr_size; \
++	__atomic_store_n(&(mb)->cmd_tail, _new_tail, __ATOMIC_RELEASE); \
+ } while (0)
+ 
+ void tcmulib_command_complete(
+@@ -1301,14 +1310,16 @@ void tcmulib_command_complete(
+ 	int result)
+ {
+ 	struct tcmu_mailbox *mb = dev->map;
+-	struct tcmu_cmd_entry *ent = (void *) mb + mb->cmdr_off + mb->cmd_tail;
++	uint32_t cmd_tail = __atomic_load_n(&mb->cmd_tail, __ATOMIC_RELAXED);
++	struct tcmu_cmd_entry *ent = (struct tcmu_cmd_entry *) ((char *) mb + mb->cmdr_off + cmd_tail);
+ 
+ 	/* current command could be PAD in async case */
+-	while (ent != (void *) mb + mb->cmdr_off + mb->cmd_head) {
++	while (ent != device_cmd_head(dev)) {
+ 		if (tcmu_hdr_get_op(ent->hdr.len_op) == TCMU_OP_CMD)
+ 			break;
+ 		TCMU_UPDATE_RB_TAIL(mb, ent);
+-		ent = (void *) mb + mb->cmdr_off + mb->cmd_tail;
++		cmd_tail = __atomic_load_n(&mb->cmd_tail, __ATOMIC_RELAXED);
++		ent = (struct tcmu_cmd_entry *) ((char *) mb + mb->cmdr_off + cmd_tail);
+ 	}
+ 
+ 	/* cmd_id could be different in async case */

@@ -1,0 +1,17 @@
+--- a/drivers/target/target_core_user.c
++++ b/drivers/target/target_core_user.c
+@@ -1454,7 +1454,13 @@
+ 	mb = udev->mb_addr;
+ 	tcmu_flush_dcache_range(mb, sizeof(*mb));
+ 
+-	while (udev->cmdr_last_cleaned != READ_ONCE(mb->cmd_tail)) {
++	/*
++	 * Pair with userspace release store to mb->cmd_tail so loads of the
++	 * ring entry (including cmd_id rewritten in OOOC mode), response
++	 * status, sense buffer, and data-area payload cannot be reordered
++	 * before observing the updated cmd_tail on weakly-ordered CPUs.
++	 */
++	while (udev->cmdr_last_cleaned != smp_load_acquire(&mb->cmd_tail)) {
+ 
+ 		struct tcmu_cmd_entry *entry = udev->cmdr + udev->cmdr_last_cleaned;
+ 		bool keep_buf;
