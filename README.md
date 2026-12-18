@@ -139,12 +139,23 @@ case directory on the approved mount.
 ## Scheduling, cancellation and recovery
 
 Within each pool on one worker, Smoke cases from GitCode and GitHub follow their
-durable admission sequence. Legacy training cases retain run creation time, run ID
-and declaration order. A resource-blocked queue head blocks only its own kind and
-pool; neither kind has fixed priority. Both share physical device, host and port
-leases and the four resource-execution slots. A separate local probe slot is
-available. Independent complete allocations run in parallel; distributed requests
-never retain partial leases.
+durable admission sequence, while training and CLI cases retain run creation time
+(or `queue_rank` / `ready_at` order). Both `(pool, is_smoke)` queues enable bounded
+EASY backfilling without holding partial leases: a blocked head receives a logical
+shadow reservation (`T_shadow`, `R_H`) from tracked in-flight leases. Later ready
+cases may bypass immediately onto pure-extra resources when `R_H` is released
+atomically by a single in-flight lease (not counted toward starvation), or onto
+overlapping slots when their effective timeout plus 120 s finishes by `T_shadow`
+and `bypass_count < 3`. Once either queue head reaches `bypass_count == 3`
+(counting both same-queue and cross-queue launches overlapping `R_H`), it enters
+forced drain and is prioritized across both queues in the pool while shielding `R_H`
+until it launches. Heads blocked by untracked external locks or unknown-end-time cross-worker leases
+fall back to strict FIFO without shielding the other queue; heads that are
+impossible to place even with all running jobs cleared (e.g. paused/offline peers)
+do not block smaller tasks. `bypass_count` resets only when the head enters
+`RUNNING` (pre-launch retries preserve it). Both queues share physical device, host
+and port leases and the 32 lazy resource-execution slots. A separate local probe
+slot is available.
 
 Each node can set `occupancy_policy` to `wait` or `preempt`. Without an override,
 the pool's existing `force_reclaim` setting applies. A `wait` node never kills

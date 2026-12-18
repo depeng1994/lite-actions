@@ -63,6 +63,7 @@ from ci_core.scheduler import (
     busy_resources_for_pool,
     candidates,
     eligible_resource_keys,
+    plan_head_reservation,
 )
 from ci_core.ssh_runner import (
     OffCardImageResolver,
@@ -227,6 +228,23 @@ def queue_telemetry(worker, pools, records, quarantine):
 TRAIN_QUEUE_TIMEOUT_SECONDS = 72 * 3600
 FRESHNESS_TTL_SECONDS = 60.0
 PREWARM_NODE_LIMIT = 4
+RESOURCE_EXECUTION_SLOTS = 32
+BACKFILL_MAX_BYPASS = 3
+BACKFILL_BUFFER_SECONDS = 120
+_IN_FLIGHT_PHASES = ("RESERVED", "STAGING", "RUNNING", "CLEANING")
+
+
+def _clamp_case_timeout(case, max_seconds):
+    if case["execution_timeout_seconds"] <= max_seconds:
+        return case
+    updated = {
+        **case,
+        "execution_timeout_seconds": max_seconds,
+        "timeout_seconds": max_seconds + 780,
+    }
+    if case.get("kind") == "cli" and isinstance(case.get("cli"), dict):
+        updated["cli"] = {**case["cli"], "timeout_minute": max(1, max_seconds // 60)}
+    return updated
 
 
 def queue_timeout(kind):
@@ -374,7 +392,7 @@ class Router:
             raise ValueError(
                 "retired JSON pilot has unfinished tasks; drain before upgrade"
             )
-        self.training = ThreadPoolExecutor(max_workers=4)
+        self.training = ThreadPoolExecutor(max_workers=RESOURCE_EXECUTION_SLOTS)
         self.light = ThreadPoolExecutor(max_workers=1)
         self.prep_pool = ThreadPoolExecutor(max_workers=4)
         self.post_pool = ThreadPoolExecutor(max_workers=4)
@@ -914,6 +932,9 @@ class Router:
                 logging.warning("progress pending for %s", key)
 
     def transition(self, key, phase, **fields):
+        if phase == "RUNNING":
+            fields.setdefault("bypass_count", 0)
+            fields.setdefault("draining_since", None)
         r = self.state.update(key, phase=phase, **fields)
         is_cli = r["run"].get("_ci_provider") == CLI_PROVIDER
         if Router._zone_name(self) == "yellow" and not is_cli:
@@ -1248,39 +1269,221 @@ class Router:
                 self.plans[cleanup_identity] = cleanup_plan
             self._admit_plan({**run, "_ci_plan_stage": "cleanup"}, cleanup_plan)
 
-    def _snapshot_busy(self, pool, records, blocked, *, phases=("RESERVED", "RUNNING")):
-        coord_active = getattr(self, "_coordinator_active", False) is True
-        draining = set(self.draining)
-        active_allocs = []
+    def _iter_active_leases(self, records, *, phases=_IN_FLIGHT_PHASES, pool_name=None):
+        """Yield deduplicated (allocation, record_or_None) across local records and coordinator."""
         seen_ids: set[str] = set()
-        if coord_active:
-            draining.update(self.coordinator.all_draining_resources())
-            for doc in self.coordinator.all_active_leases():
-                alloc = doc.get("allocation") or []
-                if not alloc:
-                    continue
-                active_allocs.append(alloc)
-                if doc.get("lease_id"):
-                    seen_ids.add(f"lease:{doc['lease_id']}")
-                if doc.get("task_key"):
-                    seen_ids.add(f"task:{doc['task_key']}")
         for rec_key, r in records.items():
             if r.get("phase") not in phases:
+                continue
+            if (
+                pool_name is not None
+                and r.get("item", {}).get("target_pool") != pool_name
+            ):
                 continue
             alloc = r.get("allocation") or []
             if not alloc:
                 continue
             lease_id = (r.get("runtime") or {}).get("lease_id")
-            if (lease_id and f"lease:{lease_id}" in seen_ids) or (
-                f"task:{rec_key}" in seen_ids
-            ):
-                continue
-            active_allocs.append(alloc)
+            if lease_id:
+                seen_ids.add(f"lease:{lease_id}")
+            seen_ids.add(f"task:{rec_key}")
+            yield alloc, r
+        if getattr(self, "_coordinator_active", False) is True:
+            for doc in self.coordinator.all_active_leases():
+                if pool_name is not None and doc.get("pool") != pool_name:
+                    continue
+                alloc = doc.get("allocation") or []
+                if not alloc:
+                    continue
+                lid, tkey = doc.get("lease_id"), doc.get("task_key")
+                if (lid and f"lease:{lid}" in seen_ids) or (
+                    tkey and f"task:{tkey}" in seen_ids
+                ):
+                    continue
+                yield alloc, None
+
+    def _snapshot_busy(self, pool, records, blocked, *, phases=_IN_FLIGHT_PHASES):
+        draining = set(self.draining)
+        if getattr(self, "_coordinator_active", False) is True:
+            draining.update(self.coordinator.all_draining_resources())
+        active_allocs = [
+            alloc for alloc, _ in self._iter_active_leases(records, phases=phases)
+        ]
         return draining, busy_resources_for_pool(
             pool, active_allocs, extra_busy=draining | blocked
         )
 
-    def _pool_has_free_slot(self, case, records):
+    def _quarantined_resources(self, records):
+        if not self.quarantine_enabled:
+            return set()
+        return {
+            res
+            for r in records.values()
+            if r.get("quarantined")
+            for res in resource_keys(r.get("allocation") or [])
+        }
+
+    def _effective_execution_timeout_seconds(self, case, pool_cfg, now, *, record=None):
+        raw = int(case["execution_timeout_seconds"])
+        if case.get("kind") != "cli":
+            return raw
+        requested_min = max(1, raw // 60)
+        cc_timeout = (record or {}).get("cli_effective_timeout_minute")
+        if type(cc_timeout) is int and 1 <= cc_timeout <= CLI_MAX_TIMEOUT_MINUTES:
+            return min(requested_min, cc_timeout) * 60
+        limit_min = effective_timeout_limit_minutes(
+            (pool_cfg or {}).get("qrun_policy"), now=now
+        )
+        return min(requested_min, limit_min) * 60
+
+    def _record_end_time(self, record, pool_cfg, now):
+        phase = record.get("phase")
+        if phase == "CLEANING":
+            return now + BACKFILL_BUFFER_SECONDS
+        runtime = record.get("runtime") or {}
+        item = record["item"]
+        exec_sec = int(
+            runtime.get("execution_timeout_seconds")
+            or item["execution_timeout_seconds"]
+        )
+        pts = record.get("phase_timestamps") or {}
+        if item.get("kind") == "cli" and phase in {"RESERVED", "STAGING"}:
+            exec_sec = self._effective_execution_timeout_seconds(
+                {"kind": "cli", "execution_timeout_seconds": exec_sec},
+                pool_cfg,
+                now,
+                record=record,
+            )
+        start = (
+            pts.get(phase)
+            or (pts.get("STAGING") if phase == "RUNNING" else None)
+            or pts.get("RESERVED")
+            or now
+        )
+        slack = 0 if phase == "RUNNING" else BACKFILL_BUFFER_SECONDS
+        end = float(start) + exec_sec + slack
+        return end if end > now else now + BACKFILL_BUFFER_SECONDS
+
+    def _plan_head_reservation(self, case, records, now, *, blocked_resources=()):
+        target_pools, _ = _filter_pool_nodes(
+            case, self.pools, include_paused=True, limit=1
+        )
+        pool_name = case["pool"]
+        pool_cfg = self.pools[pool_name]
+        static = set(self.draining) | self._quarantined_resources(records)
+        if getattr(self, "_coordinator_active", False) is True:
+            static.update(self.coordinator.all_draining_resources())
+        leases = [
+            (
+                tuple(alloc),
+                self._record_end_time(rec, pool_cfg, now) if rec is not None else None,
+            )
+            for alloc, rec in self._iter_active_leases(records, pool_name=pool_name)
+        ]
+        return plan_head_reservation(
+            case,
+            target_pools,
+            leases,
+            static_excluded=static,
+            blocked_resources=blocked_resources,
+        )
+
+    @staticmethod
+    def _cross_drain_exclude(pool, queue, head_reservations, records):
+        excluded = set()
+        for q, (h_key, _, res) in head_reservations.items():
+            if (
+                q[0] == pool
+                and q != queue
+                and int((records.get(h_key) or {}).get("bypass_count") or 0)
+                >= BACKFILL_MAX_BYPASS
+            ):
+                excluded.update(res.shield_keys)
+        return excluded
+
+    def _backfill_plan(
+        self, case, record, queue, pool_cfg, head_reservations, records, now
+    ):
+        """Return (exclude_keys, clamp_timeout_or_None, counted_same) or None."""
+        cross = self._cross_drain_exclude(
+            case["pool"], queue, head_reservations, records
+        )
+        same_entry = head_reservations.get(queue)
+        if same_entry is None:
+            return cross, None, False
+        h_key, _, same = same_entry
+        if same.atomic_release:
+            return cross | same.shield_keys, None, False
+        if (
+            same.shadow_time is None
+            or int((records.get(h_key) or {}).get("bypass_count") or 0)
+            >= BACKFILL_MAX_BYPASS
+        ):
+            return None
+        t_eff = self._effective_execution_timeout_seconds(
+            case, pool_cfg, now, record=record
+        )
+        if now + t_eff + BACKFILL_BUFFER_SECONDS > same.shadow_time:
+            return None
+        return cross, t_eff, True
+
+    def _record_backfill_launch(
+        self,
+        launched_key,
+        queue,
+        pool,
+        alloc,
+        counted_same_bypass,
+        head_reservations,
+        records,
+        now,
+    ):
+        if not alloc or pool not in self.pools:
+            return
+        alloc_keys = set(resource_keys(alloc))
+        for hq in [q for q in head_reservations if q[0] == pool]:
+            h_key, h_case, res = head_reservations[hq]
+            h_rec = records.get(h_key)
+            if h_rec is None:
+                head_reservations.pop(hq, None)
+                continue
+            cur = int(h_rec.get("bypass_count") or 0)
+            if cur < BACKFILL_MAX_BYPASS:
+                counted = (
+                    counted_same_bypass
+                    if hq == queue
+                    else (
+                        res.shadow_time is not None
+                        and not alloc_keys.isdisjoint(res.shield_keys)
+                    )
+                )
+                if counted:
+                    new_count = cur + 1
+                    entered = new_count >= BACKFILL_MAX_BYPASS
+                    new_ds = now if entered else h_rec.get("draining_since")
+                    records[h_key] = self.state.update(
+                        h_key, bypass_count=new_count, draining_since=new_ds
+                    )
+                    logging.info(
+                        "%s head=%s by=%s pool=%s bypass=%d/%d",
+                        "BACKFILL_DRAIN_ENTERED" if entered else "BACKFILL_BYPASS",
+                        h_key,
+                        launched_key,
+                        pool,
+                        new_count,
+                        BACKFILL_MAX_BYPASS,
+                    )
+            if res.shadow_time is not None:
+                cross = self._cross_drain_exclude(pool, hq, head_reservations, records)
+                updated = self._plan_head_reservation(
+                    h_case, records, now, blocked_resources=cross
+                )
+                if updated is None:
+                    head_reservations.pop(hq, None)
+                else:
+                    head_reservations[hq] = (h_key, h_case, updated)
+
+    def _pool_has_free_slot(self, case, records, *, exclude_resources=None):
         pool_name = case["pool"]
         pool = self.pools.get(pool_name)
         if not pool:
@@ -1291,30 +1494,29 @@ class Router:
             )
         except ValueError:
             return False
-        blocked = set()
-        if self.quarantine_enabled:
-            for r in records.values():
-                if r.get("quarantined"):
-                    blocked.update(resource_keys(r.get("allocation") or []))
-        _, busy = self._snapshot_busy(
-            target_pools[pool_name],
-            records,
-            blocked,
-            phases=("RESERVED", "STAGING", "RUNNING", "CLEANING"),
-        )
+        blocked = self._quarantined_resources(records)
+        _, busy = self._snapshot_busy(target_pools[pool_name], records, blocked)
+        if exclude_resources:
+            busy |= set(exclude_resources)
         return bool(candidates(case, target_pools, exclude_resources=busy, limit=1))
 
-    def claim(self, case, *, key=None, preferred_hosts=None):
+    def claim(
+        self,
+        case,
+        *,
+        key=None,
+        preferred_hosts=None,
+        exclude_resources=None,
+        register_waiter=True,
+    ):
         target_pools, _ = _filter_pool_nodes(
             case, self.pools, include_paused=True, limit=1
         )
         pool = target_pools[case["pool"]]
         coord_active = getattr(self, "_coordinator_active", False) is True
         records = self.state.read_active()
-        blocked = set()
-        for r in records.values():
-            if self.quarantine_enabled and r.get("quarantined"):
-                blocked.update(resource_keys(r.get("allocation") or []))
+        blocked = self._quarantined_resources(records)
+        extra_exclude = set(exclude_resources or ())
 
         def snapshot_busy():
             return self._snapshot_busy(pool, records, blocked)
@@ -1335,6 +1537,7 @@ class Router:
                         temp_unavailable.add(alloc_keys)
         idle_busy_resources = self._idle_probe_busy_resources(case["pool"], now)
         draining, attempt_busy = snapshot_busy()
+        attempt_busy |= extra_exclude
         preferred = set(preferred_hosts or ())
         for _ in range(4):
             options = candidates(
@@ -1409,7 +1612,12 @@ class Router:
             if refreshed_busy.issubset(attempt_busy):
                 break
             attempt_busy |= refreshed_busy
-        if coord_active and getattr(self, "is_test", False) is not True and key:
+        if (
+            register_waiter
+            and coord_active
+            and getattr(self, "is_test", False) is not True
+            and key
+        ):
             wait_exclude = draining | blocked
             has_non_temp = not temp_unavailable or any(
                 resource_keys(alloc) not in temp_unavailable
@@ -1953,29 +2161,21 @@ class Router:
 
     def _apply_cli_dispatch_timeout(self, key, case, run):
         requested_min = max(1, int(case["execution_timeout_seconds"]) // 60)
-        cc_timeout = (self.state.get(key) or {}).get("cli_effective_timeout_minute")
-        if type(cc_timeout) is int and 1 <= cc_timeout <= CLI_MAX_TIMEOUT_MINUTES:
-            effective_min = min(requested_min, cc_timeout)
-        else:
-            with self.config_lock:
-                pool_policy = (self.pools.get(case["pool"]) or {}).get("qrun_policy")
-            limit_min = effective_timeout_limit_minutes(pool_policy)
-            effective_min = min(requested_min, limit_min)
-        effective_seconds = effective_min * 60
-        if effective_seconds == case["execution_timeout_seconds"]:
+        with self.config_lock:
+            pool_cfg = self.pools.get(case["pool"])
+        effective_seconds = self._effective_execution_timeout_seconds(
+            case, pool_cfg, time.time(), record=self.state.get(key)
+        )
+        if effective_seconds >= case["execution_timeout_seconds"]:
             return case
+        effective_min = effective_seconds // 60
         logging.info(
             "clamped CLI task %s timeout %dm -> %dm at dispatch",
             run["id"],
             requested_min,
             effective_min,
         )
-        updated = {
-            **case,
-            "execution_timeout_seconds": effective_seconds,
-            "timeout_seconds": effective_seconds + 780,
-            "cli": {**case["cli"], "timeout_minute": effective_min},
-        }
+        updated = _clamp_case_timeout(case, effective_seconds)
         self.state.update(key, runtime=updated)
         return updated
 
@@ -2339,6 +2539,66 @@ class Router:
             for stale_key in list(self._prep_retry_at):
                 if stale_key not in active_or_queued:
                     self._prep_retry_at.pop(stale_key, None)
+            ready_prep_keys = set(self._prep_results)
+            prep_retry_snapshot = dict(self._prep_retry_at)
+        now = time.time()
+        broker_active = getattr(self, "_broker_active", False) is True
+        if not broker_active:
+            seen_queues, promoted = set(), []
+            for idx, (k, rec) in enumerate(queued):
+                it = rec["item"]
+                q = (it["target_pool"], it["kind"] == "npu_smoke")
+                if (
+                    it["kind"] in {"worker_probe", *LIFECYCLE_KINDS}
+                    or not q[0]
+                    or q in seen_queues
+                    or k in self.active
+                ):
+                    continue
+                seen_queues.add(q)
+                if q in blocked_pools:
+                    continue
+                draining_head = int(rec.get("bypass_count") or 0) >= BACKFILL_MAX_BYPASS
+                if k in self._prep_futures:
+                    if rec.get("ready_at") is not None:
+                        blocked_pools.add(q)
+                        if draining_head:
+                            blocked_pools.add((q[0], not q[1]))
+                    continue
+                if (
+                    not draining_head
+                    or run_key(rec["run"]) in self.unavailable_runs
+                    or k not in ready_prep_keys
+                    or prep_retry_snapshot.get(k, 0) > now
+                ):
+                    continue
+                ds = rec.get("draining_since")
+                tie = float(
+                    ds
+                    if ds is not None
+                    else (rec.get("ready_at") or rec.get("queued_at") or 0.0)
+                )
+                promoted.append((tie, idx))
+            if promoted:
+                promoted.sort()
+                p_set = {idx for _, idx in promoted}
+                queued = [queued[idx] for _, idx in promoted] + [
+                    entry for idx, entry in enumerate(queued) if idx not in p_set
+                ]
+        head_reservations = {}
+
+        def _register_head(h_key, h_case, h_queue, h_now):
+            if broker_active or h_queue in head_reservations:
+                return
+            cross = self._cross_drain_exclude(
+                h_case["pool"], h_queue, head_reservations, records
+            )
+            res = self._plan_head_reservation(
+                h_case, records, h_now, blocked_resources=cross
+            )
+            if res is not None:
+                head_reservations[h_queue] = (h_key, h_case, res)
+
         for key, r in queued:
             item = r["item"]
             pool = item["target_pool"]
@@ -2365,13 +2625,16 @@ class Router:
                 )
                 continue
             light = item["kind"] in {"worker_probe", *LIFECYCLE_KINDS}
-            broker_active = getattr(self, "_broker_active", False) is True
             # Off-card CPU preparation runs asynchronously even when the pool is
             # currently busy, and never adds to blocked_pools.
             prep = None
             if not light and not broker_active:
                 if key in self._prep_futures:
-                    if pool and is_smoke and r.get("ready_at") is not None:
+                    if (
+                        pool
+                        and r.get("ready_at") is not None
+                        and queue not in head_reservations
+                    ):
                         blocked_pools.add(queue)
                     continue
                 with self._prep_lock:
@@ -2412,17 +2675,20 @@ class Router:
                 for k in self.active
                 if k in records
             )
-            if count >= (1 if light else 4):
+            if count >= (1 if light else RESOURCE_EXECUTION_SLOTS):
                 if pool:
                     blocked_pools.add(queue)
                 continue
             # submit() can enqueue work before raising; do not run it until the
             # scheduler has recorded ownership of the full lease.
             lease, handoff = None, Future()
+            counted_same_bypass = False
             try:
                 case = None
                 if not light:
                     case = self._build_runtime_case(item, r)
+                    pool_cfg = self.pools[pool]
+                    now = time.time()
                     if prep is not None:
                         needs_fresh = r["run"].get("_ci_provider") == "gitcode" or bool(
                             r["run"].get("_ci_source")
@@ -2432,16 +2698,34 @@ class Router:
                             and time.monotonic() - prep["checked_at"]
                             > FRESHNESS_TTL_SECONDS
                         ):
-                            if not self._pool_has_free_slot(case, records):
-                                blocked_pools.add(queue)
+                            plan = self._backfill_plan(
+                                case,
+                                r,
+                                queue,
+                                pool_cfg,
+                                head_reservations,
+                                records,
+                                now,
+                            )
+                            if plan is None:
+                                continue
+                            if not self._pool_has_free_slot(
+                                case, records, exclude_resources=plan[0]
+                            ):
+                                _register_head(key, case, queue, now)
                                 continue
                             fut = self.prep_pool.submit(
                                 self._refresh_freshness, deepcopy(r), dict(prep)
                             )
                             self._prep_futures[key] = fut
                             fut.add_done_callback(lambda _: self._notify_wake())
-                            if pool and is_smoke:
+                            if pool and queue not in head_reservations:
                                 blocked_pools.add(queue)
+                                if (
+                                    int(r.get("bypass_count") or 0)
+                                    >= BACKFILL_MAX_BYPASS
+                                ):
+                                    blocked_pools.add((pool, not is_smoke))
                             continue
                         if prep.get("resolved_image_ref"):
                             case["resolved_image_ref"] = prep["resolved_image_ref"]
@@ -2454,25 +2738,38 @@ class Router:
                             case["_ci_stage_archive"] = prep["archive_path"]
                         case["_offcard_checked"] = True
                     case["_temporarily_unavailable"] = [
-                        x for x in r.get("unavailable", []) if x["until"] > time.time()
+                        x for x in r.get("unavailable", []) if x["until"] > now
                     ]
                     if not broker_active:
+                        plan = self._backfill_plan(
+                            case, r, queue, pool_cfg, head_reservations, records, now
+                        )
+                        if plan is None:
+                            continue
+                        exclude, clamp_sec, counted_same_bypass = plan
+                        target_case = (
+                            _clamp_case_timeout(case, clamp_sec)
+                            if clamp_sec is not None
+                            else case
+                        )
                         claim = self.claim(
-                            case,
+                            target_case,
                             key=key,
                             preferred_hosts=prep.get("prewarmed_hosts")
                             if prep
                             else None,
+                            exclude_resources=exclude,
+                            register_waiter=queue not in head_reservations,
                         )
                         if claim is None:
-                            blocked_pools.add(queue)
+                            _register_head(key, case, queue, now)
                             continue
                         lease, case = claim
-                        case["pools_snapshot"] = {pool: deepcopy(self.pools[pool])}
+                        case["pools_snapshot"] = {pool: deepcopy(pool_cfg)}
                     else:
                         case["allocation"] = []
-                        case["pools_snapshot"] = {pool: deepcopy(self.pools[pool])}
-                self.state.update(
+                        case["pools_snapshot"] = {pool: deepcopy(pool_cfg)}
+                updated_rec = self.state.update(
                     key,
                     phase="RESERVED",
                     allocation=case["allocation"] if case else [],
@@ -2489,6 +2786,22 @@ class Router:
                 handoff.set_result(True)
                 if is_smoke:
                     blocked_pools.add(queue)
+                if not light:
+                    records[key] = updated_rec
+                    if not broker_active:
+                        try:
+                            self._record_backfill_launch(
+                                key,
+                                queue,
+                                pool,
+                                case["allocation"],
+                                counted_same_bypass,
+                                head_reservations,
+                                records,
+                                now,
+                            )
+                        except Exception:
+                            logging.exception("backfill bookkeeping failed for %s", key)
             except BaseException as exc:
                 if handoff.done():
                     raise

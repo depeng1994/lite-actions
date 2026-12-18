@@ -1,8 +1,9 @@
 """Discover complete, verified resource allocations for the scheduler."""
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 from ipaddress import ip_address
-from itertools import combinations, islice, product
+from itertools import combinations, groupby, islice, product
 
 from ci_core.config import node_scheduling_mode
 from ci_core.resources import resource_keys
@@ -124,6 +125,12 @@ def _iter_open_multinode(eligible: list[dict], hosts: dict, nodes: int):
             ]
 
 
+def _host_device_ids(host: dict) -> list[int]:
+    return host.get("device_ids") or [
+        d for g in host.get("allocation_groups", []) for d in g.get("devices", [])
+    ]
+
+
 def busy_resources_for_pool(
     pool: dict,
     active_allocations: Iterable[list[dict]],
@@ -149,12 +156,7 @@ def busy_resources_for_pool(
         for host in pool.get("nodes", []):
             host_id = host["host_id"]
             if host_jobs.get(host_id, 0) >= max_jobs:
-                devices = host.get("device_ids") or [
-                    d
-                    for g in host.get("allocation_groups", [])
-                    for d in g.get("devices", [])
-                ]
-                for d in devices:
+                for d in _host_device_ids(host):
                     busy.add((host_id, d))
     return busy
 
@@ -306,3 +308,82 @@ def validate_allocation(
         or not _distinct_node_ips([hosts[g["host_id"]] for g in allocation])
     ):
         raise ValueError("allocation outside verified topology or pool")
+
+
+@dataclass(frozen=True)
+class HeadReservation:
+    shadow_time: float | None
+    shield_keys: frozenset[tuple[str, int]] = frozenset()
+    atomic_release: bool = False
+
+
+def plan_head_reservation(
+    case: dict,
+    target_pools: dict,
+    leases: Iterable[tuple[tuple[dict, ...], float | None]],
+    *,
+    static_excluded: Iterable[tuple[str, int]] = (),
+    blocked_resources: Iterable[tuple[str, int]] = (),
+) -> HeadReservation | None:
+    """Compute a logical EASY-backfill shadow reservation, or None if impossible."""
+    pool = target_pools[case["pool"]]
+    static = set(static_excluded)
+    if not candidates(case, target_pools, exclude_resources=static, limit=1):
+        return None
+    pinned = static | set(blocked_resources)
+    all_leases = list(leases)
+    unknown = [alloc for alloc, end in all_leases if end is None]
+    known = sorted(
+        ((alloc, end) for alloc, end in all_leases if end is not None),
+        key=lambda item: item[1],
+    )
+    now_busy = busy_resources_for_pool(
+        pool, (alloc for alloc, _ in all_leases), extra_busy=pinned
+    )
+    # Untracked external lock or transient hold -> stay strictly FIFO without shielding.
+    if candidates(case, target_pools, exclude_resources=now_busy, limit=1):
+        return HeadReservation(shadow_time=None)
+    all_pool_keys = {
+        (host["host_id"], d)
+        for host in pool.get("nodes", [])
+        for d in _host_device_ids(host)
+    }
+    remaining = len(known)
+    for batch_end, group in groupby(known, key=lambda item: item[1]):
+        batch = [alloc for alloc, _ in group]
+        remaining -= len(batch)
+        still_active = (
+            *unknown,
+            *(alloc for alloc, _ in known[len(known) - remaining :]),
+        )
+        sim_busy = busy_resources_for_pool(pool, still_active, extra_busy=pinned)
+        opts = candidates(case, target_pools, exclude_resources=sim_busy, limit=32)
+        if not opts:
+            continue
+        chosen = None
+        atomic = False
+        for alloc in batch:
+            atomic_exclude = (all_pool_keys - set(resource_keys(alloc))) | sim_busy
+            atomic_opts = candidates(
+                case, target_pools, exclude_resources=atomic_exclude, limit=1
+            )
+            if atomic_opts:
+                chosen, atomic = atomic_opts[0], True
+                break
+        if chosen is None:
+            chosen = max(
+                opts,
+                key=lambda alloc: sum(
+                    1 for key in resource_keys(alloc) if key not in now_busy
+                ),
+            )
+        chosen_hosts = {entry["host_id"] for entry in chosen}
+        shield_keys = frozenset(
+            key
+            for key in busy_resources_for_pool(pool, (*still_active, chosen))
+            if key[0] in chosen_hosts
+        )
+        return HeadReservation(
+            shadow_time=batch_end, shield_keys=shield_keys, atomic_release=atomic
+        )
+    return HeadReservation(shadow_time=None)
