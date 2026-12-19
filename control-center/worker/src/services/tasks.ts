@@ -12,19 +12,19 @@ import type {
 import {auditStatement} from "./audit";
 import {isPoolVisible, loadLatestPools, type Pools} from "./deviceState";
 import {
-  array, ASSETS_GROUP, CLI_GIT_REF, CLI_IMAGE_REF, CLI_POOL, CLI_TASK_STATUSES, CLI_USER_ID, CLI_VERSION_ID,
-  ENV_KEY, IMAGE_DIGEST, integer, invalid, member, nullableInt, nullableString, object, POOL,
-  REPO, RUN_ID, SHA40, string,
+  array, ASSETS_GROUP, CLI_CONTRACT, CLI_GIT_REF, CLI_IMAGE_REF, CLI_POOL, CLI_TASK_STATUSES, CLI_USER_ID,
+  CLI_VERSION_ID, CMD_CTRL_CHAR, CTRL_CHAR, ENV_KEY, IMAGE_DIGEST, integer, invalid, member, nullableInt,
+  nullableString, object, POOL, REPO, RUN_ID, SHA40, string,
 } from "../utils/validate";
 
 export const MAX_RUNNING_PER_USER = 2;
 export const MAX_UNFINISHED_PER_USER = 4;
 
-const MAX_NNODES = 16;
-const MAX_NGPUS_PER_NODE = 16;
+const MAX_NNODES = CLI_CONTRACT.max_nnodes;
+const MAX_NGPUS_PER_NODE = CLI_CONTRACT.max_ngpus_per_node;
 const DEFAULT_TIMEOUT_MINUTE = 15;
 const DEFAULT_TIMEOUT_LIMIT_MINUTE = 30;
-const MAX_TIMEOUT_MINUTE = 1440;
+const MAX_TIMEOUT_MINUTE = CLI_CONTRACT.max_timeout_minute;
 const REPORT_CAS_ATTEMPTS = 3;
 
 export function resolveEffectiveTimeoutLimitMin(
@@ -68,11 +68,17 @@ const WORKER_REPORT_STATUSES = [
 ] as const;
 
 const NO_CTRL = /^[^\x00-\x1f\x7f]+$/;
-const NO_CMD_CTRL = /^[^\x00-\x08\x0b-\x1f\x7f]+$/;
-const NO_ENV_CTRL = /^[^\x00-\x1f\x7f]*$/;
-const MAX_ENV_KEYS = 128;
-const MAX_SUBMIT_MS = 3_600_000;
-const FORBIDDEN_ENV_KEYS = new Set(["BASH_ENV", "ENV", "SHELLOPTS", "IFS"]);
+const MAX_TASK_NAME_BYTES = CLI_CONTRACT.max_task_name_bytes;
+const MAX_CMD_BYTES = CLI_CONTRACT.max_cmd_bytes;
+const MAX_ENV_KEYS = CLI_CONTRACT.max_env_keys;
+const MAX_ENV_VAL_BYTES = CLI_CONTRACT.max_env_val_bytes;
+const MAX_ENV_JSON_BYTES = CLI_CONTRACT.max_env_json_bytes;
+const MAX_IMAGE_REF_BYTES = CLI_CONTRACT.max_image_ref_bytes;
+const MAX_SUBMIT_MS = CLI_CONTRACT.max_submit_ms;
+const MAX_LIST_LIMIT = CLI_CONTRACT.max_list_limit;
+const FORBIDDEN_ENV_KEYS = new Set<string>(CLI_CONTRACT.forbidden_env_keys);
+const FORBIDDEN_ENV_KEY_PREFIXES: readonly string[] = CLI_CONTRACT.forbidden_env_key_prefixes;
+const FORBIDDEN_ENV_VAL_SUBSTRINGS: readonly string[] = CLI_CONTRACT.forbidden_env_val_substrings;
 const RANK_KEY = /^[0-9]{1,2}$/;
 
 export const STAGE_TIMING_SPECS: readonly {key: StageTimingKey; label: string; sla_ms: number}[] = [
@@ -189,8 +195,10 @@ function requireHeaderUserId(context: Context, input?: Record<string, unknown>):
 }
 
 function parseTaskName(raw: unknown): string {
-  if (typeof raw !== "string" || !NO_CTRL.test(raw)) invalid("task_name");
-  return string(raw.trim(), "task_name", 128, NO_CTRL);
+  if (typeof raw !== "string" || CTRL_CHAR.test(raw)) invalid("task_name");
+  const trimmed = string(raw.trim(), "task_name", MAX_TASK_NAME_BYTES);
+  if (!trimmed) invalid("task_name");
+  return trimmed;
 }
 
 function parseCommands(raw: unknown, nnodes: number): string {
@@ -200,8 +208,8 @@ function parseCommands(raw: unknown, nnodes: number): string {
   for (let rank = 0; rank < nnodes; rank += 1) {
     const key = String(rank);
     if (!Object.hasOwn(map, key)) invalid("commands");
-    const cmd = string(map[key], "command", 4096, NO_CMD_CTRL);
-    if (!cmd.trim()) invalid("command");
+    const cmd = string(map[key], "command", MAX_CMD_BYTES);
+    if (!cmd.trim() || CMD_CTRL_CHAR.test(cmd)) invalid("command");
     normalized[key] = cmd;
   }
   return JSON.stringify(normalized);
@@ -214,9 +222,13 @@ function parseEnvMap(raw: unknown, field: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [key, val] of entries) {
     string(key, `${field} key`, 128, ENV_KEY);
-    if (key.startsWith("BASH_FUNC_") || FORBIDDEN_ENV_KEYS.has(key)) invalid(`${field} key`);
-    const cleanVal = string(val, `${field} value`, 4096, NO_ENV_CTRL);
-    if (cleanVal.includes("$(") || cleanVal.includes("`")) invalid(`${field} value`);
+    if (FORBIDDEN_ENV_KEY_PREFIXES.some(p => key.startsWith(p)) || FORBIDDEN_ENV_KEYS.has(key)) {
+      invalid(`${field} key`);
+    }
+    const cleanVal = string(val, `${field} value`, MAX_ENV_VAL_BYTES);
+    if (CTRL_CHAR.test(cleanVal) || FORBIDDEN_ENV_VAL_SUBSTRINGS.some(tok => cleanVal.includes(tok))) {
+      invalid(`${field} value`);
+    }
     out[key] = cleanVal;
   }
   return out;
@@ -239,7 +251,7 @@ function parseEnv(raw: unknown, nnodes: number): string {
     }
   }
   const serialized = JSON.stringify(normalized);
-  if (new TextEncoder().encode(serialized).length > 32 * 1024) invalid("env");
+  if (new TextEncoder().encode(serialized).length > MAX_ENV_JSON_BYTES) invalid("env");
   return serialized;
 }
 
@@ -463,7 +475,7 @@ export async function submitCliTask(context: Context, input: Record<string, unkn
   const nnodes = integer(input.nnodes ?? 1, "nnodes", 1, MAX_NNODES);
   const ngpusPerNode = integer(input.ngpus_per_node ?? 8, "ngpus_per_node", 1, MAX_NGPUS_PER_NODE);
   const requestedTimeout = integer(input.timeout_minute ?? DEFAULT_TIMEOUT_MINUTE, "timeout_minute", 1, MAX_TIMEOUT_MINUTE);
-  const imageRef = string(input.image_ref, "image_ref", 512, CLI_IMAGE_REF);
+  const imageRef = string(input.image_ref, "image_ref", MAX_IMAGE_REF_BYTES, CLI_IMAGE_REF);
   const imageDigest = string(input.image_digest, "image_digest", 128, IMAGE_DIGEST);
   const giteaRepo = string(input.gitea_repo, "gitea_repo", 256, REPO);
   if (giteaRepo.includes("..")) invalid("gitea_repo");
@@ -499,7 +511,7 @@ export async function listCliTasks(context: Context, options: {publicView?: bool
   const statuses = parseStatusFilter(statusRaw);
 
   const limit = limitRaw == null ? 200 : Number(limitRaw);
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT) {
     throw new HttpError(400, "INVALID_LIMIT");
   }
 

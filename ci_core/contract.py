@@ -9,6 +9,19 @@ import hashlib
 import json
 import os
 import re
+from pathlib import Path
+
+_CLI_CONTRACT = json.loads(
+    (
+        Path(__file__).resolve().parents[1] / "lite_actions_cli" / "contract.json"
+    ).read_text(encoding="utf-8")
+)
+_CLI_PATTERNS = _CLI_CONTRACT["patterns"]
+
+
+def _cli_re(name: str) -> re.Pattern[str]:
+    return re.compile(rf"^(?:{_CLI_PATTERNS[name]})\Z")
+
 
 # A distinct worker process can serve vLLM, sharing physical resource locks
 # with the existing TorchTitan worker. The default remains backwards compatible.
@@ -34,9 +47,7 @@ def canonical_repo(repo):
 
 
 REPO = canonical_repo(os.environ.get("LITE_ACTIONS_MODEL_REPO", TORCHTITAN_REPO))
-REPOSITORY = re.compile(
-    r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}/[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z"
-)
+REPOSITORY = _cli_re("repo")
 if not REPOSITORY.fullmatch(REPO):
     raise ValueError("unsupported model repository")
 
@@ -87,7 +98,7 @@ WORKER_ZONES = frozenset({"blue", "yellow"})
 WORKERS = WORKER_ZONES
 TEST_WORKER_ID = re.compile(r"^(blue|yellow)-test-id([0-9]{1,20})a([0-9]{1,4})\Z")
 TARGET_TEST_SUFFIX = re.compile(r"^id([0-9]{1,20})a([0-9]{1,4})\Z")
-SHA40 = re.compile(r"^[0-9a-f]{40}\Z")
+SHA40 = _cli_re("sha40")
 TEST = re.compile(r"[a-z][a-z0-9_]{0,79}\Z")
 LIFECYCLE_KINDS = frozenset({"test_worker_deploy", "test_worker_cleanup"})
 CLI_PROVIDER = "lite-cli"
@@ -97,29 +108,32 @@ def is_valid_cli_repo(repo) -> bool:
     return isinstance(repo, str) and bool(REPOSITORY.fullmatch(repo))
 
 
-CLI_IMAGE_REF = re.compile(
-    r"^(?!.*(?:\.\.|//))[A-Za-z0-9][A-Za-z0-9._:/-]{0,440}@sha256:[0-9a-f]{64}\Z"
-)
+CLI_IMAGE_REF = _cli_re("image_ref")
 PLAN_IMAGE_REPO_KEY = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")
 PLAN_IMAGE_KEYS = frozenset(
     {"dockerfile", "context", "build_args", "dependencies", "repo_key"}
 )
 MAX_PLAN_DEPENDENCIES = 256
-CLI_GIT_REF = re.compile(r"^refs/runs/[A-Za-z0-9_-]{1,128}\Z")
-CLI_VERSION_ID = re.compile(r"^[0-9a-f]{12,64}\Z")
-ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
-CLI_USER = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
-CLI_TASK_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
-CLI_FORBIDDEN_ENV_KEYS = frozenset({"BASH_ENV", "ENV", "SHELLOPTS", "IFS"})
-CLI_POOL = re.compile(r"^[a-z][a-z0-9_-]{0,63}\Z")
-CLI_CMD_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
-CLI_MAX_NODES = 16
-CLI_MAX_GPUS_PER_NODE = 16
-CLI_MAX_TIMEOUT_MINUTES = 1440
-MAX_ENV_KEYS = 128
-CLI_MAX_CMD_LEN = 4096
-MAX_ENV_VAL_LEN = 4096
-CLI_MAX_ENV_JSON_BYTES = 32 * 1024
+CLI_GIT_REF = _cli_re("git_ref")
+CLI_VERSION_ID = _cli_re("version_id")
+ENV_KEY_RE = _cli_re("env_key")
+CLI_USER = _cli_re("user_id")
+CLI_TASK_ID = _cli_re("task_id")
+CLI_FORBIDDEN_ENV_KEYS = frozenset(_CLI_CONTRACT["forbidden_env_keys"])
+CLI_FORBIDDEN_ENV_KEY_PREFIXES = tuple(_CLI_CONTRACT["forbidden_env_key_prefixes"])
+CLI_FORBIDDEN_ENV_VAL_SUBSTRINGS = tuple(_CLI_CONTRACT["forbidden_env_val_substrings"])
+CLI_POOL = _cli_re("cli_pool")
+CLI_CTRL_RE = re.compile(_CLI_PATTERNS["ctrl_char"])
+CLI_CMD_CTRL_RE = re.compile(_CLI_PATTERNS["cmd_ctrl_char"])
+CLI_MAX_NODES = _CLI_CONTRACT["max_nnodes"]
+CLI_MAX_GPUS_PER_NODE = _CLI_CONTRACT["max_ngpus_per_node"]
+CLI_MAX_TIMEOUT_MINUTES = _CLI_CONTRACT["max_timeout_minute"]
+MAX_ENV_KEYS = _CLI_CONTRACT["max_env_keys"]
+CLI_MAX_CMD_LEN = _CLI_CONTRACT["max_cmd_bytes"]
+MAX_ENV_VAL_LEN = _CLI_CONTRACT["max_env_val_bytes"]
+CLI_MAX_ENV_JSON_BYTES = _CLI_CONTRACT["max_env_json_bytes"]
+CLI_MAX_IMAGE_REF_BYTES = _CLI_CONTRACT["max_image_ref_bytes"]
+CLI_MAX_SUBMIT_MS = _CLI_CONTRACT["max_submit_ms"]
 KINDS = {
     "train",
     "npu_smoke",
@@ -279,13 +293,12 @@ def validate_env_map(
         if (
             not isinstance(key, str)
             or not ENV_KEY_RE.fullmatch(key)
-            or key.startswith("BASH_FUNC_")
+            or key.startswith(CLI_FORBIDDEN_ENV_KEY_PREFIXES)
             or key in reserved
             or not isinstance(value, str)
             or len(value.encode("utf-8")) > MAX_ENV_VAL_LEN
-            or any(ord(c) < 32 or ord(c) == 127 for c in value)
-            or "$(" in value
-            or "`" in value
+            or CLI_CTRL_RE.search(value)
+            or any(tok in value for tok in CLI_FORBIDDEN_ENV_VAL_SUBSTRINGS)
         ):
             raise ValueError(f"invalid {context} entry: {key}")
         cleaned[key] = value
@@ -368,7 +381,7 @@ def validate_cli_payload(cli, *, nodes, ngpu, timeout_seconds, run=None):
     image_ref = cli["image_ref"]
     if (
         not isinstance(image_ref, str)
-        or len(image_ref) > 512
+        or len(image_ref.encode("utf-8")) > CLI_MAX_IMAGE_REF_BYTES
         or not CLI_IMAGE_REF.fullmatch(image_ref)
     ):
         raise ValueError("invalid cli image_ref")
@@ -467,7 +480,10 @@ def validate_cli_payload(cli, *, nodes, ngpu, timeout_seconds, run=None):
         result["task_id"] = task_id
     if "submit_ms" in cli:
         submit_ms = cli["submit_ms"]
-        if type(submit_ms) not in (int, float) or not 0 <= submit_ms <= 3600000:
+        if (
+            type(submit_ms) not in (int, float)
+            or not 0 <= submit_ms <= CLI_MAX_SUBMIT_MS
+        ):
             raise ValueError("invalid cli submit_ms")
         result["submit_ms"] = submit_ms
     return result
