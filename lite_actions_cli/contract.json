@@ -1,0 +1,55 @@
+{
+  "max_nnodes": 16,
+  "max_ngpus_per_node": 16,
+  "max_timeout_minute": 1440,
+  "max_task_name_bytes": 128,
+  "max_cmd_bytes": 4096,
+  "max_env_keys": 128,
+  "max_env_val_bytes": 4096,
+  "max_env_json_bytes": 32768,
+  "max_image_ref_bytes": 512,
+  "max_submit_ms": 3600000,
+  "max_list_limit": 500,
+  "forbidden_env_keys": [
+    "BASH_ENV",
+    "ENV",
+    "SHELLOPTS",
+    "IFS"
+  ],
+  "forbidden_env_key_prefixes": [
+    "BASH_FUNC_"
+  ],
+  "forbidden_env_val_substrings": [
+    "$(",
+    "`"
+  ],
+  "list_statuses": [
+    "all",
+    "active",
+    "finished",
+    "queued",
+    "staging",
+    "running",
+    "cancelling",
+    "passed",
+    "failed",
+    "timed_out",
+    "cancelled"
+  ],
+  "patterns": {
+    "cli_pool": "[a-z][a-z0-9_-]{0,63}",
+    "pool_filter": "[A-Za-z0-9_.-]{1,64}",
+    "repo": "[A-Za-z0-9][A-Za-z0-9_.-]{0,127}/[A-Za-z0-9][A-Za-z0-9_.-]{0,127}",
+    "task_id": "[A-Za-z0-9_-]{1,128}",
+    "user_id": "[A-Za-z0-9_-]{1,64}",
+    "version_id": "[0-9a-f]{12,64}",
+    "git_ref": "refs/runs/[A-Za-z0-9_-]{1,128}",
+    "sha40": "[0-9a-f]{40}",
+    "image_digest": "sha256:[0-9a-f]{64}",
+    "image_ref": "(?!.*(?:\\.\\.|//))[A-Za-z0-9][A-Za-z0-9._:/-]{0,440}@sha256:[0-9a-f]{64}",
+    "env_key": "[A-Za-z_][A-Za-z0-9_]{0,127}",
+    "rank": "0|[1-9][0-9]*",
+    "ctrl_char": "[\\u0000-\\u001f\\u007f]",
+    "cmd_ctrl_char": "[\\u0000-\\u0008\\u000b-\\u001f\\u007f]"
+  }
+}

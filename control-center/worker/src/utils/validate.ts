@@ -1,4 +1,11 @@
+import cliContract from "../../../../lite_actions_cli/contract.json";
 import {HttpError} from "../router";
+
+export const CLI_CONTRACT = cliContract;
+
+function fullmatchRe(pattern: string): RegExp {
+  return new RegExp(`^(?:${pattern})$`);
+}
 
 export function invalid(message: string): never {
   throw new HttpError(400, "INVALID_INPUT", message);
@@ -31,19 +38,24 @@ export function nullableInt(value: unknown, field: string, min = 0): number | nu
 export function nullableString(value: unknown, field: string, max: number, pattern?: RegExp): string | null {
   return value == null ? null : string(value, field, max, pattern);
 }
-export const REPO = /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/;
-export const RUN_ID = /^[A-Za-z0-9_-]{1,128}$/;
+export const REPO = fullmatchRe(cliContract.patterns.repo);
+export const RUN_ID = fullmatchRe(cliContract.patterns.task_id);
 export const POOL = /^[A-Za-z0-9_.-]{0,64}$/;
+export const CLI_POOL = fullmatchRe(cliContract.patterns.cli_pool);
+export const ENV_KEY = fullmatchRe(cliContract.patterns.env_key);
 export const CASE_ID = /^case_[0-9]{3}_[a-z][a-z0-9_]{0,79}$/;
 export const TID = /^[a-f0-9]{12}$/;
 export const TEST_WORKER_ID = /^(blue|yellow)-test-id[0-9]{1,20}a[0-9]{1,4}$/;
-export const SHA40 = /^[0-9a-f]{40}$/;
-export const CLI_VERSION_ID = /^[a-f0-9]{12,64}$/;
-export const CLI_USER_ID = /^[A-Za-z0-9_-]{1,64}$/;
+export const SHA40 = fullmatchRe(cliContract.patterns.sha40);
+export const CLI_VERSION_ID = fullmatchRe(cliContract.patterns.version_id);
+export const CLI_USER_ID = fullmatchRe(cliContract.patterns.user_id);
 export const ASSETS_GROUP = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-export const IMAGE_DIGEST = /^sha256:[a-f0-9]{64}$/;
-export const CLI_IMAGE_REF = /^(?!.*(?:\.\.|\/\/))[A-Za-z0-9][A-Za-z0-9._:/-]{0,440}@sha256:[a-f0-9]{64}$/;
-export const CLI_GIT_REF = /^refs\/runs\/[A-Za-z0-9_-]{1,128}$/;
+export const IMAGE_DIGEST = fullmatchRe(cliContract.patterns.image_digest);
+export const CLI_IMAGE_REF = fullmatchRe(cliContract.patterns.image_ref);
+export const CLI_GIT_REF = fullmatchRe(cliContract.patterns.git_ref);
+export const RANK_KEY = fullmatchRe(cliContract.patterns.rank);
+export const CTRL_CHAR = new RegExp(cliContract.patterns.ctrl_char);
+export const CMD_CTRL_CHAR = new RegExp(cliContract.patterns.cmd_ctrl_char);
 export const CLI_TASK_STATUSES = [
   "queued", "staging", "running", "cancelling", "passed", "failed", "timed_out", "cancelled",
 ] as const;

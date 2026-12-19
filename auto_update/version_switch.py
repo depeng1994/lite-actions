@@ -140,6 +140,15 @@ def build_control_center(release_dir: Path) -> Path:
         or not (worker_dir / "migrations").is_dir()
     ):
         raise SwitchError("control_center_missing_files")
+    cli_dir = release_dir / "lite_actions_cli"
+    cli_contract = cli_dir / "contract.json"
+    if (
+        cli_dir.is_symlink()
+        or not cli_dir.is_dir()
+        or cli_contract.is_symlink()
+        or not cli_contract.is_file()
+    ):
+        raise SwitchError("control_center_missing_files")
     node_bin = shutil.which("node", path=_BUILD_PATH)
     if not node_bin:
         raise SwitchError("node_not_found")
@@ -196,7 +205,7 @@ def build_control_center(release_dir: Path) -> Path:
 
 
 def control_center_changed(release_dir: Path, old_sha: str, target_sha: str) -> bool:
-    """Return True if control-center/worker changed between old_sha and target_sha."""
+    """Return True if control-center/worker or shared CLI contract changed."""
     if not (_SHA.fullmatch(old_sha) and _SHA.fullmatch(target_sha)):
         return True
     try:
@@ -210,6 +219,7 @@ def control_center_changed(release_dir: Path, old_sha: str, target_sha: str) -> 
                 target_sha,
                 "--",
                 "control-center/worker",
+                "lite_actions_cli/contract.json",
             ],
             timeout=15,
         )

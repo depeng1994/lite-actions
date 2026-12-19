@@ -12,19 +12,19 @@ import type {
 import {auditStatement} from "./audit";
 import {isPoolVisible, loadLatestPools, type Pools} from "./deviceState";
 import {
-  array, ASSETS_GROUP, CLI_GIT_REF, CLI_IMAGE_REF, CLI_TASK_STATUSES, CLI_USER_ID, CLI_VERSION_ID,
-  IMAGE_DIGEST, integer, invalid, member, nullableInt, nullableString, object, POOL,
-  REPO, RUN_ID, SHA40, string,
+  array, ASSETS_GROUP, CLI_CONTRACT, CLI_GIT_REF, CLI_IMAGE_REF, CLI_POOL, CLI_TASK_STATUSES, CLI_USER_ID,
+  CLI_VERSION_ID, CMD_CTRL_CHAR, CTRL_CHAR, ENV_KEY, IMAGE_DIGEST, integer, invalid, member, nullableInt,
+  object, POOL, RANK_KEY, REPO, RUN_ID, SHA40, string,
 } from "../utils/validate";
 
 export const MAX_RUNNING_PER_USER = 2;
 export const MAX_UNFINISHED_PER_USER = 4;
 
-const MAX_NNODES = 16;
-const MAX_NGPUS_PER_NODE = 16;
+const MAX_NNODES = CLI_CONTRACT.max_nnodes;
+const MAX_NGPUS_PER_NODE = CLI_CONTRACT.max_ngpus_per_node;
 const DEFAULT_TIMEOUT_MINUTE = 15;
 const DEFAULT_TIMEOUT_LIMIT_MINUTE = 30;
-const MAX_TIMEOUT_MINUTE = 1440;
+const MAX_TIMEOUT_MINUTE = CLI_CONTRACT.max_timeout_minute;
 const REPORT_CAS_ATTEMPTS = 3;
 
 export function resolveEffectiveTimeoutLimitMin(
@@ -67,8 +67,17 @@ const WORKER_REPORT_STATUSES = [
   "queued", "staging", "running", "passed", "failed", "timed_out", "cancelled",
 ] as const;
 
-const NO_CTRL = /^[^\x00-\x1f\x7f]+$/;
-const RANK_KEY = /^[0-9]{1,2}$/;
+const MAX_TASK_NAME_BYTES = CLI_CONTRACT.max_task_name_bytes;
+const MAX_CMD_BYTES = CLI_CONTRACT.max_cmd_bytes;
+const MAX_ENV_KEYS = CLI_CONTRACT.max_env_keys;
+const MAX_ENV_VAL_BYTES = CLI_CONTRACT.max_env_val_bytes;
+const MAX_ENV_JSON_BYTES = CLI_CONTRACT.max_env_json_bytes;
+const MAX_IMAGE_REF_BYTES = CLI_CONTRACT.max_image_ref_bytes;
+const MAX_SUBMIT_MS = CLI_CONTRACT.max_submit_ms;
+const MAX_LIST_LIMIT = CLI_CONTRACT.max_list_limit;
+const FORBIDDEN_ENV_KEYS = new Set<string>(CLI_CONTRACT.forbidden_env_keys);
+const FORBIDDEN_ENV_KEY_PREFIXES: readonly string[] = CLI_CONTRACT.forbidden_env_key_prefixes;
+const FORBIDDEN_ENV_VAL_SUBSTRINGS: readonly string[] = CLI_CONTRACT.forbidden_env_val_substrings;
 
 export const STAGE_TIMING_SPECS: readonly {key: StageTimingKey; label: string; sla_ms: number}[] = [
   {key: "submit_ms", label: "提交", sla_ms: 15_000},
@@ -183,6 +192,13 @@ function requireHeaderUserId(context: Context, input?: Record<string, unknown>):
   return headerUser;
 }
 
+function parseTaskName(raw: unknown): string {
+  if (typeof raw !== "string" || CTRL_CHAR.test(raw)) invalid("task_name");
+  const trimmed = string(raw.trim(), "task_name", MAX_TASK_NAME_BYTES);
+  if (!trimmed) invalid("task_name");
+  return trimmed;
+}
+
 function parseCommands(raw: unknown, nnodes: number): string {
   const map = object(raw, "commands");
   if (Object.keys(map).length !== nnodes) invalid("commands");
@@ -190,40 +206,50 @@ function parseCommands(raw: unknown, nnodes: number): string {
   for (let rank = 0; rank < nnodes; rank += 1) {
     const key = String(rank);
     if (!Object.hasOwn(map, key)) invalid("commands");
-    const cmd = string(map[key], "command", 4096);
-    if (!cmd.trim()) invalid("command");
+    const cmd = string(map[key], "command", MAX_CMD_BYTES);
+    if (!cmd.trim() || CMD_CTRL_CHAR.test(cmd)) invalid("command");
     normalized[key] = cmd;
   }
   return JSON.stringify(normalized);
 }
 
-function parseStringMap(raw: unknown, field: string): Record<string, string> {
+function parseEnvMap(raw: unknown, field: string): Record<string, string> {
   const obj = object(raw, field);
+  const entries = Object.entries(obj);
+  if (entries.length > MAX_ENV_KEYS) invalid(field);
   const out: Record<string, string> = {};
-  for (const [key, val] of Object.entries(obj)) {
-    string(key, `${field} key`, 128, NO_CTRL);
-    out[key] = string(val, `${field} value`, 4096);
+  for (const [key, val] of entries) {
+    string(key, `${field} key`, 128, ENV_KEY);
+    if (FORBIDDEN_ENV_KEY_PREFIXES.some(p => key.startsWith(p)) || FORBIDDEN_ENV_KEYS.has(key)) {
+      invalid(`${field} key`);
+    }
+    const cleanVal = string(val, `${field} value`, MAX_ENV_VAL_BYTES);
+    if (CTRL_CHAR.test(cleanVal) || FORBIDDEN_ENV_VAL_SUBSTRINGS.some(tok => cleanVal.includes(tok))) {
+      invalid(`${field} value`);
+    }
+    out[key] = cleanVal;
   }
   return out;
 }
 
 /** Canonical CLI env schema: {} or {global?: Record<string, string>, nodes?: Record<rank, Record<string, string>>}. */
-function parseEnv(raw: unknown): string {
+function parseEnv(raw: unknown, nnodes: number): string {
   if (raw === undefined || raw === null) return "{}";
   const obj = object(raw, "env");
   if (Object.keys(obj).some(key => key !== "global" && key !== "nodes")) invalid("env");
   const normalized: {global?: Record<string, string>; nodes?: Record<string, Record<string, string>>} = {};
-  if (obj.global !== undefined) normalized.global = parseStringMap(obj.global, "env.global");
+  if (obj.global !== undefined) normalized.global = parseEnvMap(obj.global, "env.global");
   if (obj.nodes !== undefined) {
     const nodes = object(obj.nodes, "env.nodes");
+    const expectedRanks = new Set(Array.from({length: nnodes}, (_, i) => String(i)));
     normalized.nodes = {};
     for (const [rank, values] of Object.entries(nodes)) {
-      string(rank, "env.nodes rank", 4, RANK_KEY);
-      normalized.nodes[rank] = parseStringMap(values, `env.nodes.${rank}`);
+      if (!expectedRanks.has(rank)) invalid("env.nodes rank");
+      normalized.nodes[rank] = parseEnvMap(values, `env.nodes.${rank}`);
     }
   }
   const serialized = JSON.stringify(normalized);
-  if (new TextEncoder().encode(serialized).length > 32 * 1024) invalid("env");
+  if (new TextEncoder().encode(serialized).length > MAX_ENV_JSON_BYTES) invalid("env");
   return serialized;
 }
 
@@ -240,13 +266,20 @@ function parseStageTimings(raw: unknown): Record<string, number> {
   for (const [key, value] of Object.entries(obj)) {
     if (!STAGE_TIMING_KEYS.has(key)) continue;
     if (typeof value !== "number" || !Number.isFinite(value) || value < 0) invalid("stage_timings");
+    if (key === "submit_ms" && value > MAX_SUBMIT_MS) invalid("stage_timings");
     result[key] = Number(value.toFixed(4));
   }
   return result;
 }
 
+function nonEmptyNoCtrl(raw: unknown, field: string, max: number): string {
+  const val = string(raw, field, max);
+  if (!val || CTRL_CHAR.test(val)) invalid(field);
+  return val;
+}
+
 function parseAllocatedNodes(raw: unknown): string[] {
-  return array(raw, "allocated_nodes", 256).map(item => string(item, "allocated_node", 128, NO_CTRL));
+  return array(raw, "allocated_nodes", 256).map(item => nonEmptyNoCtrl(item, "allocated_node", 128));
 }
 
 function parseExitCodes(raw: unknown): Record<string, number> {
@@ -441,20 +474,20 @@ export async function submitCliTask(context: Context, input: Record<string, unkn
   }
   const userId = requireHeaderUserId(context, input);
   const versionId = string(input.version_id, "version_id", 64, CLI_VERSION_ID);
-  const taskName = string(typeof input.task_name === "string" ? input.task_name.trim() : input.task_name, "task_name", 128, NO_CTRL);
-  const pool = string(input.pool, "pool", 64, POOL);
-  if (!pool) invalid("pool");
+  const taskName = parseTaskName(input.task_name);
+  const pool = string(input.pool, "pool", 64, CLI_POOL);
   const nnodes = integer(input.nnodes ?? 1, "nnodes", 1, MAX_NNODES);
   const ngpusPerNode = integer(input.ngpus_per_node ?? 8, "ngpus_per_node", 1, MAX_NGPUS_PER_NODE);
   const requestedTimeout = integer(input.timeout_minute ?? DEFAULT_TIMEOUT_MINUTE, "timeout_minute", 1, MAX_TIMEOUT_MINUTE);
-  const imageRef = string(input.image_ref, "image_ref", 512, CLI_IMAGE_REF);
+  const imageRef = string(input.image_ref, "image_ref", MAX_IMAGE_REF_BYTES, CLI_IMAGE_REF);
   const imageDigest = string(input.image_digest, "image_digest", 128, IMAGE_DIGEST);
+  if (!imageRef.endsWith(`@${imageDigest}`)) invalid("image_digest");
   const giteaRepo = string(input.gitea_repo, "gitea_repo", 256, REPO);
   if (giteaRepo.includes("..")) invalid("gitea_repo");
   const gitRef = string(input.git_ref, "git_ref", 256, CLI_GIT_REF);
   const gitCommit = string(input.git_commit, "git_commit", 64, SHA40);
   const commandsJson = parseCommands(input.commands, nnodes);
-  const envJson = parseEnv(input.env);
+  const envJson = parseEnv(input.env, nnodes);
   const assetsGroup = parseAssetsGroup(input.assets_group);
   const stageTimingsJson = JSON.stringify(parseStageTimings(input.stage_timings));
   const explicitTaskId = input.task_id !== undefined && input.task_id !== null
@@ -483,7 +516,7 @@ export async function listCliTasks(context: Context, options: {publicView?: bool
   const statuses = parseStatusFilter(statusRaw);
 
   const limit = limitRaw == null ? 200 : Number(limitRaw);
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT) {
     throw new HttpError(400, "INVALID_LIMIT");
   }
 
@@ -623,13 +656,10 @@ export async function resubmitCliTask(context: Context, idOrVersion: string, inp
     throw new HttpError(409, "TASK_ID_CONFLICT", "Resubmit requires a fresh task_id");
   }
 
-  const taskName = input.task_name !== undefined && input.task_name !== null
-    ? string(String(input.task_name).trim(), "task_name", 128, NO_CTRL)
-    : source.task_name;
-  const pool = input.pool !== undefined && input.pool !== null
-    ? string(input.pool, "pool", 64, POOL)
-    : source.pool;
-  if (!pool) invalid("pool");
+  const taskName = parseTaskName(input.task_name !== undefined && input.task_name !== null ? input.task_name : source.task_name);
+  const pool = string(input.pool !== undefined && input.pool !== null ? input.pool : source.pool, "pool", 64, CLI_POOL);
+  const commandsJson = parseCommands(safeParseJson<unknown>(source.commands_json, null), source.nnodes);
+  const envJson = parseEnv(safeParseJson<unknown>(source.env_json, null), source.nnodes);
 
   const {created, row} = await insertQueuedCliTask(db, {
     explicitTaskId,
@@ -645,8 +675,8 @@ export async function resubmitCliTask(context: Context, idOrVersion: string, inp
     giteaRepo: source.gitea_repo,
     gitRef: source.git_ref,
     gitCommit: source.git_commit,
-    commandsJson: source.commands_json,
-    envJson: source.env_json,
+    commandsJson,
+    envJson,
     assetsGroup: null,
     stageTimingsJson: "{}",
   }, context.now);
@@ -729,7 +759,7 @@ export async function reportWorkerCliTask(context: Context, taskId: string, inpu
     : null;
   const hasResultDir = input.result_dir !== undefined;
   const resultDir = hasResultDir
-    ? nullableString(input.result_dir, "result_dir", 512, NO_CTRL)
+    ? (input.result_dir == null ? null : nonEmptyNoCtrl(input.result_dir, "result_dir", 512))
     : undefined;
   const hasAssetsGroup = input.assets_group !== undefined;
   const incomingAssetsGroup = hasAssetsGroup ? parseAssetsGroup(input.assets_group) : undefined;
@@ -848,7 +878,7 @@ export async function getCliTaskTimings(context: Context): Promise<TaskTimingsSu
 
   if (poolParam && !POOL.test(poolParam)) throw new HttpError(400, "INVALID_POOL");
   const limit = limitRaw == null || limitRaw === "" ? 50 : Number(limitRaw);
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) throw new HttpError(400, "INVALID_LIMIT");
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT) throw new HttpError(400, "INVALID_LIMIT");
 
   const whereSql = poolParam ? "WHERE pool=?" : "";
   const binds = poolParam ? [poolParam, limit] : [limit];

@@ -7,6 +7,7 @@ RUN npm run build --prefix control-center/web
 
 COPY control-center/worker/package*.json ./control-center/worker/
 RUN npm ci --prefix control-center/worker
+COPY lite_actions_cli/contract.json ./lite_actions_cli/contract.json
 COPY control-center/worker ./control-center/worker
 RUN npm run build:node --prefix control-center/worker
 
