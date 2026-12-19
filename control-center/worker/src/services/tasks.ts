@@ -12,8 +12,8 @@ import type {
 import {auditStatement} from "./audit";
 import {isPoolVisible, loadLatestPools, type Pools} from "./deviceState";
 import {
-  array, ASSETS_GROUP, CLI_GIT_REF, CLI_IMAGE_REF, CLI_TASK_STATUSES, CLI_USER_ID, CLI_VERSION_ID,
-  IMAGE_DIGEST, integer, invalid, member, nullableInt, nullableString, object, POOL,
+  array, ASSETS_GROUP, CLI_GIT_REF, CLI_IMAGE_REF, CLI_POOL, CLI_TASK_STATUSES, CLI_USER_ID, CLI_VERSION_ID,
+  ENV_KEY, IMAGE_DIGEST, integer, invalid, member, nullableInt, nullableString, object, POOL,
   REPO, RUN_ID, SHA40, string,
 } from "../utils/validate";
 
@@ -68,6 +68,11 @@ const WORKER_REPORT_STATUSES = [
 ] as const;
 
 const NO_CTRL = /^[^\x00-\x1f\x7f]+$/;
+const NO_CMD_CTRL = /^[^\x00-\x08\x0b-\x1f\x7f]+$/;
+const NO_ENV_CTRL = /^[^\x00-\x1f\x7f]*$/;
+const MAX_ENV_KEYS = 128;
+const MAX_SUBMIT_MS = 3_600_000;
+const FORBIDDEN_ENV_KEYS = new Set(["BASH_ENV", "ENV", "SHELLOPTS", "IFS"]);
 const RANK_KEY = /^[0-9]{1,2}$/;
 
 export const STAGE_TIMING_SPECS: readonly {key: StageTimingKey; label: string; sla_ms: number}[] = [
@@ -183,6 +188,11 @@ function requireHeaderUserId(context: Context, input?: Record<string, unknown>):
   return headerUser;
 }
 
+function parseTaskName(raw: unknown): string {
+  if (typeof raw !== "string" || !NO_CTRL.test(raw)) invalid("task_name");
+  return string(raw.trim(), "task_name", 128, NO_CTRL);
+}
+
 function parseCommands(raw: unknown, nnodes: number): string {
   const map = object(raw, "commands");
   if (Object.keys(map).length !== nnodes) invalid("commands");
@@ -190,36 +200,42 @@ function parseCommands(raw: unknown, nnodes: number): string {
   for (let rank = 0; rank < nnodes; rank += 1) {
     const key = String(rank);
     if (!Object.hasOwn(map, key)) invalid("commands");
-    const cmd = string(map[key], "command", 4096);
+    const cmd = string(map[key], "command", 4096, NO_CMD_CTRL);
     if (!cmd.trim()) invalid("command");
     normalized[key] = cmd;
   }
   return JSON.stringify(normalized);
 }
 
-function parseStringMap(raw: unknown, field: string): Record<string, string> {
+function parseEnvMap(raw: unknown, field: string): Record<string, string> {
   const obj = object(raw, field);
+  const entries = Object.entries(obj);
+  if (entries.length > MAX_ENV_KEYS) invalid(field);
   const out: Record<string, string> = {};
-  for (const [key, val] of Object.entries(obj)) {
-    string(key, `${field} key`, 128, NO_CTRL);
-    out[key] = string(val, `${field} value`, 4096);
+  for (const [key, val] of entries) {
+    string(key, `${field} key`, 128, ENV_KEY);
+    if (key.startsWith("BASH_FUNC_") || FORBIDDEN_ENV_KEYS.has(key)) invalid(`${field} key`);
+    const cleanVal = string(val, `${field} value`, 4096, NO_ENV_CTRL);
+    if (cleanVal.includes("$(") || cleanVal.includes("`")) invalid(`${field} value`);
+    out[key] = cleanVal;
   }
   return out;
 }
 
 /** Canonical CLI env schema: {} or {global?: Record<string, string>, nodes?: Record<rank, Record<string, string>>}. */
-function parseEnv(raw: unknown): string {
+function parseEnv(raw: unknown, nnodes: number): string {
   if (raw === undefined || raw === null) return "{}";
   const obj = object(raw, "env");
   if (Object.keys(obj).some(key => key !== "global" && key !== "nodes")) invalid("env");
   const normalized: {global?: Record<string, string>; nodes?: Record<string, Record<string, string>>} = {};
-  if (obj.global !== undefined) normalized.global = parseStringMap(obj.global, "env.global");
+  if (obj.global !== undefined) normalized.global = parseEnvMap(obj.global, "env.global");
   if (obj.nodes !== undefined) {
     const nodes = object(obj.nodes, "env.nodes");
+    const expectedRanks = new Set(Array.from({length: nnodes}, (_, i) => String(i)));
     normalized.nodes = {};
     for (const [rank, values] of Object.entries(nodes)) {
-      string(rank, "env.nodes rank", 4, RANK_KEY);
-      normalized.nodes[rank] = parseStringMap(values, `env.nodes.${rank}`);
+      if (!expectedRanks.has(rank)) invalid("env.nodes rank");
+      normalized.nodes[rank] = parseEnvMap(values, `env.nodes.${rank}`);
     }
   }
   const serialized = JSON.stringify(normalized);
@@ -240,6 +256,7 @@ function parseStageTimings(raw: unknown): Record<string, number> {
   for (const [key, value] of Object.entries(obj)) {
     if (!STAGE_TIMING_KEYS.has(key)) continue;
     if (typeof value !== "number" || !Number.isFinite(value) || value < 0) invalid("stage_timings");
+    if (key === "submit_ms" && value > MAX_SUBMIT_MS) invalid("stage_timings");
     result[key] = Number(value.toFixed(4));
   }
   return result;
@@ -441,9 +458,8 @@ export async function submitCliTask(context: Context, input: Record<string, unkn
   }
   const userId = requireHeaderUserId(context, input);
   const versionId = string(input.version_id, "version_id", 64, CLI_VERSION_ID);
-  const taskName = string(typeof input.task_name === "string" ? input.task_name.trim() : input.task_name, "task_name", 128, NO_CTRL);
-  const pool = string(input.pool, "pool", 64, POOL);
-  if (!pool) invalid("pool");
+  const taskName = parseTaskName(input.task_name);
+  const pool = string(input.pool, "pool", 64, CLI_POOL);
   const nnodes = integer(input.nnodes ?? 1, "nnodes", 1, MAX_NNODES);
   const ngpusPerNode = integer(input.ngpus_per_node ?? 8, "ngpus_per_node", 1, MAX_NGPUS_PER_NODE);
   const requestedTimeout = integer(input.timeout_minute ?? DEFAULT_TIMEOUT_MINUTE, "timeout_minute", 1, MAX_TIMEOUT_MINUTE);
@@ -454,7 +470,7 @@ export async function submitCliTask(context: Context, input: Record<string, unkn
   const gitRef = string(input.git_ref, "git_ref", 256, CLI_GIT_REF);
   const gitCommit = string(input.git_commit, "git_commit", 64, SHA40);
   const commandsJson = parseCommands(input.commands, nnodes);
-  const envJson = parseEnv(input.env);
+  const envJson = parseEnv(input.env, nnodes);
   const assetsGroup = parseAssetsGroup(input.assets_group);
   const stageTimingsJson = JSON.stringify(parseStageTimings(input.stage_timings));
   const explicitTaskId = input.task_id !== undefined && input.task_id !== null
@@ -623,13 +639,10 @@ export async function resubmitCliTask(context: Context, idOrVersion: string, inp
     throw new HttpError(409, "TASK_ID_CONFLICT", "Resubmit requires a fresh task_id");
   }
 
-  const taskName = input.task_name !== undefined && input.task_name !== null
-    ? string(String(input.task_name).trim(), "task_name", 128, NO_CTRL)
-    : source.task_name;
-  const pool = input.pool !== undefined && input.pool !== null
-    ? string(input.pool, "pool", 64, POOL)
-    : source.pool;
-  if (!pool) invalid("pool");
+  const taskName = parseTaskName(input.task_name !== undefined && input.task_name !== null ? input.task_name : source.task_name);
+  const pool = string(input.pool !== undefined && input.pool !== null ? input.pool : source.pool, "pool", 64, CLI_POOL);
+  const commandsJson = parseCommands(safeParseJson<unknown>(source.commands_json, null), source.nnodes);
+  const envJson = parseEnv(safeParseJson<unknown>(source.env_json, null), source.nnodes);
 
   const {created, row} = await insertQueuedCliTask(db, {
     explicitTaskId,
@@ -645,8 +658,8 @@ export async function resubmitCliTask(context: Context, idOrVersion: string, inp
     giteaRepo: source.gitea_repo,
     gitRef: source.git_ref,
     gitCommit: source.git_commit,
-    commandsJson: source.commands_json,
-    envJson: source.env_json,
+    commandsJson,
+    envJson,
     assetsGroup: null,
     stageTimingsJson: "{}",
   }, context.now);

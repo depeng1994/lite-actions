@@ -31,9 +31,11 @@ export function nullableInt(value: unknown, field: string, min = 0): number | nu
 export function nullableString(value: unknown, field: string, max: number, pattern?: RegExp): string | null {
   return value == null ? null : string(value, field, max, pattern);
 }
-export const REPO = /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+export const REPO = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 export const RUN_ID = /^[A-Za-z0-9_-]{1,128}$/;
 export const POOL = /^[A-Za-z0-9_.-]{0,64}$/;
+export const CLI_POOL = /^[a-z][a-z0-9_-]{0,63}$/;
+export const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 export const CASE_ID = /^case_[0-9]{3}_[a-z][a-z0-9_]{0,79}$/;
 export const TID = /^[a-f0-9]{12}$/;
 export const TEST_WORKER_ID = /^(blue|yellow)-test-id[0-9]{1,20}a[0-9]{1,4}$/;

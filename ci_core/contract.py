@@ -111,12 +111,15 @@ ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 CLI_USER = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 CLI_TASK_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
 CLI_FORBIDDEN_ENV_KEYS = frozenset({"BASH_ENV", "ENV", "SHELLOPTS", "IFS"})
+CLI_POOL = re.compile(r"^[a-z][a-z0-9_-]{0,63}\Z")
+CLI_CMD_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 CLI_MAX_NODES = 16
 CLI_MAX_GPUS_PER_NODE = 16
 CLI_MAX_TIMEOUT_MINUTES = 1440
 MAX_ENV_KEYS = 128
 CLI_MAX_CMD_LEN = 4096
 MAX_ENV_VAL_LEN = 4096
+CLI_MAX_ENV_JSON_BYTES = 32 * 1024
 KINDS = {
     "train",
     "npu_smoke",
@@ -279,7 +282,7 @@ def validate_env_map(
             or key.startswith("BASH_FUNC_")
             or key in reserved
             or not isinstance(value, str)
-            or len(value) > MAX_ENV_VAL_LEN
+            or len(value.encode("utf-8")) > MAX_ENV_VAL_LEN
             or any(ord(c) < 32 or ord(c) == 127 for c in value)
             or "$(" in value
             or "`" in value
@@ -411,8 +414,8 @@ def validate_cli_payload(cli, *, nodes, ngpu, timeout_seconds, run=None):
             not isinstance(rank, str)
             or not isinstance(cmd, str)
             or not cmd.strip()
-            or len(cmd) > CLI_MAX_CMD_LEN
-            or any(ord(c) < 32 or ord(c) == 127 for c in cmd)
+            or len(cmd.encode("utf-8")) > CLI_MAX_CMD_LEN
+            or CLI_CMD_CTRL_RE.search(cmd)
         ):
             raise ValueError("invalid cli command")
         clean_commands[rank] = cmd
@@ -430,6 +433,15 @@ def validate_cli_payload(cli, *, nodes, ngpu, timeout_seconds, run=None):
             rank: validate_env_map(values, context="cli node env")
             for rank, values in nodes_env.items()
         }
+    if (
+        len(
+            json.dumps(clean_env, separators=(",", ":"), ensure_ascii=False).encode(
+                "utf-8"
+            )
+        )
+        > CLI_MAX_ENV_JSON_BYTES
+    ):
+        raise ValueError("cli env exceeds 32KB limit")
     user = cli["user"]
     if not isinstance(user, str) or not CLI_USER.fullmatch(user):
         raise ValueError("invalid cli user")
@@ -517,9 +529,7 @@ def normalize(test, defaults, order, *, run=None):
     elif kind == "cli":
         pool = config.get("target_pool")
         raw_docker = config.get("docker")
-        if not isinstance(pool, str) or not re.fullmatch(
-            r"[a-z][a-z0-9_-]{0,63}", pool
-        ):
+        if not isinstance(pool, str) or not CLI_POOL.fullmatch(pool):
             raise ValueError("invalid pool")
         if raw_docker not in (None, ""):
             raise ValueError("cli cases do not use bound docker environments")
@@ -534,9 +544,7 @@ def normalize(test, defaults, order, *, run=None):
             raise ValueError("invalid topology")
     else:
         pool, docker = config.get("target_pool"), config.get("docker")
-        if not isinstance(pool, str) or not re.fullmatch(
-            r"[a-z][a-z0-9_-]{0,63}", pool
-        ):
+        if not isinstance(pool, str) or not CLI_POOL.fullmatch(pool):
             raise ValueError("invalid pool")
         if docker is not None and (
             not isinstance(docker, str)
