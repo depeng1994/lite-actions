@@ -620,3 +620,41 @@ test("timeline projects active and historical CLI tasks as LEASED solid blocks e
   expect((pubCli as unknown as Record<string, unknown>).commands).toBeUndefined();
   expect((pubCli as unknown as Record<string, unknown>).env).toBeUndefined();
 });
+
+test("aligns CLI submission validation with worker contract (allows multiline commands, rejects worker-invalid payloads)", async () => {
+  const multiline = await request("/tasks", {
+    headers: hostHeaders("z00841254"),
+    data: makePayload({
+      task_id: "20261219-193031-z00841254-ok01",
+      nnodes: 1,
+      commands: {"0": "bash -lc '\n\tset -euo pipefail\n\techo ok\n'"},
+      env: {global: {EMPTY_OK: "", MODEL_PATH: "/mnt/share/m"}, nodes: {"0": {ROLE: "prefill"}}},
+    }),
+    now: BASE_NOW,
+  }, envConfig);
+  expect(multiline.status).toBe(201);
+
+  const invalidCases: Array<[string, Record<string, unknown>]> = [
+    ["nul_in_cmd", {nnodes: 1, commands: {"0": "echo a\x00b"}, env: {}}],
+    ["cr_in_cmd", {nnodes: 1, commands: {"0": "echo a\rb"}, env: {}}],
+    ["uppercase_pool", {pool: "A5-share-blue"}],
+    ["dot_pool", {pool: "a5.share"}],
+    ["bad_env_key", {env: {global: {"1BAD": "v"}}}],
+    ["forbidden_env_key", {env: {global: {BASH_ENV: "/tmp/x"}}}],
+    ["bash_func_env_key", {env: {global: {"BASH_FUNC_foo": "bar"}}}],
+    ["cmd_subst_env_val", {env: {global: {FOO: "$(id)"}}}],
+    ["backtick_env_val", {env: {global: {FOO: "`date`"}}}],
+    ["newline_env_val", {env: {global: {FOO: "a\nb"}}}],
+    ["node_env_rank_oob", {nnodes: 1, commands: {"0": "echo ok"}, env: {nodes: {"1": {A: "1"}}}}],
+    ["too_many_env_keys", {env: {global: Object.fromEntries(Array.from({length: 129}, (_, i) => [`K${i}`, "1"]))}}],
+  ];
+
+  for (const [label, overrides] of invalidCases) {
+    const res = await request("/tasks", {
+      headers: hostHeaders("z00841254"),
+      data: makePayload({task_id: `20261219-bad-${label}`, ...overrides}),
+      now: BASE_NOW,
+    }, envConfig);
+    expect(res.status, label).toBe(400);
+  }
+});

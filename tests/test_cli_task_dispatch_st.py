@@ -797,3 +797,70 @@ class CliTaskDispatchST(unittest.TestCase):
                 self.assertEqual(cancel_calls[0][1]["task_id"], task["task_id"])
                 self.assertEqual(cancel_calls[0][1]["rank"], 1)
                 router.close()
+
+    def test_multiline_command_dispatches_and_invalid_cli_task_fails_closed(
+        self,
+    ) -> None:
+        """ST: multi-line CLI commands execute normally, while invalid queued tasks fail back instead of hanging."""
+        multiline_cmd = "set -euo pipefail\n\techo line1\n\techo line2"
+        ok_task = _sample_cli_task("20261219-193031-a00888888-ok01", nnodes=1)
+        ok_task["commands"] = {"0": multiline_cmd}
+        ok_task["env"] = {"global": {"MODEL_PATH": "/mnt/share/m"}, "nodes": {}}
+
+        bad_cmd_task = _sample_cli_task("20261219-193031-a00888888-bad1", nnodes=1)
+        bad_cmd_task["commands"] = {"0": "echo bad\x00cmd"}
+        bad_cmd_task["env"] = {"global": {}, "nodes": {}}
+
+        bad_env_task = _sample_cli_task("20261219-193031-a00888888-bad2", nnodes=1)
+        bad_env_task["commands"] = {"0": "echo ok"}
+        bad_env_task["env"] = {"global": {"BASH_ENV": "/tmp/x"}, "nodes": {}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _configure_pools(root, assets_groups=("209", "209"))
+            server = FakeControlServer([ok_task, bad_cmd_task, bad_env_task])
+            run_commands: list[str] = []
+
+            def fake_run(host, script, timeout=90, check=True, stdin=None):
+                action, payload = _parse_agent_cmd(script)
+                if action == "run":
+                    run_commands.append(payload["command"])
+                    return _ssh_json(
+                        {"exit_code": 0, "stage_b_ms": 100, "lease_released": True}
+                    )
+                if action == "prepare":
+                    return _ssh_json({"stage_a_ms": 50})
+                if action == "finalize":
+                    return _ssh_json(
+                        {
+                            "sync_status": "synced",
+                            "result_dir": "/mnt/share/results/ok01",
+                            "stage_c_ms": 50,
+                        }
+                    )
+                return _ssh_json({"ok": True})
+
+            with (
+                patch.dict(
+                    os.environ,
+                    {"LITE_ACTIONS_RESOURCE_LOCK_ROOT": str(root / "locks")},
+                ),
+                patch("ci_core.transport.run", side_effect=fake_run),
+            ):
+                router = _make_router(root, server)
+                try:
+                    router.tick()
+                    deadline = time.monotonic() + 10.0
+                    while (
+                        server.tasks[ok_task["task_id"]]["status"] != "passed"
+                        and time.monotonic() < deadline
+                    ):
+                        router.tick()
+                        time.sleep(0.05)
+                finally:
+                    router.close()
+
+            self.assertEqual(run_commands, [multiline_cmd])
+            self.assertEqual(server.tasks[ok_task["task_id"]]["status"], "passed")
+            self.assertEqual(server.tasks[bad_cmd_task["task_id"]]["status"], "failed")
+            self.assertEqual(server.tasks[bad_env_task["task_id"]]["status"], "failed")

@@ -1040,6 +1040,17 @@ class Router:
                     pass
             logging.warning("ACK not confirmed for %s (%s)", key, type(exc).__name__)
 
+    def _fail_invalid_cli_run(self, run):
+        try:
+            self.client_for(run).send_progress(str(run["id"]), "FAIL")
+        except Exception as report_exc:
+            logging.warning(
+                "failed to report invalid CLI task %s (%s: %s)",
+                run.get("id"),
+                type(report_exc).__name__,
+                report_exc,
+            )
+
     def receive(self, runs):
         closing = getattr(self, "_closing", None)
         for run in sorted(runs, key=lambda r: (r.get("created_at", ""), str(r["id"]))):
@@ -1049,11 +1060,20 @@ class Router:
                 self._receive_one(run)
             except Exception as exc:
                 logging.warning(
-                    "request unavailable: %s/%s (%s)",
+                    "request unavailable: %s/%s (%s: %s)",
                     run.get("_ci_repo", REPO),
                     run.get("id"),
                     type(exc).__name__,
+                    exc,
                 )
+                if (
+                    run.get("_ci_provider") == CLI_PROVIDER
+                    and isinstance(exc, ValueError)
+                    and not isinstance(exc, json.JSONDecodeError)
+                    and not getattr(self, "_broker_active", False)
+                    and (run.get("_ci_task") or {}).get("status") == "queued"
+                ):
+                    self._fail_invalid_cli_run(run)
 
     def probe_rule(self, run):
         if (
