@@ -647,6 +647,8 @@ test("aligns CLI submission validation with worker contract (allows multiline co
     ["newline_env_val", {env: {global: {FOO: "a\nb"}}}],
     ["node_env_rank_oob", {nnodes: 1, commands: {"0": "echo ok"}, env: {nodes: {"1": {A: "1"}}}}],
     ["too_many_env_keys", {env: {global: Object.fromEntries(Array.from({length: 129}, (_, i) => [`K${i}`, "1"]))}}],
+    ["submit_ms_overflow", {stage_timings: {submit_ms: 3_600_001}}],
+    ["trailing_nl_task_name", {task_name: "ok\n"}],
   ];
 
   for (const [label, overrides] of invalidCases) {
@@ -657,4 +659,12 @@ test("aligns CLI submission validation with worker contract (allows multiline co
     }, envConfig);
     expect(res.status, label).toBe(400);
   }
+
+  // resubmit rejects non-string task_name with 400 (matching submitCliTask).
+  const badResubmit = await request("/tasks/20261219-193031-z00841254-ok01/resubmit", {
+    headers: hostHeaders("z00841254"),
+    data: {task_name: 123},
+    now: BASE_NOW + 10,
+  }, envConfig);
+  expect(badResubmit.status).toBe(400);
 });

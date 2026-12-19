@@ -71,6 +71,7 @@ const NO_CTRL = /^[^\x00-\x1f\x7f]+$/;
 const NO_CMD_CTRL = /^[^\x00-\x08\x0b-\x1f\x7f]+$/;
 const NO_ENV_CTRL = /^[^\x00-\x1f\x7f]*$/;
 const MAX_ENV_KEYS = 128;
+const MAX_SUBMIT_MS = 3_600_000;
 const FORBIDDEN_ENV_KEYS = new Set(["BASH_ENV", "ENV", "SHELLOPTS", "IFS"]);
 const RANK_KEY = /^[0-9]{1,2}$/;
 
@@ -187,6 +188,11 @@ function requireHeaderUserId(context: Context, input?: Record<string, unknown>):
   return headerUser;
 }
 
+function parseTaskName(raw: unknown): string {
+  if (typeof raw !== "string" || !NO_CTRL.test(raw)) invalid("task_name");
+  return string(raw.trim(), "task_name", 128, NO_CTRL);
+}
+
 function parseCommands(raw: unknown, nnodes: number): string {
   const map = object(raw, "commands");
   if (Object.keys(map).length !== nnodes) invalid("commands");
@@ -250,6 +256,7 @@ function parseStageTimings(raw: unknown): Record<string, number> {
   for (const [key, value] of Object.entries(obj)) {
     if (!STAGE_TIMING_KEYS.has(key)) continue;
     if (typeof value !== "number" || !Number.isFinite(value) || value < 0) invalid("stage_timings");
+    if (key === "submit_ms" && value > MAX_SUBMIT_MS) invalid("stage_timings");
     result[key] = Number(value.toFixed(4));
   }
   return result;
@@ -451,7 +458,7 @@ export async function submitCliTask(context: Context, input: Record<string, unkn
   }
   const userId = requireHeaderUserId(context, input);
   const versionId = string(input.version_id, "version_id", 64, CLI_VERSION_ID);
-  const taskName = string(typeof input.task_name === "string" ? input.task_name.trim() : input.task_name, "task_name", 128, NO_CTRL);
+  const taskName = parseTaskName(input.task_name);
   const pool = string(input.pool, "pool", 64, CLI_POOL);
   const nnodes = integer(input.nnodes ?? 1, "nnodes", 1, MAX_NNODES);
   const ngpusPerNode = integer(input.ngpus_per_node ?? 8, "ngpus_per_node", 1, MAX_NGPUS_PER_NODE);
@@ -632,9 +639,7 @@ export async function resubmitCliTask(context: Context, idOrVersion: string, inp
     throw new HttpError(409, "TASK_ID_CONFLICT", "Resubmit requires a fresh task_id");
   }
 
-  const taskName = input.task_name !== undefined && input.task_name !== null
-    ? string(String(input.task_name).trim(), "task_name", 128, NO_CTRL)
-    : source.task_name;
+  const taskName = parseTaskName(input.task_name !== undefined && input.task_name !== null ? input.task_name : source.task_name);
   const pool = string(input.pool !== undefined && input.pool !== null ? input.pool : source.pool, "pool", 64, CLI_POOL);
   const commandsJson = parseCommands(safeParseJson<unknown>(source.commands_json, null), source.nnodes);
   const envJson = parseEnv(safeParseJson<unknown>(source.env_json, null), source.nnodes);

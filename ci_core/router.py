@@ -1066,12 +1066,14 @@ class Router:
                     type(exc).__name__,
                     exc,
                 )
+                ci_task = run.get("_ci_task")
                 if (
                     run.get("_ci_provider") == CLI_PROVIDER
                     and isinstance(exc, ValueError)
-                    and not isinstance(exc, json.JSONDecodeError)
-                    and not getattr(self, "_broker_active", False)
-                    and (run.get("_ci_task") or {}).get("status") == "queued"
+                    and not isinstance(exc, (json.JSONDecodeError, UnicodeError))
+                    and getattr(self, "_broker_active", False) is not True
+                    and isinstance(ci_task, dict)
+                    and ci_task.get("status") == "queued"
                 ):
                     self._fail_invalid_cli_run(run)
 
