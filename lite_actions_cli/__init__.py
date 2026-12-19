@@ -1,1 +1,1 @@
-"""lite-actions CLI package (M2-11..15)."""
+"""lite-actions CLI package."""

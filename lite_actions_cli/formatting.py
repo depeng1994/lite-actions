@@ -1,4 +1,4 @@
-"""Table and human-readable output formatting aligned to canonical wire contract (M2-15)."""
+"""Table and human-readable output formatting aligned to canonical wire contract."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ try:
 except ImportError:  # pragma: no cover
     ZoneInfo = None
 
-from lite_actions_cli.params import DEFAULT_TIMEOUT_MINUTE
+from lite_actions_cli.params import DEFAULT_TIMEOUT_MINUTE, MAX_TIMEOUT_MINUTE
 
 
 def _resolve_policy_tz(tz_name: Any):
@@ -190,8 +190,8 @@ def _format_pool_timeout_line(
     day_min, night_min = policy.get("day_timeout_min"), policy.get("night_timeout_min")
     start_h, end_h = policy.get("night_start_hour"), policy.get("night_end_hour")
     if any(type(v) is not int for v in (day_min, night_min, start_h, end_h)) or not (
-        1 <= day_min <= 1440
-        and 1 <= night_min <= 1440
+        1 <= day_min <= MAX_TIMEOUT_MINUTE
+        and 1 <= night_min <= MAX_TIMEOUT_MINUTE
         and 0 <= start_h <= 23
         and 0 <= end_h <= 23
     ):

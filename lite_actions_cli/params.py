@@ -1,4 +1,4 @@
-"""Submit parameter validation, canonicalization, version_id & task_id (M2-12, M2-14)."""
+"""Submit parameter validation, canonicalization, version_id & task_id."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ _RANK_RE = _fullmatch_re("rank")
 _POOL_RE = _fullmatch_re("cli_pool")
 _POOL_FILTER_RE = _fullmatch_re("pool_filter")
 _ENV_KEY_RE = _fullmatch_re("env_key")
-_USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+_USER_RE = _fullmatch_re("user_id")
 _TASK_ID_RE = _fullmatch_re("task_id")
 _DIGEST_RE = _fullmatch_re("image_digest")
 _SHA40_RE = _fullmatch_re("sha40")
@@ -331,7 +331,7 @@ def canonical_params_json(params: SubmitParams) -> str:
 
 
 def compute_version_id(image_digest: str, git_commit: str, params: SubmitParams) -> str:
-    if not _DIGEST_RE.match(image_digest):
+    if not _DIGEST_RE.fullmatch(image_digest):
         raise ValidationError(f"invalid image digest {image_digest!r}")
     if not _SHA40_RE.fullmatch(git_commit):
         raise ValidationError(f"invalid git_commit {git_commit!r}")
@@ -343,7 +343,7 @@ def compute_version_id(image_digest: str, git_commit: str, params: SubmitParams)
 
 def generate_task_id(user: str, *, now: Optional[dt.datetime] = None) -> str:
     """Generate Beijing-time ``YYYYMMDD-HHMMSS-<user>-<4hex>`` to prevent same-second git ref collisions."""
-    if not _USER_RE.match(user):
+    if not _USER_RE.fullmatch(user):
         raise ValidationError(f"invalid username {user!r} for task_id")
     current = (
         dt.datetime.now(_BJ_TZ)

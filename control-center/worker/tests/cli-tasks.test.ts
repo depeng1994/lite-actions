@@ -649,6 +649,7 @@ test("aligns CLI submission validation with worker contract (allows multiline co
     ["too_many_env_keys", {env: {global: Object.fromEntries(Array.from({length: 129}, (_, i) => [`K${i}`, "1"]))}}],
     ["submit_ms_overflow", {stage_timings: {submit_ms: 3_600_001}}],
     ["trailing_nl_task_name", {task_name: "ok\n"}],
+    ["image_digest_mismatch", {image_digest: "sha256:" + "0".repeat(64)}],
   ];
 
   for (const [label, overrides] of invalidCases) {

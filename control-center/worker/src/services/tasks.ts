@@ -14,7 +14,7 @@ import {isPoolVisible, loadLatestPools, type Pools} from "./deviceState";
 import {
   array, ASSETS_GROUP, CLI_CONTRACT, CLI_GIT_REF, CLI_IMAGE_REF, CLI_POOL, CLI_TASK_STATUSES, CLI_USER_ID,
   CLI_VERSION_ID, CMD_CTRL_CHAR, CTRL_CHAR, ENV_KEY, IMAGE_DIGEST, integer, invalid, member, nullableInt,
-  nullableString, object, POOL, REPO, RUN_ID, SHA40, string,
+  object, POOL, RANK_KEY, REPO, RUN_ID, SHA40, string,
 } from "../utils/validate";
 
 export const MAX_RUNNING_PER_USER = 2;
@@ -67,7 +67,6 @@ const WORKER_REPORT_STATUSES = [
   "queued", "staging", "running", "passed", "failed", "timed_out", "cancelled",
 ] as const;
 
-const NO_CTRL = /^[^\x00-\x1f\x7f]+$/;
 const MAX_TASK_NAME_BYTES = CLI_CONTRACT.max_task_name_bytes;
 const MAX_CMD_BYTES = CLI_CONTRACT.max_cmd_bytes;
 const MAX_ENV_KEYS = CLI_CONTRACT.max_env_keys;
@@ -79,7 +78,6 @@ const MAX_LIST_LIMIT = CLI_CONTRACT.max_list_limit;
 const FORBIDDEN_ENV_KEYS = new Set<string>(CLI_CONTRACT.forbidden_env_keys);
 const FORBIDDEN_ENV_KEY_PREFIXES: readonly string[] = CLI_CONTRACT.forbidden_env_key_prefixes;
 const FORBIDDEN_ENV_VAL_SUBSTRINGS: readonly string[] = CLI_CONTRACT.forbidden_env_val_substrings;
-const RANK_KEY = /^[0-9]{1,2}$/;
 
 export const STAGE_TIMING_SPECS: readonly {key: StageTimingKey; label: string; sla_ms: number}[] = [
   {key: "submit_ms", label: "提交", sla_ms: 15_000},
@@ -274,8 +272,14 @@ function parseStageTimings(raw: unknown): Record<string, number> {
   return result;
 }
 
+function nonEmptyNoCtrl(raw: unknown, field: string, max: number): string {
+  const val = string(raw, field, max);
+  if (!val || CTRL_CHAR.test(val)) invalid(field);
+  return val;
+}
+
 function parseAllocatedNodes(raw: unknown): string[] {
-  return array(raw, "allocated_nodes", 256).map(item => string(item, "allocated_node", 128, NO_CTRL));
+  return array(raw, "allocated_nodes", 256).map(item => nonEmptyNoCtrl(item, "allocated_node", 128));
 }
 
 function parseExitCodes(raw: unknown): Record<string, number> {
@@ -477,6 +481,7 @@ export async function submitCliTask(context: Context, input: Record<string, unkn
   const requestedTimeout = integer(input.timeout_minute ?? DEFAULT_TIMEOUT_MINUTE, "timeout_minute", 1, MAX_TIMEOUT_MINUTE);
   const imageRef = string(input.image_ref, "image_ref", MAX_IMAGE_REF_BYTES, CLI_IMAGE_REF);
   const imageDigest = string(input.image_digest, "image_digest", 128, IMAGE_DIGEST);
+  if (!imageRef.endsWith(`@${imageDigest}`)) invalid("image_digest");
   const giteaRepo = string(input.gitea_repo, "gitea_repo", 256, REPO);
   if (giteaRepo.includes("..")) invalid("gitea_repo");
   const gitRef = string(input.git_ref, "git_ref", 256, CLI_GIT_REF);
@@ -754,7 +759,7 @@ export async function reportWorkerCliTask(context: Context, taskId: string, inpu
     : null;
   const hasResultDir = input.result_dir !== undefined;
   const resultDir = hasResultDir
-    ? nullableString(input.result_dir, "result_dir", 512, NO_CTRL)
+    ? (input.result_dir == null ? null : nonEmptyNoCtrl(input.result_dir, "result_dir", 512))
     : undefined;
   const hasAssetsGroup = input.assets_group !== undefined;
   const incomingAssetsGroup = hasAssetsGroup ? parseAssetsGroup(input.assets_group) : undefined;
@@ -873,7 +878,7 @@ export async function getCliTaskTimings(context: Context): Promise<TaskTimingsSu
 
   if (poolParam && !POOL.test(poolParam)) throw new HttpError(400, "INVALID_POOL");
   const limit = limitRaw == null || limitRaw === "" ? 50 : Number(limitRaw);
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) throw new HttpError(400, "INVALID_LIMIT");
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT) throw new HttpError(400, "INVALID_LIMIT");
 
   const whereSql = poolParam ? "WHERE pool=?" : "";
   const binds = poolParam ? [poolParam, limit] : [limit];

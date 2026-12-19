@@ -4,6 +4,7 @@ on:
     paths:
       - 'control-center/**'
       - 'ci_core/**'
+      - 'lite_actions_cli/**'
       - 'config/**'
       - 'scripts/**'
       - 'tests/**'

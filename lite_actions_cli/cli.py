@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""lite-actions: Unified CLI for A5 400G cluster task submission & queuing (M2-11..15)."""
+"""lite-actions: Unified CLI for A5 400G cluster task submission & queuing."""
 
 from __future__ import annotations
 

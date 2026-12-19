@@ -1,4 +1,4 @@
-"""Zero-touch Git snapshot freeze, submodule recursion & Gitea push (M2-13)."""
+"""Zero-touch Git snapshot freeze, submodule recursion & Gitea push."""
 
 from __future__ import annotations
 

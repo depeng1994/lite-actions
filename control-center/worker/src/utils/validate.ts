@@ -53,6 +53,7 @@ export const ASSETS_GROUP = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export const IMAGE_DIGEST = fullmatchRe(cliContract.patterns.image_digest);
 export const CLI_IMAGE_REF = fullmatchRe(cliContract.patterns.image_ref);
 export const CLI_GIT_REF = fullmatchRe(cliContract.patterns.git_ref);
+export const RANK_KEY = fullmatchRe(cliContract.patterns.rank);
 export const CTRL_CHAR = new RegExp(cliContract.patterns.ctrl_char);
 export const CMD_CTRL_CHAR = new RegExp(cliContract.patterns.cmd_ctrl_char);
 export const CLI_TASK_STATUSES = [

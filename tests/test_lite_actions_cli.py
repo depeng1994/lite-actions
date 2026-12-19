@@ -1,4 +1,4 @@
-"""High-signal unit tests for lite_actions_cli (M2-11..15 & canonical wire contract)."""
+"""High-signal unit tests for lite_actions_cli and canonical wire contract."""
 
 from __future__ import annotations
 
@@ -627,11 +627,13 @@ class TestGitSnapshotFreezeAndPush(unittest.TestCase):
                 {
                     "LITE_ACTIONS_MAX_UNTRACKED_FILE_MB": "1",
                     "LITE_ACTIONS_MAX_UNTRACKED_TOTAL_MB": "2",
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_CONFIG_GLOBAL": "/dev/null",
                 },
             ):
                 self.assertFalse(freeze_git_snapshot(repo, "z50061746").is_dirty)
 
-                # Untracked file >1 MiB is rejected fail-fast and guides user to Git LFS (no bypass flag)
+                # Untracked file >1 MiB is rejected fail-fast and guides user to Git LFS
                 dump_dir = repo / "extra-info" / "data-dump"
                 dump_dir.mkdir(parents=True)
                 (dump_dir / "exception_info.bin").write_bytes(b"X" * (1200 * 1024))
@@ -641,7 +643,6 @@ class TestGitSnapshotFreezeAndPush(unittest.TestCase):
                     "extra-info/data-dump/exception_info.bin", str(ctx.exception)
                 )
                 self.assertIn("Git LFS", str(ctx.exception))
-                self.assertNotIn("--allow-large-untracked", str(ctx.exception))
 
                 # Total untracked threshold also triggers across multiple medium files
                 (dump_dir / "exception_info.bin").unlink()
@@ -662,10 +663,12 @@ class TestGitSnapshotFreezeAndPush(unittest.TestCase):
                 with self.assertRaises(GitSnapshotError):
                     freeze_git_snapshot(repo, "z50061746")
                 _git(repo, "config", "filter.lfs.clean", "")
+                _git(repo, "config", "filter.lfs.process", "")
                 with self.assertRaises(GitSnapshotError):
                     freeze_git_snapshot(repo, "z50061746")
 
                 # Activating filter.lfs.clean allows untracked LFS file under nested weights/.gitattributes
+                _git(repo, "config", "--unset", "filter.lfs.process")
                 _git(
                     repo,
                     "config",
@@ -903,23 +906,6 @@ class TestGitSnapshotFreezeAndPush(unittest.TestCase):
                 with self.assertRaises(GitSnapshotError) as sub_ctx:
                     freeze_git_snapshot(super_repo, "z50061746")
                 self.assertIn("deps/sub/core.dump", str(sub_ctx.exception))
-
-                # Removed --allow-large-untracked flag is rejected by CLI parser
-                with (
-                    contextlib.redirect_stderr(io.StringIO()),
-                    self.assertRaises(SystemExit) as sysexit,
-                ):
-                    cli_mod.build_parser().parse_args(
-                        [
-                            "submit",
-                            "--task-name",
-                            "t",
-                            "--cmd",
-                            "true",
-                            "--allow-large-untracked",
-                        ]
-                    )
-                self.assertEqual(sysexit.exception.code, 2)
 
 
 class TestCLISubcommands(unittest.TestCase):

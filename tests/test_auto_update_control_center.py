@@ -55,6 +55,9 @@ def _seed_release(rel: Path, *, built: bool = False, marker: str = "v1") -> None
         p = cc / rel_path
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content, encoding="utf-8")
+    cli_contract = rel / "lite_actions_cli" / "contract.json"
+    cli_contract.parent.mkdir(parents=True, exist_ok=True)
+    cli_contract.write_text('{"max_nnodes": 16}\n', encoding="utf-8")
     if built:
         dist = cc / "dist"
         dist.mkdir(parents=True, exist_ok=True)
@@ -253,6 +256,39 @@ class TestControlCenterSharedReleaseUpdate(unittest.TestCase):
             build_control_center(self.stage_rel)
         self.assertEqual(str(ctx.exception), "control_center_missing_files")
         self.assertTrue(control_center_changed(self.stage_rel, "--bad-flag", SHA_NEW))
+
+        # Editing only lite_actions_cli/contract.json must trigger Control Center rebuild/restart.
+        git_rel = self.root / "cc-diff-repo"
+        git_rel.mkdir()
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@e",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@e",
+        }
+        subprocess.run(
+            ["git", "-C", str(git_rel), "init", "-q"], check=True, env=git_env
+        )
+        (git_rel / "lite_actions_cli").mkdir()
+        (git_rel / "lite_actions_cli" / "contract.json").write_text('{"v":1}\n')
+        subprocess.run(["git", "-C", str(git_rel), "add", "."], check=True, env=git_env)
+        subprocess.run(
+            ["git", "-C", str(git_rel), "commit", "-q", "-m", "v1"],
+            check=True,
+            env=git_env,
+        )
+        sha1 = subprocess.check_output(
+            ["git", "-C", str(git_rel), "rev-parse", "HEAD"], text=True
+        ).strip()
+        (git_rel / "lite_actions_cli" / "contract.json").write_text('{"v":2}\n')
+        subprocess.run(
+            ["git", "-C", str(git_rel), "commit", "-qam", "v2"], check=True, env=git_env
+        )
+        sha2 = subprocess.check_output(
+            ["git", "-C", str(git_rel), "rev-parse", "HEAD"], text=True
+        ).strip()
+        self.assertTrue(control_center_changed(git_rel, sha1, sha2))
 
     def test_wait_http_ready_blocks_redirect_handles_http_exception_and_restart_order(
         self,
