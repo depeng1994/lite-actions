@@ -1158,9 +1158,16 @@ class TestSupervisor:
                 "remote_hosts"
             )
             try:
-                revoked_hosts = (
-                    self._revoke_fn(lease) if lease.get("remote_hosts") else set()
-                )
+                if not lease.get("remote_hosts"):
+                    revoked_hosts = set()
+                else:
+                    pending_nodes = self.coordinator.pending_remote_nodes(lease)
+                    target = (
+                        {**lease, "remote_nodes": pending_nodes}
+                        if lease.get("state") == "REVOKE_FAILED" and pending_nodes
+                        else lease
+                    )
+                    revoked_hosts = self._revoke_fn(target)
                 return lease_id, allow_unlaunched, revoked_hosts, None
             except Exception as exc:
                 return lease_id, allow_unlaunched, None, exc

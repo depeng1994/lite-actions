@@ -887,13 +887,11 @@ class CliTaskDispatchST(unittest.TestCase):
             node0_reachable = True
             followup_hosts: list[str] = []
             reconcile_cancel_hosts: list[str] = []
-            stage_count = 0
 
             def fake_run(host, script, timeout=90, check=True, stdin=None):
-                nonlocal node0_reachable, stage_count
+                nonlocal node0_reachable
                 action, payload = _parse_agent_cmd(script)
                 if action == "prepare":
-                    stage_count += 1
                     return _ssh_json({"stage_a_ms": 20})
                 if action == "run":
                     if payload["task_id"] == task_2n["task_id"]:

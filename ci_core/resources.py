@@ -386,9 +386,26 @@ class PhysicalResourceCoordinator:
         return f"res-{digest}.json"
 
     @staticmethod
-    def _effective_allocation(doc: dict) -> list[dict]:
-        allocation = list(doc.get("allocation") or [])
-        if doc.get("state") != "REVOKE_FAILED" or not allocation:
+    def _parse_device_ids(raw) -> list[int] | None:
+        if not isinstance(raw, list):
+            return None
+        devices: list[int] = []
+        for item in raw:
+            if isinstance(item, bool):
+                return None
+            try:
+                devices.append(int(item))
+            except (TypeError, ValueError):
+                return None
+        return devices
+
+    @classmethod
+    def _effective_allocation(cls, doc: dict) -> list[dict]:
+        raw_alloc = doc.get("allocation")
+        if doc.get("state") != "REVOKE_FAILED" or not isinstance(raw_alloc, list):
+            return list(raw_alloc or []) if isinstance(raw_alloc, list) else []
+        allocation = list(raw_alloc)
+        if not allocation:
             return allocation
         missing = {str(h) for h in (doc.get("missing_revoked_hosts") or ()) if h}
         if not missing:
@@ -401,44 +418,54 @@ class PhysicalResourceCoordinator:
         if not missing.issubset({str(n["ssh"]) for n in mapped_nodes}):
             return allocation
         host_devices: dict[str, set[int]] = {}
+        alloc_keys: set[tuple[str, int]] = set()
         for entry in allocation:
-            if isinstance(entry, dict) and entry.get("host_id"):
-                host_devices.setdefault(str(entry["host_id"]), set()).update(
-                    int(d) for d in (entry.get("devices") or ())
-                )
-
-        def _node_keys(node: dict) -> set[tuple[str, int]]:
-            host_id = str(node["host_id"])
-            raw = node.get("devices")
-            devices = (
-                [int(d) for d in raw] if raw else sorted(host_devices.get(host_id, ()))
-            )
-            return {(host_id, d) for d in devices}
+            if not isinstance(entry, dict) or not entry.get("host_id"):
+                return allocation
+            devices = cls._parse_device_ids(entry.get("devices"))
+            if devices is None:
+                return allocation
+            hid = str(entry["host_id"])
+            host_devices.setdefault(hid, set()).update(devices)
+            alloc_keys.update((hid, d) for d in devices)
 
         unverified: set[tuple[str, int]] = set()
         verified: set[tuple[str, int]] = set()
+        missing_covered: set[str] = set()
         for node in mapped_nodes:
-            target = unverified if str(node["ssh"]) in missing else verified
-            target.update(_node_keys(node))
+            hid = str(node["host_id"])
+            raw_devs = node.get("devices")
+            if raw_devs:
+                devs = cls._parse_device_ids(raw_devs)
+                if devs is None:
+                    return allocation
+                keys = {(hid, d) for d in devs}
+            else:
+                keys = {(hid, d) for d in host_devices.get(hid, ())}
+            ssh_host = str(node["ssh"])
+            if ssh_host in missing:
+                unverified.update(keys)
+                if keys & alloc_keys:
+                    missing_covered.add(ssh_host)
+            else:
+                verified.update(keys)
+        if not missing.issubset(missing_covered):
+            return allocation
         releasable = verified - unverified
         if not releasable:
             return allocation
         pruned: list[dict] = []
         for entry in allocation:
-            if not isinstance(entry, dict):
-                continue
-            host_id = str(entry.get("host_id") or "")
-            remaining = [
-                d
-                for d in (entry.get("devices") or ())
-                if (host_id, int(d)) not in releasable
-            ]
+            hid = str(entry["host_id"])
+            remaining = [d for d in entry["devices"] if (hid, int(d)) not in releasable]
             if remaining:
                 pruned.append({**entry, "devices": remaining})
-        return pruned
+        return pruned or allocation
 
     @classmethod
     def _apply_revoke_failed_prune(cls, doc: dict) -> bool:
+        if doc.get("state") != "REVOKE_FAILED":
+            return False
         pruned = cls._effective_allocation(doc)
         changed = pruned != list(doc.get("allocation") or [])
         if changed:
@@ -455,6 +482,22 @@ class PhysicalResourceCoordinator:
                 doc["host_budget_slots"] = new_slots
                 changed = True
         return changed
+
+    @classmethod
+    def pending_remote_nodes(cls, doc: dict) -> list[dict]:
+        """Return indexed remote nodes that still require revocation for a lease."""
+        indexed = cls._indexed_remote_nodes(list(doc.get("remote_nodes") or ()))
+        if doc.get("state") != "REVOKE_FAILED":
+            return indexed
+        missing = {
+            str(h)
+            for h in (doc.get("missing_revoked_hosts") or ())
+            if h and h != "remote_revocation_unverified"
+        }
+        if not missing:
+            return indexed
+        pending = [n for n in indexed if str(n.get("ssh") or "") in missing]
+        return pending or indexed
 
     def _active_leases_unlocked(self) -> list[dict]:
         rows = []
@@ -1002,16 +1045,11 @@ class PhysicalResourceCoordinator:
 
         def _retry_one(doc: dict) -> tuple[str, set[str], set[str] | None]:
             lease_id = doc["lease_id"]
-            indexed_nodes = self._indexed_remote_nodes(
-                list(doc.get("remote_nodes") or ())
-            )
             missing = set(doc.get("missing_revoked_hosts") or ())
             required = set(doc.get("remote_hosts") or ())
             if not missing and required:
                 missing = set(required)
-            pending_nodes = [n for n in indexed_nodes if n.get("ssh") in missing]
-            if not pending_nodes and indexed_nodes and missing:
-                pending_nodes = indexed_nodes
+            pending_nodes = self.pending_remote_nodes(doc) if missing else []
             if not pending_nodes:
                 return lease_id, missing, set()
             lease_payload = {

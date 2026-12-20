@@ -213,6 +213,58 @@ class PhysicalResourceCoordinatorTests(unittest.TestCase):
             coord.clear_drain_state("yellow")
             coord.check_delete_allowed(res_keys)
 
+    def test_partial_revoke_same_host_and_fail_closed_boundaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            coord = PhysicalResourceCoordinator(Path(tmp))
+            # Same physical host with two device groups: revoking c0 frees [0, 1] while keeping [2, 3] and budget slot.
+            lease = coord.acquire(
+                [{"host_id": "192.0.2.10:22", "devices": [0, 1, 2, 3]}],
+                owner_worker="blue",
+                owner_zone="blue",
+                pool="a3_shared_pool",
+                is_production=True,
+                task_key="same-host-split",
+            )
+            lease.mark_launching(
+                remote_nodes=[
+                    {"host_id": "192.0.2.10:22", "ssh": "c0", "devices": [0, 1]},
+                    {"host_id": "192.0.2.10:22", "ssh": "c1", "devices": [2, 3]},
+                ]
+            )
+            with self.assertRaises(UnverifiedRemoteRevoke):
+                lease.release(remote_revoked_hosts={"c0"})
+            doc = coord.all_active_leases()[0]
+            self.assertEqual(
+                doc["allocation"], [{"host_id": "192.0.2.10:22", "devices": [2, 3]}]
+            )
+            self.assertIn("192.0.2.10:22", doc["host_budget_slots"])
+            pending = coord.pending_remote_nodes(doc)
+            self.assertEqual([(n["ssh"], n["position"]) for n in pending], [("c1", 1)])
+
+            # Fail-closed when missing node doesn't map to allocation or devices JSON is malformed.
+            bad_docs = [
+                {
+                    "state": "REVOKE_FAILED",
+                    "allocation": [{"host_id": "h1", "devices": [0, 1]}],
+                    "remote_nodes": [
+                        {"host_id": "h1", "ssh": "n0", "devices": [0, 1]},
+                        {"host_id": "h_other", "ssh": "n1", "devices": [0, 1]},
+                    ],
+                    "missing_revoked_hosts": ["n1"],
+                },
+                {
+                    "state": "REVOKE_FAILED",
+                    "allocation": [{"host_id": "h1", "devices": [True, "bad"]}],
+                    "remote_nodes": [
+                        {"host_id": "h1", "ssh": "n0", "devices": [0]},
+                        {"host_id": "h2", "ssh": "n1", "devices": [1]},
+                    ],
+                    "missing_revoked_hosts": ["n1"],
+                },
+            ]
+            for bad in bad_docs:
+                self.assertEqual(coord._effective_allocation(bad), bad["allocation"])
+
 
 @unittest.skipUnless(sys.platform == "linux", "Exercised on the blue worker")
 class RemoteLeaseFenceTests(unittest.TestCase):
