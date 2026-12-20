@@ -385,6 +385,77 @@ class PhysicalResourceCoordinator:
         digest = hashlib.sha256(f"{host_id}\0{int(device)}".encode()).hexdigest()[:24]
         return f"res-{digest}.json"
 
+    @staticmethod
+    def _effective_allocation(doc: dict) -> list[dict]:
+        allocation = list(doc.get("allocation") or [])
+        if doc.get("state") != "REVOKE_FAILED" or not allocation:
+            return allocation
+        missing = {str(h) for h in (doc.get("missing_revoked_hosts") or ()) if h}
+        if not missing:
+            return allocation
+        mapped_nodes = [
+            n
+            for n in (doc.get("remote_nodes") or ())
+            if isinstance(n, dict) and n.get("ssh") and n.get("host_id")
+        ]
+        if not missing.issubset({str(n["ssh"]) for n in mapped_nodes}):
+            return allocation
+        host_devices: dict[str, set[int]] = {}
+        for entry in allocation:
+            if isinstance(entry, dict) and entry.get("host_id"):
+                host_devices.setdefault(str(entry["host_id"]), set()).update(
+                    int(d) for d in (entry.get("devices") or ())
+                )
+
+        def _node_keys(node: dict) -> set[tuple[str, int]]:
+            host_id = str(node["host_id"])
+            raw = node.get("devices")
+            devices = (
+                [int(d) for d in raw] if raw else sorted(host_devices.get(host_id, ()))
+            )
+            return {(host_id, d) for d in devices}
+
+        unverified: set[tuple[str, int]] = set()
+        verified: set[tuple[str, int]] = set()
+        for node in mapped_nodes:
+            target = unverified if str(node["ssh"]) in missing else verified
+            target.update(_node_keys(node))
+        releasable = verified - unverified
+        if not releasable:
+            return allocation
+        pruned: list[dict] = []
+        for entry in allocation:
+            if not isinstance(entry, dict):
+                continue
+            host_id = str(entry.get("host_id") or "")
+            remaining = [
+                d
+                for d in (entry.get("devices") or ())
+                if (host_id, int(d)) not in releasable
+            ]
+            if remaining:
+                pruned.append({**entry, "devices": remaining})
+        return pruned
+
+    @classmethod
+    def _apply_revoke_failed_prune(cls, doc: dict) -> bool:
+        pruned = cls._effective_allocation(doc)
+        changed = pruned != list(doc.get("allocation") or [])
+        if changed:
+            doc["allocation"] = pruned
+        slots = doc.get("host_budget_slots")
+        if isinstance(slots, dict):
+            kept_hosts = {
+                str(e["host_id"])
+                for e in pruned
+                if isinstance(e, dict) and e.get("host_id")
+            }
+            new_slots = {k: v for k, v in slots.items() if k in kept_hosts}
+            if new_slots != slots:
+                doc["host_budget_slots"] = new_slots
+                changed = True
+        return changed
+
     def _active_leases_unlocked(self) -> list[dict]:
         rows = []
         if not self.active_dir.exists():
@@ -392,6 +463,7 @@ class PhysicalResourceCoordinator:
         for path in sorted(self.active_dir.glob("*.json")):
             doc = self._read_json(path, None)
             if isinstance(doc, dict) and doc.get("lease_id"):
+                self._apply_revoke_failed_prune(doc)
                 rows.append(doc)
         return rows
 
@@ -753,7 +825,16 @@ class PhysicalResourceCoordinator:
             if not isinstance(doc, dict):
                 return
             state = doc.get("state")
-            required = set(doc.get("remote_hosts") or ())
+            prev_missing = {
+                str(h)
+                for h in (doc.get("missing_revoked_hosts") or ())
+                if h and h != "remote_revocation_unverified"
+            }
+            required = (
+                prev_missing
+                if state == "REVOKE_FAILED" and prev_missing
+                else set(doc.get("remote_hosts") or ())
+            )
             if allow_unlaunched and state == "RESERVED" and not required:
                 path.unlink(missing_ok=True)
                 return
@@ -768,6 +849,7 @@ class PhysicalResourceCoordinator:
                 )
                 doc["state"] = "REVOKE_FAILED"
                 doc["missing_revoked_hosts"] = missing
+                self._apply_revoke_failed_prune(doc)
                 doc["updated_at"] = time.time()
                 self._write_json(path, doc)
                 raise UnverifiedRemoteRevoke(
@@ -957,7 +1039,6 @@ class PhysicalResourceCoordinator:
         ):
             if revoked is None:
                 continue
-            remaining = sorted(missing - revoked)
             with self._locked():
                 path = self.active_dir / f"{lease_id}.json"
                 current = self._read_json(path, None)
@@ -966,6 +1047,11 @@ class PhysicalResourceCoordinator:
                     or current.get("state") != "REVOKE_FAILED"
                 ):
                     continue
+                raw_missing = {
+                    str(h) for h in (current.get("missing_revoked_hosts") or ()) if h
+                }
+                effective_missing = raw_missing if raw_missing else set(missing)
+                remaining = sorted(effective_missing - revoked)
                 if not remaining:
                     path.unlink(missing_ok=True)
                     if self.quarantine_dir.exists():
@@ -981,8 +1067,11 @@ class PhysicalResourceCoordinator:
                         "automatically recovered quarantined lease %s after remote revoke succeeded",
                         lease_id,
                     )
-                elif len(remaining) < len(missing):
-                    current["missing_revoked_hosts"] = remaining
-                    current["updated_at"] = time.time()
-                    self._write_json(path, current)
+                else:
+                    changed = remaining != sorted(effective_missing)
+                    if changed:
+                        current["missing_revoked_hosts"] = remaining
+                    if self._apply_revoke_failed_prune(current) or changed:
+                        current["updated_at"] = time.time()
+                        self._write_json(path, current)
         return recovered

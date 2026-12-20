@@ -864,3 +864,154 @@ class CliTaskDispatchST(unittest.TestCase):
             self.assertEqual(server.tasks[ok_task["task_id"]]["status"], "passed")
             self.assertEqual(server.tasks[bad_cmd_task["task_id"]]["status"], "failed")
             self.assertEqual(server.tasks[bad_env_task["task_id"]]["status"], "failed")
+
+    def test_partial_revoke_failed_releases_verified_node_for_followup_task(
+        self,
+    ) -> None:
+        """ST: 2-node REVOKE_FAILED on one unreachable node unlocks the verified node so 1-node jobs still schedule."""
+        from ci_core.resources import PhysicalResourceCoordinator, ResourceBusy
+
+        task_2n = _sample_cli_task("20261220-001120-a00888888-2n01", nnodes=2)
+        task_1n = _sample_cli_task("20261220-080036-a00888888-1n02", nnodes=1)
+        task_1n["commands"] = {"0": "echo followup_ok"}
+        task_1n["env"] = {"global": {}, "nodes": {}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nodes = _configure_pools(root, assets_groups=("209", "211"))
+            hosts = [n["ssh"] for n in nodes]
+            host_ids = [n["host_id"] for n in nodes]
+            lock_root = root / "locks"
+            server = FakeControlServer([task_2n])
+
+            node0_reachable = True
+            followup_hosts: list[str] = []
+            reconcile_cancel_hosts: list[str] = []
+            stage_count = 0
+
+            def fake_run(host, script, timeout=90, check=True, stdin=None):
+                nonlocal node0_reachable, stage_count
+                action, payload = _parse_agent_cmd(script)
+                if action == "prepare":
+                    stage_count += 1
+                    return _ssh_json({"stage_a_ms": 20})
+                if action == "run":
+                    if payload["task_id"] == task_2n["task_id"]:
+                        # Simulate node0 dropping off the network mid-run.
+                        node0_reachable = False
+                        if host == hosts[0]:
+                            return _ssh_json(None, rc=255)
+                        return _ssh_json(
+                            {"exit_code": 255, "stage_b_ms": 30, "lease_released": True}
+                        )
+                    followup_hosts.append(host)
+                    return _ssh_json(
+                        {"exit_code": 0, "stage_b_ms": 25, "lease_released": True}
+                    )
+                if action == "cancel":
+                    if host == hosts[0] and not node0_reachable:
+                        raise RuntimeError("SSH connect timed out")
+                    if payload["task_id"] == task_2n["task_id"]:
+                        reconcile_cancel_hosts.append(host)
+                    return _ssh_json({"lease_released": True})
+                if action == "finalize":
+                    if host == hosts[0] and not node0_reachable:
+                        raise RuntimeError("SSH connect timed out")
+                    return _ssh_json(
+                        {
+                            "sync_status": "synced",
+                            "result_dir": f"/mnt/share/results/{payload['task_id']}",
+                            "stage_c_ms": 20,
+                        }
+                    )
+                return _ssh_json({"ok": True})
+
+            with (
+                patch.dict(
+                    os.environ, {"LITE_ACTIONS_RESOURCE_LOCK_ROOT": str(lock_root)}
+                ),
+                patch("ci_core.transport.run", side_effect=fake_run),
+            ):
+                router = _make_router(root, server)
+                coord = PhysicalResourceCoordinator(lock_root)
+                try:
+                    deadline = time.monotonic() + 10.0
+                    while (
+                        server.tasks[task_2n["task_id"]]["status"] != "failed"
+                        and time.monotonic() < deadline
+                    ):
+                        router.tick()
+                        time.sleep(0.05)
+                    self.assertEqual(
+                        server.tasks[task_2n["task_id"]]["status"], "failed"
+                    )
+
+                    # node0 failed revoke and stays locked; verified node1 is pruned from the lease.
+                    leases = coord.all_active_leases()
+                    self.assertEqual(len(leases), 1)
+                    self.assertEqual(leases[0]["state"], "REVOKE_FAILED")
+                    self.assertEqual(leases[0]["missing_revoked_hosts"], [hosts[0]])
+                    self.assertEqual(
+                        [e["host_id"] for e in leases[0]["allocation"]], [host_ids[0]]
+                    )
+                    with self.assertRaisesRegex(ResourceBusy, "RESOURCE_LEASED"):
+                        coord.acquire(
+                            [{"host_id": host_ids[0], "devices": list(range(8))}],
+                            owner_worker="blue",
+                            owner_zone="blue",
+                            pool="pool_blue",
+                            is_production=True,
+                            task_key="blocked-on-node0",
+                        )
+
+                    # Submit a 1-node follow-up task while node0 is still unreachable: it must schedule on node1.
+                    with server.lock:
+                        server.tasks[task_1n["task_id"]] = copy.deepcopy(task_1n)
+                    deadline = time.monotonic() + 10.0
+                    while (
+                        server.tasks[task_1n["task_id"]]["status"] != "passed"
+                        and time.monotonic() < deadline
+                    ):
+                        router.tick()
+                        time.sleep(0.05)
+                    self.assertEqual(
+                        server.tasks[task_1n["task_id"]]["status"], "passed"
+                    )
+                    self.assertEqual(followup_hosts, [hosts[1]])
+
+                    # Simulate a pre-upgrade REVOKE_FAILED file on disk that still holds both nodes.
+                    lease_path = (
+                        lock_root / "active-leases" / f"{leases[0]['lease_id']}.json"
+                    )
+                    raw_doc = json.loads(lease_path.read_text())
+                    raw_doc["allocation"] = [
+                        {"host_id": hid, "devices": list(range(8))} for hid in host_ids
+                    ]
+                    raw_doc["host_budget_slots"] = {hid: 0 for hid in host_ids}
+                    lease_path.write_text(json.dumps(raw_doc))
+                    # Read path immediately unblocks node1; reconcile persists the pruned file while node0 is still down.
+                    self.assertEqual(
+                        [
+                            e["host_id"]
+                            for e in coord.all_active_leases()[0]["allocation"]
+                        ],
+                        [host_ids[0]],
+                    )
+                    coord.reconcile_quarantined_leases()
+                    persisted = json.loads(lease_path.read_text())
+                    self.assertEqual(
+                        [e["host_id"] for e in persisted["allocation"]], [host_ids[0]]
+                    )
+                    self.assertEqual(
+                        list(persisted["host_budget_slots"]), [host_ids[0]]
+                    )
+
+                    # Once node0 recovers, reconciliation revokes only node0 and clears the lease.
+                    reconcile_cancel_hosts.clear()
+                    node0_reachable = True
+                    router._next_quarantine_reconcile = 0.0
+                    router.tick()
+                    self.assertEqual(coord.all_active_leases(), [])
+                    self.assertEqual(reconcile_cancel_hosts, [hosts[0]])
+                finally:
+                    router.close()

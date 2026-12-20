@@ -197,13 +197,18 @@ class PhysicalResourceCoordinatorTests(unittest.TestCase):
 
             with self.assertRaises(UnverifiedRemoteRevoke):
                 lease.release(remote_revoked_hosts={"n0"})
-            # Lease remains recorded for reconciliation without writing quarantine locks.
-            self.assertEqual(len(coord.all_active_leases()), 1)
+            # Verified n0 is unlocked immediately; only unverified n1 stays locked until revoked.
+            leases = coord.all_active_leases()
+            self.assertEqual(len(leases), 1)
+            self.assertEqual(
+                [e["host_id"] for e in leases[0]["allocation"]], ["192.0.2.11:22"]
+            )
             self.assertEqual(coord.all_quarantined_resources(), set())
+            coord.check_delete_allowed([("192.0.2.10:22", 0)])
             with self.assertRaisesRegex(ValueError, "ACTIVE_LEASES_REMAINING"):
                 coord.check_delete_allowed(res_keys)
 
-            coord.release(lease.lease_id, remote_revoked_hosts={"n0", "n1"})
+            coord.release(lease.lease_id, remote_revoked_hosts={"n1"})
             self.assertEqual(coord.all_active_leases(), [])
             coord.clear_drain_state("yellow")
             coord.check_delete_allowed(res_keys)
