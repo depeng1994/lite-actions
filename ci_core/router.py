@@ -111,6 +111,10 @@ def task_key(run, item):
     return f"{prefix}{run.get('_ci_repo', REPO)}:{run['id']}:{run.get('run_attempt', 1)}{dispatch}:{item['case_id']}"
 
 
+def _needs_source_freshness(run):
+    return run.get("_ci_provider") == "gitcode" or bool(run.get("_ci_source"))
+
+
 def run_key(run):
     return (
         run.get("_ci_provider", "github"),
@@ -2031,6 +2035,7 @@ class Router:
             return res
 
         self._check_source_freshness(run)
+        res["checked_at"] = time.monotonic()
         if case.get("agent_runtime") and case.get("docker") is None:
             bkey = (
                 r["repo"],
@@ -2068,7 +2073,6 @@ class Router:
                 archive=archive,
                 sha=sha,
             )
-        res["checked_at"] = time.monotonic()
         return res
 
     def _refresh_freshness(self, r, prev):
@@ -2076,6 +2080,7 @@ class Router:
         return {**prev, "checked_at": time.monotonic()}
 
     def _reap_preparations(self):
+        queued_records = None
         for key, fut in list(self._prep_futures.items()):
             if not fut.done():
                 continue
@@ -2131,9 +2136,29 @@ class Router:
                     True,
                 )
                 continue
+            checked_at = res.get("checked_at")
+            siblings = ()
+            if checked_at and _needs_source_freshness(current["run"]):
+                if queued_records is None:
+                    queued_records = self.state.read_active(
+                        phases={"QUEUED"}, include_quarantined=False
+                    )
+                ident = run_key(current["run"])
+                siblings = [
+                    k
+                    for k, rec in queued_records.items()
+                    if k != key and run_key(rec["run"]) == ident
+                ]
             with self._prep_lock:
                 self._prep_results[key] = res
                 self._prep_retry_at.pop(key, None)
+                for sib in siblings:
+                    sib_res = self._prep_results.get(sib)
+                    if sib_res and sib_res.get("checked_at", 0.0) < checked_at:
+                        self._prep_results[sib] = {
+                            **sib_res,
+                            "checked_at": checked_at,
+                        }
             if current.get("ready_at") is None:
                 now = time.time()
                 self.state.update(key, ready_at=now, queued_at=now)
@@ -2661,12 +2686,14 @@ class Router:
             prep = None
             if not light and not broker_active:
                 if key in self._prep_futures:
-                    if (
-                        pool
-                        and r.get("ready_at") is not None
-                        and queue not in head_reservations
-                    ):
-                        blocked_pools.add(queue)
+                    if pool:
+                        if key in ready_prep_keys:
+                            blocked_pools.update((queue, (pool, not is_smoke)))
+                        elif (
+                            r.get("ready_at") is not None
+                            and queue not in head_reservations
+                        ):
+                            blocked_pools.add(queue)
                     continue
                 with self._prep_lock:
                     retry_until = self._prep_retry_at.get(key, 0)
@@ -2721,11 +2748,8 @@ class Router:
                     pool_cfg = self.pools[pool]
                     now = time.time()
                     if prep is not None:
-                        needs_fresh = r["run"].get("_ci_provider") == "gitcode" or bool(
-                            r["run"].get("_ci_source")
-                        )
                         if (
-                            needs_fresh
+                            _needs_source_freshness(r["run"])
                             and time.monotonic() - prep["checked_at"]
                             > FRESHNESS_TTL_SECONDS
                         ):
@@ -2750,13 +2774,8 @@ class Router:
                             )
                             self._prep_futures[key] = fut
                             fut.add_done_callback(lambda _: self._notify_wake())
-                            if pool and queue not in head_reservations:
-                                blocked_pools.add(queue)
-                                if (
-                                    int(r.get("bypass_count") or 0)
-                                    >= BACKFILL_MAX_BYPASS
-                                ):
-                                    blocked_pools.add((pool, not is_smoke))
+                            if pool:
+                                blocked_pools.update((queue, (pool, not is_smoke)))
                             continue
                         if prep.get("resolved_image_ref"):
                             case["resolved_image_ref"] = prep["resolved_image_ref"]
