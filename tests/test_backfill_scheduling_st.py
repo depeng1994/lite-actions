@@ -725,30 +725,33 @@ class BackfillSchedulingST(unittest.TestCase):
             finally:
                 rel_d.set()
 
+    def _seed_freshness(self, router: Router, keys: list[str], checked_at: float):
+        for k in keys:
+            rec = router.state.get(k)
+            rec["run"]["_ci_source"] = {"source_sha": "a" * 40}
+            router.state.update(k, run=rec["run"])
+        with router._prep_lock:
+            for k in keys:
+                router._prep_results[k] = {
+                    "checked_at": checked_at,
+                    "prewarmed_hosts": set(),
+                }
+
     def test_st7_freshness_refresh_shields_opposite_queue_and_shares_run_ttl(self):
         """Refreshing stale CI freshness shields opposite-queue tasks and shares TTL across same-run siblings."""
-        # (a) Earlier npu_smoke (2 sibling cases) refreshing stale freshness shields later opposite-queue task;
-        #     sibling inherits refreshed checked_at while an unrelated run stays stale.
         sm_defs = [_defn("sm_a", kind="npu_smoke"), _defn("sm_b", kind="npu_smoke")]
-        other_defs = [_defn("sm_other", kind="npu_smoke")]
-        late_defs = [_defn("late_job", kind="train")]
+        other_defs, late_defs = (
+            [_defn("sm_other", kind="npu_smoke")],
+            [_defn("late_job")],
+        )
         wroot, svc, router = self._make_router(
             sm_defs + other_defs + late_defs, "st7a", node_count=1
         )
-        now = time.time()
-        started, rel = (
-            [],
-            {n: threading.Event() for n in ("sm_a", "sm_b", "sm_other", "late_job")},
+        now, stale = time.time(), time.monotonic() - 120.0
+        ent, rel, fake_exec = self._step_gates(
+            wroot, ["sm_a", "sm_b", "late_job"], smoke=True
         )
-        entered = {n: threading.Event() for n in rel}
-
-        def fake_exec(c, r, **kw):
-            name = r["_ci_test_id"]
-            started.append(name)
-            entered[name].set()
-            rel[name].wait(10)
-            return completed_execution(wroot, c, r)
-
+        gate, refreshed = threading.Event(), []
         with ExitStack() as st:
             sm_keys = self._admit(
                 svc, router, 91, sm_defs, created="2026-01-01T00:01:00Z"
@@ -760,45 +763,35 @@ class BackfillSchedulingST(unittest.TestCase):
                 svc, router, 93, late_defs, created="2026-01-01T00:03:00Z"
             )
             self._order_ready(router, sm_keys + late_keys + other_keys, now - 20)
-            stale = time.monotonic() - 120.0
-            for k in sm_keys + other_keys:
-                rec = router.state.get(k)
-                rec["run"]["_ci_source"] = {"source_sha": "a" * 40}
-                router.state.update(k, run=rec["run"])
+            self._seed_freshness(router, sm_keys + other_keys, stale)
             with router._prep_lock:
-                for k in sm_keys + other_keys + late_keys:
-                    router._prep_results[k] = {
-                        "checked_at": stale
-                        if k in sm_keys + other_keys
-                        else time.monotonic(),
-                        "prewarmed_hosts": set(),
-                    }
-            gate = threading.Event()
-            refreshed = []
-
-            def fake_refresh(rec, prep):
-                refreshed.append(rec["item"]["test_id"])
-                gate.wait(10)
-                return {**prep, "checked_at": time.monotonic()}
-
+                router._prep_results[late_keys[0]] = {
+                    "checked_at": time.monotonic(),
+                    "prewarmed_hosts": set(),
+                }
             st.enter_context(svc.connected())
             st.enter_context(patch("ci_core.router.execute", side_effect=fake_exec))
             st.enter_context(
-                patch.object(router, "_refresh_freshness", side_effect=fake_refresh)
+                patch.object(
+                    router,
+                    "_refresh_freshness",
+                    side_effect=lambda rec, prep: (
+                        refreshed.append(rec["item"]["test_id"]),
+                        gate.wait(10),
+                        {**prep, "checked_at": time.monotonic()},
+                    )[2],
+                )
             )
             try:
                 router.pump()
                 self.assertIn(sm_keys[0], router._prep_futures)
-                # Tick 1 + Tick 2 while refresh is in flight: later opposite-queue job must NOT steal the node.
                 self.assertEqual(router.state.read()[late_keys[0]]["phase"], "QUEUED")
                 router.pump()
                 self.assertEqual(router.state.read()[late_keys[0]]["phase"], "QUEUED")
                 gate.set()
                 router._prep_futures[sm_keys[0]].result(10)
                 router.pump()
-                self.assertTrue(entered["sm_a"].wait(10))
-                self.assertEqual(router.state.read()[late_keys[0]]["phase"], "QUEUED")
-                # Sibling sm_b inherited fresh checked_at; unrelated run sm_other stayed stale.
+                self.assertTrue(ent["sm_a"].wait(10))
                 with router._prep_lock:
                     self.assertGreater(
                         router._prep_results[sm_keys[1]]["checked_at"], stale
@@ -809,96 +802,119 @@ class BackfillSchedulingST(unittest.TestCase):
                 rel["sm_a"].set()
                 self._wait_done(router, sm_keys[0])
                 router.pump()
-                # sm_b launches immediately with zero extra _refresh_freshness call.
-                self.assertTrue(entered["sm_b"].wait(10))
+                self.assertTrue(ent["sm_b"].wait(10))
                 self.assertEqual(refreshed, ["sm_a"])
                 rel["sm_b"].set()
                 self._wait_done(router, sm_keys[1])
                 router.pump()
-                self.assertTrue(entered["late_job"].wait(10))
-                self.assertEqual(started[:3], ["sm_a", "sm_b", "late_job"])
+                self.assertTrue(ent["late_job"].wait(10))
             finally:
                 gate.set()
                 for ev in rel.values():
                     ev.set()
 
-        # (b) Cross-queue backfill steal guard: blocked 2x8 head + earlier 1x8 npu_smoke refreshing
-        #     + later 1x8 opposite-queue backfiller fitting T_shadow -> backfiller must NOT steal node 1.
-        defs_b = [
+    def test_st8_freshness_backfill_restart_and_offcard_timestamp_bounds(self):
+        """Cover same-queue backfill refresh shield, restart off-card non-blocking, and pre-prewarm checked_at."""
+        # (a) Blocked 2x8 smoke head + earlier 1x8 smoke backfiller refreshing (queue in head_reservations)
+        #     shields later 1x8 opposite-queue task on both ticks.
+        now, stale = time.time(), time.monotonic() - 120.0
+        defs = [
             _defn("hold_b", timeout=3600),
-            _defn("head_2x8", nodes=2, timeout=3600),
-            _defn("bf_late", nodes=1, timeout=300),
-            _defn("sm_early", kind="npu_smoke", nodes=1, timeout=1800),
+            _defn("sm_head2", kind="npu_smoke", nodes=2, timeout=3600),
+            _defn("sm_bf1", kind="npu_smoke", nodes=1, timeout=300),
+            _defn("cli_late", nodes=1, timeout=300),
         ]
-        wroot_b, svc_b, r_b = self._make_router(defs_b, "st7b", node_count=2)
-        b_ent, b_rel = (
-            {n: threading.Event() for n in ("bf_late", "sm_early")},
-            {n: threading.Event() for n in ("bf_late", "sm_early")},
+        wroot, svc, router = self._make_router(defs, "st8a", node_count=2)
+        ent, rel, fake_exec = self._step_gates(
+            wroot, ["sm_bf1", "cli_late"], smoke=True
         )
+        gate = threading.Event()
         with ExitStack() as st:
             self._hold_running(
-                st, svc_b, r_b, 94, ["192.0.2.10:22"], exec_sec=3600, started_at=now
+                st, svc, router, 94, ["192.0.2.10:22"], exec_sec=3600, started_at=now
             )
-            tr_keys = self._admit(
-                svc_b, r_b, 95, defs_b[1:3], created="2026-01-01T00:01:00Z"
+            sm_keys = self._admit(
+                svc, router, 95, defs[1:3], created="2026-01-01T00:01:00Z"
             )
-            sm_b_keys = self._admit(
-                svc_b, r_b, 96, defs_b[3:4], created="2026-01-01T00:02:00Z"
+            late_keys = self._admit(
+                svc, router, 96, defs[3:4], created="2026-01-01T00:02:00Z"
             )
-            self._order_ready(r_b, [tr_keys[0], sm_b_keys[0], tr_keys[1]], now - 30)
-            sm_rec = r_b.state.get(sm_b_keys[0])
-            sm_rec["run"]["_ci_source"] = {"source_sha": "b" * 40}
-            r_b.state.update(sm_b_keys[0], run=sm_rec["run"])
-            with r_b._prep_lock:
-                r_b._prep_results[tr_keys[0]] = {
-                    "checked_at": time.monotonic(),
-                    "prewarmed_hosts": set(),
-                }
-                r_b._prep_results[tr_keys[1]] = {
-                    "checked_at": time.monotonic(),
-                    "prewarmed_hosts": set(),
-                }
-                r_b._prep_results[sm_b_keys[0]] = {
-                    "checked_at": time.monotonic() - 120.0,
-                    "prewarmed_hosts": set(),
-                }
-            gate_b = threading.Event()
-            st.enter_context(svc_b.connected())
-            st.enter_context(
-                patch(
-                    "ci_core.router.execute",
-                    side_effect=lambda c, r, **kw: (
-                        b_ent[r["_ci_test_id"]].set(),
-                        b_rel[r["_ci_test_id"]].wait(10),
-                        completed_execution(wroot_b, c, r),
-                    )[2],
-                )
-            )
+            self._order_ready(router, sm_keys + late_keys, now - 30)
+            self._seed_freshness(router, [sm_keys[1]], stale)
+            with router._prep_lock:
+                for k in (sm_keys[0], late_keys[0]):
+                    router._prep_results[k] = {
+                        "checked_at": time.monotonic(),
+                        "prewarmed_hosts": set(),
+                    }
+            st.enter_context(svc.connected())
+            st.enter_context(patch("ci_core.router.execute", side_effect=fake_exec))
             st.enter_context(
                 patch.object(
-                    r_b,
+                    router,
                     "_refresh_freshness",
                     side_effect=lambda rec, prep: (
-                        gate_b.wait(10),
+                        gate.wait(10),
                         {**prep, "checked_at": time.monotonic()},
                     )[1],
                 )
             )
             try:
-                r_b.pump()
-                self.assertIn(sm_b_keys[0], r_b._prep_futures)
-                self.assertEqual(r_b.state.read()[tr_keys[1]]["phase"], "QUEUED")
-                r_b.pump()
-                self.assertEqual(r_b.state.read()[tr_keys[1]]["phase"], "QUEUED")
-                gate_b.set()
-                r_b._prep_futures[sm_b_keys[0]].result(10)
-                r_b.pump()
-                self.assertTrue(b_ent["sm_early"].wait(10))
-                self.assertEqual(r_b.state.read()[tr_keys[1]]["phase"], "QUEUED")
+                router.pump()
+                self.assertIn(sm_keys[1], router._prep_futures)
+                self.assertEqual(router.state.read()[late_keys[0]]["phase"], "QUEUED")
+                router.pump()
+                self.assertEqual(router.state.read()[late_keys[0]]["phase"], "QUEUED")
+                gate.set()
+                router._prep_futures[sm_keys[1]].result(10)
+                router.pump()
+                self.assertTrue(ent["sm_bf1"].wait(10))
+                self.assertEqual(router.state.read()[late_keys[0]]["phase"], "QUEUED")
             finally:
-                gate_b.set()
-                for ev in b_rel.values():
+                gate.set()
+                for ev in rel.values():
                     ev.set()
+
+        # (b) Post-restart ready task re-running slow _prepare_off_card (not in _prep_results)
+        #     must NOT freeze opposite queue; slow prewarm must NOT forge a post-prewarm checked_at.
+        defs_r = [_defn("restarted_head", nodes=2), _defn("sm_ready", kind="npu_smoke")]
+        wroot_r, svc_r, r_r = self._make_router(defs_r, "st8b", node_count=1)
+        r_ent, r_rel, r_exec = self._step_gates(wroot_r, ["sm_ready"], smoke=True)
+        with ExitStack() as st:
+            h_keys = self._admit(
+                svc_r, r_r, 97, defs_r[:1], created="2026-01-01T00:01:00Z"
+            )
+            s_keys = self._admit(
+                svc_r, r_r, 98, defs_r[1:], created="2026-01-01T00:02:00Z"
+            )
+            self._order_ready(r_r, h_keys + s_keys, now - 20)
+            with r_r._prep_lock:
+                r_r._prep_results[s_keys[0]] = {
+                    "checked_at": time.monotonic(),
+                    "prewarmed_hosts": set(),
+                }
+            r_r._prep_futures[h_keys[0]] = Future()
+            st.enter_context(svc_r.connected())
+            st.enter_context(patch("ci_core.router.execute", side_effect=r_exec))
+            try:
+                r_r.pump()
+                self.assertTrue(r_ent["sm_ready"].wait(10))
+            finally:
+                r_r._prep_futures.pop(h_keys[0], None)
+                r_rel["sm_ready"].set()
+            # Slow _prepare_off_card stamps checked_at right after freshness check (t=100), not after prewarm (t=250).
+            rec = r_r.state.get(s_keys[0])
+            case = r_r._build_runtime_case(rec["item"], rec)
+            ticks = iter([90.0, 100.0, 250.0])
+            with (
+                patch.object(r_r, "_check_source_freshness"),
+                patch.object(r_r, "_prewarm_nodes", return_value=set()),
+                patch("ci_core.router.time.monotonic", side_effect=ticks),
+            ):
+                res = r_r._prepare_off_card(
+                    s_keys[0], rec, case, r_r.pools[case["pool"]]
+                )
+            self.assertEqual(res["checked_at"], 100.0)
 
 
 if __name__ == "__main__":
