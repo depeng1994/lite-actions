@@ -23,11 +23,39 @@ def is_run_log(path: str, stage_root: str | None = None) -> bool:
 METRIC = re.compile(r"tps\b|elapsed_time_per_step|\bstep:\s*[1-9]|\bloss:", re.I)
 LOSS = re.compile(r"\bloss\s*[:=]", re.I)
 ERROR = re.compile(
-    r"Traceback|Error:|Exception:|RuntimeError|AssertionError|FAILED|fatal", re.I
+    r"Traceback|Error:|Exception:|RuntimeError|AssertionError|OutOfMemoryError|FAILED|fatal|CI_FAILURE",
+    re.I,
 )
 EXCEPTION = re.compile(r"\b[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception):")
 RANK0 = re.compile(r"rank0\b|rank[_= ]0\b|global_rank_0", re.I)
+_CARET_LINE = re.compile(r"^(?:\[[^\]]+\]\s*)*[\s~^]+$")
+_CASE_PREFIX = re.compile(r"^\[[A-Za-z0-9_.-]+:[0-9]+\]\s*")
+_MODULE_WRAPPER_FRAME = re.compile(
+    r"torch/nn/modules/module\.py|torchtitan/models/base/module\.py|spmd_types/runtime\.py|"
+    r"return self\._call_impl\(|return forward_call\(|outputs = fn\(\*args, \*\*kwargs\)|return fn\(\*args, \*\*kwargs\)"
+)
+_STAGE_REPO_PREFIX = re.compile(
+    r"/var/lib/lite-actions/runs/[A-Za-z0-9_.-]+/node[0-9]+/repo/"
+)
+_STAGE_RUN_PREFIX = re.compile(
+    r"/var/lib/lite-actions/runs/[A-Za-z0-9_.-]+/node[0-9]+/"
+)
+_SHARE_USER_PATH = re.compile(
+    r"(/mnt/share/(?:lite-actions/results|users)/)[A-Za-z0-9_.-]+(?=/)"
+)
+_INTERNAL_IPV4 = re.compile(
+    r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|7\.\d{1,3}\.\d{1,3}\.\d{1,3}|123\.60\.\d{1,3}\.\d{1,3})(?::\d{1,5})?\b"
+)
 MAX_REMOTE_BYTES = 131072
+
+
+def redact_public_line(line: str) -> str:
+    """Strip host stage prefixes, user IDs in shared paths, and internal IPs."""
+    line = _STAGE_REPO_PREFIX.sub("<repo>/", line)
+    line = _STAGE_RUN_PREFIX.sub("<run>/", line)
+    line = _SHARE_USER_PATH.sub(r"\1[REDACTED]", line)
+    line = _INTERNAL_IPV4.sub("[REDACTED_IP]", line)
+    return line
 
 
 def remote_excerpt(
@@ -63,7 +91,11 @@ def clean(line: str) -> str:
 
 def select_lines(data: str, exit_code: int, *, require_loss: bool = False) -> list[str]:
     """Uniform dispatcher-side selection, never executed on training machines."""
-    lines = [ESCAPE.sub("", line) for line in data.splitlines() if line.strip()]
+    lines = [
+        redact_public_line(ESCAPE.sub("", line))
+        for line in data.splitlines()
+        if line.strip() and not _CARET_LINE.match(ESCAPE.sub("", line))
+    ]
 
     def excerpt(line, pattern):
         match = pattern.search(line)
@@ -86,22 +118,99 @@ def select_lines(data: str, exit_code: int, *, require_loss: bool = False) -> li
         return [clean(line) for line in (metric[-20:] or lines[-20:])] or [
             "Execution finished without log content"
         ]
-    matches = [i for i, line in enumerate(lines) if ERROR.search(line)]
+
+    # Strip repetitive runner "[test_name:phase] " prefix on failure excerpts so
+    # full exception messages and source paths fit cleanly within 180 chars/line.
+    def clean_fail(s: str) -> str:
+        return _CASE_PREFIX.sub("", s).strip()
+
+    # Prefer torchrun's Root Cause block only when it actually embeds an
+    # exception/traceback; non-@record entrypoints emit "error_file: <N/A>"
+    # and print the real Python traceback earlier before torchrun's SIGTERM storm.
+    focus = lines
+    root_idx = [
+        i
+        for i, line in enumerate(lines)
+        if "Root Cause (first observed failure):" in line
+    ]
+    if root_idx:
+        start = root_idx[-1]
+        end = len(lines)
+        for j in range(start + 1, len(lines)):
+            stripped = clean_fail(lines[j])
+            if stripped.startswith("[1]:") or stripped.startswith("===="):
+                end = j
+                break
+        candidate = lines[start:end]
+        has_embedded_error = any(
+            EXCEPTION.search(line)
+            and "ChildFailedError" not in line
+            and "ERR99999 UNKNOWN application exception" not in line
+            for line in candidate
+        )
+        if has_embedded_error:
+            focus = candidate
+
+    matches = [i for i, line in enumerate(focus) if ERROR.search(line)]
+    if not matches and focus is not lines:
+        focus = lines
+        matches = [i for i, line in enumerate(focus) if ERROR.search(line)]
     if matches:
         causes = []
         seen = set()
-        for i, line in enumerate(lines):
+        for i, line in enumerate(focus):
+            if (
+                "ERR99999 UNKNOWN application exception" in line
+                or "ChildFailedError" in line
+                or "CI_FAILURE " in line
+            ):
+                continue
             exception = EXCEPTION.search(line)
-            if exception and line[exception.start() :] not in seen:
-                seen.add(line[exception.start() :])
-                causes.append(i)
+            if exception:
+                key = line[exception.start() :]
+                if key not in seen:
+                    seen.add(key)
+                    causes.append(i)
         selected = []
-        for i in causes[:2] or matches[-2:]:
-            selected.extend(lines[max(0, i - 2) : min(len(lines), i + 3)])
-        selected += lines[-8:]
-        selected = list(dict.fromkeys(selected))
+        picked = (
+            [causes[0], causes[-1]] if len(causes) > 2 else (causes or matches[-2:])
+        )
+        for i in picked:
+            user_code_idx = next(
+                (
+                    k
+                    for k in range(i + 1, min(len(focus), i + 6))
+                    if "from user code:" in focus[k]
+                ),
+                None,
+            )
+            hi = user_code_idx if user_code_idx is not None else min(len(focus), i + 3)
+            for item in focus[max(0, i - 2) : hi]:
+                text = clean_fail(item)
+                if EXCEPTION.search(text) and len(text) > 180:
+                    selected.append(text[:180])
+                    selected.append("  " + text[180:358])
+                else:
+                    selected.append(text)
+            # Include torch.compile "from user code:" frames right after the exception.
+            if user_code_idx is not None:
+                selected.append(clean_fail(focus[user_code_idx]))
+                user_frames = []
+                for u in range(user_code_idx + 1, min(len(focus), user_code_idx + 50)):
+                    ul = clean_fail(focus[u])
+                    if "Set TORCHDYNAMO_VERBOSE" in ul or "====" in ul:
+                        break
+                    if _MODULE_WRAPPER_FRAME.search(ul):
+                        continue
+                    user_frames.append(ul)
+                selected.extend(user_frames[-10:])
+        ci_failures = [clean_fail(line) for line in lines if "CI_FAILURE " in line]
+        selected.extend(ci_failures[-1:])
+        if len(selected) < 12:
+            selected.extend(clean_fail(line) for line in focus[-6:])
+        selected = list(dict.fromkeys(x for x in selected if x))
         return [excerpt(line, ERROR) for line in selected[:20]]
-    return [clean(line) for line in lines[-20:]] or [
+    return [clean(clean_fail(line)) for line in focus[-20:]] or [
         f"Process exited with {exit_code}, no diagnostics"
     ]
 
@@ -163,7 +272,11 @@ def sanitized_lines(lines):
                     in_key = False
                 yield "[REDACTED]"
             else:
-                yield "[REDACTED]" if _SENSITIVE.search(text) else text
+                yield (
+                    "[REDACTED]"
+                    if _SENSITIVE.search(text)
+                    else redact_public_line(text)
+                )
 
 
 def yellow_lines(lines):

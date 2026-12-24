@@ -1832,8 +1832,15 @@ class Router:
                     f.write(f"{status} rc={rc}\n")
                 locator = {"host": self.deployment["address"], "path": str(path)}
             self.finalize_report(result, locator, finished_at=finished_at)
-            if getattr(self, "zone", self.worker) == "blue" and diagnostic is not None:
+            if getattr(self, "zone", self.worker) == "yellow":
+                # Yellow zone never exports raw execution diagnostics in production.
+                result["last_20_lines"] = []
+                result.pop("diagnostics", None)
+            elif (
+                getattr(self, "zone", self.worker) == "blue" and diagnostic is not None
+            ):
                 data, truncated = diagnostic
+                preserved_excerpt = list(result.get("last_20_lines") or [])
                 result["last_20_lines"] = []
                 if len(data) <= 2048 and not truncated:
                     result["diagnostics"] = data.decode().splitlines()
@@ -1853,6 +1860,13 @@ class Router:
                             logging.warning(
                                 "Blue log delivery unavailable (%s)", type(exc).__name__
                             )
+                    if (
+                        status != "PASS"
+                        and result["attachment_status"] != "available"
+                        and r["run"].get("_ci_repo") not in PRIVATE_REPOS
+                        and preserved_excerpt
+                    ):
+                        result["last_20_lines"] = preserved_excerpt
 
         extra_fields = (
             {"allocation": final_allocation} if allocation is not None else {}
