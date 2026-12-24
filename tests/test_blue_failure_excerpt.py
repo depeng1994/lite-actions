@@ -49,6 +49,36 @@ class BlueFailureExcerptAndYellowSilenceTests(unittest.TestCase):
         self.assertNotIn("^^^^^", joined)
         self.assertNotIn("/var/lib/lite-actions/runs/", joined)
 
+    def test_select_lines_falls_back_when_torchrun_root_cause_has_no_error_file(self):
+        raw = "\n".join(
+            [
+                "Traceback (most recent call last):",
+                '  File "/var/lib/lite-actions/runs/gitcode_demo-deadbeef/node0/repo/tests/smoke.py", line 42, in main',
+                "    raise RuntimeError(",
+                "RuntimeError: Simulated A5 failure: log=/mnt/share/users/a00000000/err.log host=123.60.1.2:10283 shape mismatch",
+                "torch.distributed.elastic.multiprocessing.errors.ChildFailedError:",
+                "Root Cause (first observed failure):",
+                "[0]:",
+                "  rank      : 0 (local_rank: 0)",
+                "  exitcode  : 1 (pid: 226)",
+                "  error_file: <N/A>",
+                "  traceback : To enable traceback see: https://pytorch.org/docs/stable/elastic/errors.html",
+                "============================================================",
+                "CI_FAILURE smoke: CalledProcessError: Command ['python3', '-m', 'torch.distributed.run', '--master-addr', '10.200.0.59']",
+            ]
+        )
+        lines = select_lines(raw, 1)
+        joined = "\n".join(lines)
+        self.assertIn("<repo>/tests/smoke.py", joined)
+        self.assertIn(
+            "RuntimeError: Simulated A5 failure: log=/mnt/share/users/[REDACTED]/err.log host=[REDACTED_IP] shape mismatch",
+            joined,
+        )
+        self.assertNotIn("a00000000", joined)
+        self.assertNotIn("123.60.1.2", joined)
+        self.assertNotIn("10.200.0.59", joined)
+        self.assertEqual(sum("CI_FAILURE smoke:" in line for line in lines), 1)
+
     def test_redact_public_line_strips_user_ids_stage_paths_and_internal_ips(self):
         sample = (
             "path=/var/lib/lite-actions/runs/gitcode_demo-deadbeef/node0/repo/a/b.py "

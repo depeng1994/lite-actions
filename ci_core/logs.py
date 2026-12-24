@@ -124,7 +124,9 @@ def select_lines(data: str, exit_code: int, *, require_loss: bool = False) -> li
     def clean_fail(s: str) -> str:
         return _CASE_PREFIX.sub("", s).strip()
 
-    # Prefer torchrun's Root Cause block so victim ranks' SIGTERM noise doesn't crowd it out.
+    # Prefer torchrun's Root Cause block only when it actually embeds an
+    # exception/traceback; non-@record entrypoints emit "error_file: <N/A>"
+    # and print the real Python traceback earlier before torchrun's SIGTERM storm.
     focus = lines
     root_idx = [
         i
@@ -139,7 +141,15 @@ def select_lines(data: str, exit_code: int, *, require_loss: bool = False) -> li
             if stripped.startswith("[1]:") or stripped.startswith("===="):
                 end = j
                 break
-        focus = lines[start:end]
+        candidate = lines[start:end]
+        has_embedded_error = any(
+            EXCEPTION.search(line)
+            and "ChildFailedError" not in line
+            and "ERR99999 UNKNOWN application exception" not in line
+            for line in candidate
+        )
+        if has_embedded_error:
+            focus = candidate
 
     matches = [i for i, line in enumerate(focus) if ERROR.search(line)]
     if not matches and focus is not lines:
@@ -149,7 +159,11 @@ def select_lines(data: str, exit_code: int, *, require_loss: bool = False) -> li
         causes = []
         seen = set()
         for i, line in enumerate(focus):
-            if "ERR99999 UNKNOWN application exception" in line:
+            if (
+                "ERR99999 UNKNOWN application exception" in line
+                or "ChildFailedError" in line
+                or "CI_FAILURE " in line
+            ):
                 continue
             exception = EXCEPTION.search(line)
             if exception:
