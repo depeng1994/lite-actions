@@ -270,6 +270,25 @@ LITE_ACTIONS_GITCODE_RESULT_AUTHOR=<gitcode-result-account>
 
 **不要配置 GitHub 的 `torchtitan-npu`**：TorchTitan 的 Yellow 任务来源是 GitCode `cann/torchtitan-npu`；GitHub 侧保留 `cann-framework/vllm-ascend`，并订阅 `depeng1994/lite-actions` 以接收本仓探针。此配置不改变 GitCode/GitHub 的仓库 canonical alias，也不跟随 GitHub 301 重定向。
 
+### Blue：GitCode PR 评论回写配置（零仓库 Secret 模式）
+
+为避免在 `cann/torchtitan-npu` 等公开 GitCode 仓库中配置 Actions Secret，PR 启动提示与结果汇总评论由生产 **Blue Worker** 直接复用已有的 `LITE_ACTIONS_GITCODE_TOKEN` 统一回写（同时覆盖蓝区 A5 与黄区 A3 的 PR 流水线，Yellow Worker 出网策略保持不变）：
+
+```ini
+# /etc/lite-actions/blue.env（仅 root 可读）
+# 复用已有 LITE_ACTIONS_GITCODE_TOKEN（可配置为专用账号如 Messi8），无需额外 Token 环境变量
+LITE_ACTIONS_GITCODE_REPOS=cann/torchtitan-npu,depeng1994/torchtitan-npu
+LITE_ACTIONS_GITCODE_TOKEN=<gitcode-token>
+LITE_ACTIONS_GITCODE_RESULT_AUTHOR=<gitcode-result-account>
+# 可选：自定义受信任的蓝/黄区 Commit 结果回传账号列表（默认 depeng1994,weixin_69877254,hitwdy,Messi8）
+# LITE_ACTIONS_GITCODE_RESULT_AUTHORS=depeng1994,weixin_69877254,hitwdy,Messi8
+# 可选：设为 0 显式关闭 PR 评论回写
+# LITE_ACTIONS_GITCODE_PR_COMMENTS=0
+```
+
+- 黄区用例在 PR 评论表格中**严格只输出通过/失败状态**，绝不输出报错文本；
+- 蓝区用例在失败时输出脱敏后的单行根因摘要与可折叠 `<details>` 报错片段。
+
 Cancellation terminates only the case's marked ranks and checks NPU occupancy.
 State is atomically persisted and fsynced before execution. Restart never blindly
 reruns a case; pending reports retry without training. With the default policy,

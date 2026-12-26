@@ -511,6 +511,62 @@ class GitCodeClient:
             "POST", f"/commits/{sha}/comments", {"body": body}, egress_category=category
         )
 
+    def pr_comments(self, pr_number, *, category="metadata_get"):
+        number = str(pr_number).strip()
+        if not re.fullmatch(r"[1-9][0-9]{0,9}", number):
+            raise ValueError("invalid GitCode PR number")
+        if self.policy and getattr(self.policy, "zone", None) == "yellow":
+            raise ValueError("yellow zone cannot read GitCode PR comments")
+        comments = []
+        for page in range(1, 11):
+            rows = (
+                self.request(
+                    "GET",
+                    f"/pulls/{number}/comments?per_page=100&page={page}",
+                    egress_category=category,
+                )
+                or []
+            )
+            if not isinstance(rows, list):
+                raise ValueError("invalid GitCode PR comments")
+            comments.extend(rows)
+            if len(rows) < 100:
+                return comments
+        return comments
+
+    def post_pr_comment(self, pr_number, body, *, token=None):
+        number = str(pr_number).strip()
+        if not re.fullmatch(r"[1-9][0-9]{0,9}", number):
+            raise ValueError("invalid GitCode PR number")
+        if self.policy and getattr(self.policy, "zone", None) == "yellow":
+            raise ValueError("yellow zone cannot post GitCode PR comments")
+        auth = (self.token if token is None else str(token)).strip()
+        if not auth:
+            raise ValueError("GitCode PR comment token required")
+        payload = json.dumps(
+            {"body": body}, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        if len(payload) > 20000:
+            raise ValueError("PR comment exceeds byte limit")
+        req = urllib.request.Request(
+            f"{self.v5}/pulls/{number}/comments",
+            data=payload,
+            headers={
+                "PRIVATE-TOKEN": auth,
+                "Accept": "application/json",
+                "Content-Type": "application/json; charset=utf-8",
+                "User-Agent": "lite-actions",
+            },
+            method="POST",
+        )
+        if self.policy:
+            req = self.policy.before(
+                req, repo=self.repo, provider="gitcode", category="other_write"
+            )
+        with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as resp:
+            raw = resp.read(1024 * 1024)
+        return json.loads(raw) if raw else None
+
 
 class MultiPlatformClient:
     def __init__(self, github, gitcode=None, *, control_tasks=None):

@@ -340,6 +340,17 @@ class Router:
                 self.release_sha = resolved_name
         self.next_discovery = 0.0
         self.state = JobState(self.root)
+        self.pr_reporter = None
+        if not self.is_test and self.zone == "blue" and not self._broker_active:
+            from ci_core.gitcode_pr_reporter import GitCodePRReporter
+
+            self.pr_reporter = GitCodePRReporter.from_env(
+                self.state.path.parent,
+                zone=self.zone,
+                is_test=self.is_test,
+                local_author=self.author,
+                gitcode_token=os.environ.get("LITE_ACTIONS_GITCODE_TOKEN"),
+            )
         self.quarantine_enabled = False
         self.supervisor = None
         self._supervisor_active = False
@@ -1271,6 +1282,19 @@ class Router:
                     self.plans[identity] = plan
                 else:
                     plan = cached
+                if (
+                    getattr(self, "pr_reporter", None) is not None
+                    and run.get("_ci_provider") == "gitcode"
+                    and run.get("_ci_pr_number")
+                ):
+                    try:
+                        self.pr_reporter.observe_plan(self.client, run, plan)
+                    except Exception as exc:
+                        logging.warning(
+                            "GitCode PR start comment deferred (%s: %s)",
+                            type(exc).__name__,
+                            exc,
+                        )
                 self._admit_plan(run, plan, generic_source=generic_source)
 
         if _is_pr_smoke(run) and getattr(self, "is_test", False) is not True:
@@ -3111,6 +3135,15 @@ class Router:
             if getattr(self, "_supervisor_active", False) is True:
                 self.supervisor.update_cached_runs(discovered)
             self.receive(discovered)
+        if getattr(self, "pr_reporter", None) is not None:
+            try:
+                self.pr_reporter.tick(self.client)
+            except Exception as exc:
+                logging.warning(
+                    "GitCode PR reporter tick deferred (%s: %s)",
+                    type(exc).__name__,
+                    exc,
+                )
         if getattr(self, "_supervisor_active", False) is True:
             self.supervisor.tick_watchdog(
                 self.client,

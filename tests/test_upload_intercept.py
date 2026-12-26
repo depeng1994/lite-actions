@@ -34,6 +34,7 @@ UPLOAD_CALLSITE_REGISTRY = {
     "ci_core/github.py:GitHubClient.send_result:request",
     "ci_core/github.py:ReleaseLogs.api_call:Request",
     "ci_core/github.py:ReleaseLogs.deliver:api_call",
+    "ci_core/gitcode.py:GitCodeClient.post_pr_comment:Request",
     "ci_core/gitcode.py:GitCodeClient.request:Request",
     "ci_core/gitcode.py:GitCodeClient.send_result:request",
     "ci_core/pr_status.py:_github_request:Request",
