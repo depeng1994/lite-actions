@@ -410,13 +410,16 @@ test("Pools sidebar shows resource notes uniformly across pools and supports dra
     const scroll = page.locator(".timeline-scroll");
     const splitter = page.getByRole("separator", { name: "调整资源侧边栏宽度" });
     const observeLeaf = page.locator(".tree-leaf").filter({ hasText: "192.0.2.10:10290 设备组 0–7" });
-    const standardLeaf = page.locator(".tree-leaf").filter({ hasText: "192.0.2.1:22 设备组 0–1" });
+    const standardLeaf = page.locator(".tree-leaf").filter({ hasText: "192.0.2.1:22 设备组 6–7" });
 
     // Only rows with notes render .resource-note, positioned between group name and (8P), fully visible by default.
     const observeNoteEl = observeLeaf.locator(".resource-note");
     await expect(observeNoteEl).toContainText(observeNote);
     await expect(observeNoteEl).toHaveAttribute("title", observeNote);
     await expect(standardLeaf.locator(".resource-note")).toHaveCount(0);
+    await expect(splitter).toHaveAttribute("aria-valuemin", "180");
+    await expect(splitter).toHaveAttribute("aria-valuenow", /\d+/);
+    await expect(page.locator(".timeline-board")).toHaveCSS("overflow-x", "clip");
 
     const defaultMetrics = await observeLeaf.evaluate((leaf) => {
       const name = leaf.querySelector(".resource-group-name");
@@ -475,7 +478,7 @@ test("Pools sidebar shows resource notes uniformly across pools and supports dra
     expect(shrunkState.noteTruncated).toBe(true);
     expect(shrunkState.statusInsideLeaf).toBe(true);
 
-    // Drag splitter right to widen again, then double-click to restore full default width.
+    // Drag splitter right to widen again, test keyboard resize (ArrowLeft/Home/End), and double-click reset.
     const box2 = await splitter.boundingBox();
     await page.mouse.move(box2.x + box2.width / 2, box2.y + box2.height / 2);
     await page.mouse.down();
@@ -483,17 +486,25 @@ test("Pools sidebar shows resource notes uniformly across pools and supports dra
     await page.mouse.up();
     expect((await sidebar.boundingBox()).width).toBeGreaterThan(shrunkSidebarWidth + 90);
 
+    await splitter.press("Home");
+    await expect(splitter).toHaveAttribute("aria-valuenow", "180");
+    await splitter.press("ArrowRight");
+    await expect(splitter).toHaveAttribute("aria-valuenow", "204");
+    await splitter.press("End");
+    expect(Math.abs((await sidebar.boundingBox()).width - defaultSidebarWidth)).toBeLessThanOrEqual(2);
+
+    await splitter.press("Home");
     await splitter.dblclick();
     expect(Math.abs((await sidebar.boundingBox()).width - defaultSidebarWidth)).toBeLessThanOrEqual(2);
     expect(await observeNoteEl.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
 
-    // Adding a note to another pool renders uniformly without pool-specific branching.
-    await setNote("blue_pool", "192.0.2.1:22", "0–1", sharedNote);
+    // Adding a note to another pool (isolated group 6–7) renders uniformly without pool-specific branching.
+    await setNote("blue_pool", "192.0.2.1:22", "6–7", sharedNote);
     await page.reload();
     await expect(standardLeaf.locator(".resource-note")).toContainText(sharedNote);
     await expect(observeLeaf.locator(".resource-note")).toContainText(observeNote);
   } finally {
     await setNote("private_observe_blue", "192.0.2.10:10290", "0–7", "");
-    await setNote("blue_pool", "192.0.2.1:22", "0–1", "");
+    await setNote("blue_pool", "192.0.2.1:22", "6–7", "");
   }
 });
