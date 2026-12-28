@@ -32,6 +32,8 @@ export function RunIdentity({ run }) {
 }
 
 const rowHeight = { worker: 39, pool: 39, group: 54 };
+const sidebarMinWidth = 180;
+const timelineMinWidth = 200;
 const baseChartWidth = 3000;
 const maxChartWidth = 12_288_000;
 const plotInset = 64;
@@ -113,10 +115,15 @@ function ResourceLabel({ row, folded, changeFold, config, selectScope, showResou
   const GroupMark = folded[key] ? CaretRight : CaretDown;
   const flag = level === "group" ? flagFor(config, node, group) : config.flags[key];
   const observeOnly = level === "pool" && config.observeOnlyPools?.[key];
+  const groupTarget = level === "group" ? targetFor(node, group) : null;
+  const note = level === "group"
+    ? (config.notes?.[clusterNoteKey(groupTarget)] || config.notes?.[clusterNoteKey(targetFor(node))] || "")
+    : "";
   return <div className={`resource resource-${level} ${worker.toLowerCase()}`} style={{ height }}>
     {level === "group"
-      ? <button className="tree-leaf" onClick={() => showResource(targetFor(node, group))}>
+      ? <button className="tree-leaf" onClick={() => showResource(groupTarget)}>
           <span className="resource-group-name" title={label}><span className="mono">{displayNodeHost(node)}</span> 设备组 {group}</span>
+          {note && <span className="resource-note" title={note}>· {note}</span>}
           <span className="resource-group-size subtle">（{groupCardCount(node, group)}P）</span>
           {occupancy && <span className={`resource-occupancy occupancy-${occupancy}`} title={occupancyLabels[occupancy]}>
             <span className="sr-only">{occupancyLabels[occupancy]}</span>
@@ -372,6 +379,10 @@ export function PoolsView({ nodes, cases, timelineCases, cliTasks = [], config, 
   const [viewport, setViewport] = useState({ left: 0, width: 0 });
   const [measured, setMeasured] = useState(null);
   const [measuring, setMeasuring] = useState(null);
+  const [sidebarWidth, setSidebarWidth] = useState(null);
+  const boardRef = useRef(null);
+  const sidebarRef = useRef(null);
+  const sidebarDrag = useRef(null);
   const timelineScrollRef = useRef(null);
   const gesture = useRef(null);
   const suppressClick = useRef(false);
@@ -551,6 +562,41 @@ export function PoolsView({ nodes, cases, timelineCases, cliTasks = [], config, 
     setMeasuring(null);
   }
 
+  function clampSidebarWidth(width) {
+    const maxWidth = Math.max(sidebarMinWidth, (boardRef.current?.clientWidth || 0) - timelineMinWidth);
+    return Math.round(Math.min(maxWidth, Math.max(sidebarMinWidth, width)));
+  }
+
+  function startSidebarDrag(event) {
+    if (!event.isPrimary || event.button !== 0) return;
+    const handle = event.currentTarget;
+    sidebarDrag.current = { id: event.pointerId, x: event.clientX, width: sidebarRef.current.getBoundingClientRect().width };
+    event.preventDefault();
+    handle.focus({ preventScroll: true });
+    handle.setPointerCapture(event.pointerId);
+  }
+
+  function moveSidebarDrag(event) {
+    const drag = sidebarDrag.current;
+    if (drag?.id === event.pointerId) {
+      setSidebarWidth(clampSidebarWidth(drag.width + (event.clientX - drag.x)));
+    }
+  }
+
+  function endSidebarDrag(event) {
+    if (sidebarDrag.current?.id === event.pointerId) sidebarDrag.current = null;
+  }
+
+  function resizeSidebarWithKey(event) {
+    const current = sidebarRef.current?.getBoundingClientRect().width ?? sidebarMinWidth;
+    if (event.key === "ArrowLeft") setSidebarWidth(clampSidebarWidth(current - 24));
+    else if (event.key === "ArrowRight") setSidebarWidth(clampSidebarWidth(current + 24));
+    else if (event.key === "Home") setSidebarWidth(sidebarMinWidth);
+    else if (event.key === "End") setSidebarWidth(null);
+    else return;
+    event.preventDefault();
+  }
+
   const rows = useMemo(() => resourceRows(nodes, folded), [nodes, folded]);
   const scopes = [...new Set([...nodes, ...cases].filter((item) => item.worker && item.pool).map((item) => poolId(item.worker, item.pool)))];
   useEffect(() => {
@@ -624,8 +670,9 @@ export function PoolsView({ nodes, cases, timelineCases, cliTasks = [], config, 
         </div>
       </div>
       <PoolsSplit selected={selected} detail={detail} queue={queuePanel}>
-      <div className="timeline-board" aria-label="Blue 与 Yellow 资源时间轴">
-        <div className="timeline-fixed">
+      <div className="timeline-board" ref={boardRef} aria-label="Blue 与 Yellow 资源时间轴">
+        <div className="timeline-fixed" id="timeline-resources" ref={sidebarRef}
+          style={sidebarWidth != null ? { width: `${sidebarWidth}px` } : undefined}>
           <div className="axis-label">资源 <span>（Worker / Pool / 节点 / 设备组）</span></div>
           <div className="resources">
             {rows.map((row) => <ResourceLabel key={row.key} row={row} config={config} folded={folded}
@@ -633,6 +680,13 @@ export function PoolsView({ nodes, cases, timelineCases, cliTasks = [], config, 
               changeFold={(key) => setFolded((previous) => ({ ...previous, [key]: !previous[key] }))} />)}
           </div>
         </div>
+        <div className="timeline-splitter" role="separator" tabIndex={0}
+          aria-label="调整资源侧边栏宽度" aria-orientation="vertical" aria-controls="timeline-resources"
+          title="拖拽调整侧边栏宽度，双击恢复默认"
+          onPointerDown={startSidebarDrag} onPointerMove={moveSidebarDrag}
+          onPointerUp={endSidebarDrag} onPointerCancel={endSidebarDrag}
+          onLostPointerCapture={endSidebarDrag} onKeyDown={resizeSidebarWithKey}
+          onDoubleClick={() => setSidebarWidth(null)} />
         <div className="timeline-scroll" ref={timelineScrollRef} onScroll={(event) => measureViewport(event.currentTarget)}
           onPointerMove={(event) => { pointer.current = { x: event.clientX, y: event.clientY }; }}
           onPointerLeave={() => { pointer.current = null; }}>

@@ -392,3 +392,108 @@ test("running CLI task without host NPU occupancy still renders as a LEASED bar 
   await expect(detail).toContainText("192.0.2.1:22");
   await expect(detail).toContainText("sleep 180");
 });
+
+test("Pools sidebar shows resource notes uniformly across pools and supports drag-resizing without row drift", async ({ page }) => {
+  await page.setViewportSize({ width: 1600, height: 1080 });
+  await loginAsSuper(page);
+  const setNote = async (pool, host_id, group, note) => {
+    const res = await page.request.put("/api/v1/admin/cluster/note", { data: { pool, host_id, group, note } });
+    expect(res.ok()).toBe(true);
+  };
+  const observeNote = "A5-Private 209组专属回归调试环境";
+  const sharedNote = "A3共享池主线回归备注";
+  try {
+    await setNote("private_observe_blue", "192.0.2.10:10290", "0–7", observeNote);
+    await page.goto("/#/pools");
+
+    const sidebar = page.locator(".timeline-fixed");
+    const scroll = page.locator(".timeline-scroll");
+    const splitter = page.getByRole("separator", { name: "调整资源侧边栏宽度" });
+    const observeLeaf = page.locator(".tree-leaf").filter({ hasText: "192.0.2.10:10290 设备组 0–7" });
+    const standardLeaf = page.locator(".tree-leaf").filter({ hasText: "192.0.2.1:22 设备组 0–1" });
+
+    // Only rows with notes render .resource-note, positioned between group name and (8P), fully visible by default.
+    const observeNoteEl = observeLeaf.locator(".resource-note");
+    await expect(observeNoteEl).toContainText(observeNote);
+    await expect(observeNoteEl).toHaveAttribute("title", observeNote);
+    await expect(standardLeaf.locator(".resource-note")).toHaveCount(0);
+
+    const defaultMetrics = await observeLeaf.evaluate((leaf) => {
+      const name = leaf.querySelector(".resource-group-name");
+      const note = leaf.querySelector(".resource-note");
+      const size = leaf.querySelector(".resource-group-size");
+      const occ = leaf.querySelector(".resource-occupancy");
+      const nb = name.getBoundingClientRect();
+      const rb = note.getBoundingClientRect();
+      const sb = size.getBoundingClientRect();
+      const ob = occ.getBoundingClientRect();
+      return {
+        orderOk: nb.right <= rb.left + 1 && rb.right <= sb.left + 1 && sb.right <= ob.left + 1 && ob.right <= leaf.getBoundingClientRect().right + 1,
+        nameUntruncated: name.scrollWidth <= name.clientWidth + 1,
+        noteUntruncated: note.scrollWidth <= note.clientWidth + 1,
+      };
+    });
+    expect(defaultMetrics).toEqual({ orderOk: true, nameUntruncated: true, noteUntruncated: true });
+
+    const defaultSidebarWidth = (await sidebar.boundingBox()).width;
+    const defaultScrollWidth = (await scroll.boundingBox()).width;
+
+    // Drag splitter left to shrink sidebar and hide part of the note while keeping left/right rows aligned.
+    const box = await splitter.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width / 2 - 220, box.y + box.height / 2, { steps: 6 });
+    await page.mouse.up();
+
+    const shrunkSidebarWidth = (await sidebar.boundingBox()).width;
+    const shrunkScrollWidth = (await scroll.boundingBox()).width;
+    expect(shrunkSidebarWidth).toBeLessThan(defaultSidebarWidth - 150);
+    expect(shrunkScrollWidth).toBeGreaterThan(defaultScrollWidth + 150);
+
+    const shrunkState = await page.evaluate(() => {
+      const axisHeight = document.querySelector(".axis-label").getBoundingClientRect().height;
+      const resources = [...document.querySelectorAll(".resources .resource")];
+      const lanes = [...document.querySelectorAll(".lanes .lane")];
+      const maxDrift = Math.max(...resources.map((el, i) => {
+        const rb = el.getBoundingClientRect();
+        const lb = lanes[i].getBoundingClientRect();
+        return Math.max(Math.abs(rb.top - lb.top), Math.abs(rb.height - lb.height));
+      }));
+      const note = [...document.querySelectorAll(".resource-note")][0];
+      const leaf = note.closest(".tree-leaf");
+      const size = leaf.querySelector(".resource-group-size").getBoundingClientRect();
+      const occ = leaf.querySelector(".resource-occupancy").getBoundingClientRect();
+      return {
+        axisHeight,
+        maxDrift,
+        noteTruncated: note.scrollWidth > note.clientWidth,
+        statusInsideLeaf: occ.left >= size.right && occ.right <= leaf.getBoundingClientRect().right + 1,
+      };
+    });
+    expect(Math.abs(shrunkState.axisHeight - 61)).toBeLessThanOrEqual(1);
+    expect(shrunkState.maxDrift).toBeLessThanOrEqual(1);
+    expect(shrunkState.noteTruncated).toBe(true);
+    expect(shrunkState.statusInsideLeaf).toBe(true);
+
+    // Drag splitter right to widen again, then double-click to restore full default width.
+    const box2 = await splitter.boundingBox();
+    await page.mouse.move(box2.x + box2.width / 2, box2.y + box2.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(box2.x + box2.width / 2 + 120, box2.y + box2.height / 2, { steps: 5 });
+    await page.mouse.up();
+    expect((await sidebar.boundingBox()).width).toBeGreaterThan(shrunkSidebarWidth + 90);
+
+    await splitter.dblclick();
+    expect(Math.abs((await sidebar.boundingBox()).width - defaultSidebarWidth)).toBeLessThanOrEqual(2);
+    expect(await observeNoteEl.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+
+    // Adding a note to another pool renders uniformly without pool-specific branching.
+    await setNote("blue_pool", "192.0.2.1:22", "0–1", sharedNote);
+    await page.reload();
+    await expect(standardLeaf.locator(".resource-note")).toContainText(sharedNote);
+    await expect(observeLeaf.locator(".resource-note")).toContainText(observeNote);
+  } finally {
+    await setNote("private_observe_blue", "192.0.2.10:10290", "0–7", "");
+    await setNote("blue_pool", "192.0.2.1:22", "0–1", "");
+  }
+});
