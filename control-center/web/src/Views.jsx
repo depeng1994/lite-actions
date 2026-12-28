@@ -32,6 +32,9 @@ export function RunIdentity({ run }) {
 }
 
 const rowHeight = { worker: 39, pool: 39, group: 54 };
+const sidebarMinWidth = 180;
+const sidebarSplitterWidth = 8;
+const timelineMinWidth = 200;
 const baseChartWidth = 3000;
 const maxChartWidth = 12_288_000;
 const plotInset = 64;
@@ -113,10 +116,13 @@ function ResourceLabel({ row, folded, changeFold, config, selectScope, showResou
   const GroupMark = folded[key] ? CaretRight : CaretDown;
   const flag = level === "group" ? flagFor(config, node, group) : config.flags[key];
   const observeOnly = level === "pool" && config.observeOnlyPools?.[key];
+  const groupTarget = level === "group" ? targetFor(node, group) : null;
+  const note = groupTarget ? (config.notes?.[clusterNoteKey(groupTarget)] || "") : "";
   return <div className={`resource resource-${level} ${worker.toLowerCase()}`} style={{ height }}>
     {level === "group"
-      ? <button className="tree-leaf" onClick={() => showResource(targetFor(node, group))}>
+      ? <button className="tree-leaf" onClick={() => showResource(groupTarget)}>
           <span className="resource-group-name" title={label}><span className="mono">{displayNodeHost(node)}</span> 设备组 {group}</span>
+          {note && <span className="resource-note" title={note}>· {note}</span>}
           <span className="resource-group-size subtle">（{groupCardCount(node, group)}P）</span>
           {occupancy && <span className={`resource-occupancy occupancy-${occupancy}`} title={occupancyLabels[occupancy]}>
             <span className="sr-only">{occupancyLabels[occupancy]}</span>
@@ -267,18 +273,20 @@ function InlineDetailSlot({ selected, children }) {
   return <div className="inline-detail-slot" ref={panel}>{children}</div>;
 }
 
-function PaneSplitter({ name, controls, value, min, max, change }) {
+function PaneSplitter({ name, controls, value, min, max, change, orientation = "horizontal", unit = "%", step = 4, onReset, className = "pools-splitter", title }) {
   const drag = useRef(null);
+  const vertical = orientation === "vertical";
 
-  function resize(share) {
-    change(Math.min(max, Math.max(min, Math.round(share * 10) / 10)));
+  function resize(next) {
+    const rounded = unit === "px" ? Math.round(next) : Math.round(next * 10) / 10;
+    change(Math.min(max, Math.max(min, rounded)));
   }
 
   function startDrag(event) {
     if (!event.isPrimary || event.button !== 0) return;
     const handle = event.currentTarget;
-    const height = handle.parentElement.clientHeight - handle.offsetHeight;
-    drag.current = { id: event.pointerId, y: event.clientY, share: value, height };
+    const span = vertical ? 1 : handle.parentElement.clientHeight - handle.offsetHeight;
+    drag.current = { id: event.pointerId, pos: vertical ? event.clientX : event.clientY, value, span };
     event.preventDefault();
     handle.focus({preventScroll: true});
     handle.setPointerCapture(event.pointerId);
@@ -287,7 +295,8 @@ function PaneSplitter({ name, controls, value, min, max, change }) {
   function moveDrag(event) {
     const start = drag.current;
     if (start?.id === event.pointerId) {
-      resize(start.share + (start.y - event.clientY) * 100 / start.height);
+      const delta = vertical ? (event.clientX - start.pos) : (start.pos - event.clientY) * 100 / start.span;
+      resize(start.value + delta);
     }
   }
 
@@ -296,17 +305,25 @@ function PaneSplitter({ name, controls, value, min, max, change }) {
   }
 
   function resizeWithKey(event) {
-    const sizes = {ArrowUp: value + 4, ArrowDown: value - 4, Home: min, End: max};
+    if (onReset && event.key === "End") {
+      event.preventDefault();
+      onReset();
+      return;
+    }
+    const sizes = vertical
+      ? { ArrowLeft: value - step, ArrowRight: value + step, Home: min, End: max }
+      : { ArrowUp: value + step, ArrowDown: value - step, Home: min, End: max };
     if (!Object.hasOwn(sizes, event.key)) return;
     event.preventDefault();
     resize(sizes[event.key]);
   }
 
-  return <div className="pools-splitter" role="separator" tabIndex={0}
-    aria-label={name} aria-orientation="horizontal" aria-controls={controls}
-    aria-valuemin={min} aria-valuemax={max} aria-valuenow={value} aria-valuetext={`${value}%`}
+  return <div className={className} role="separator" tabIndex={0} title={title}
+    aria-label={name} aria-orientation={orientation} aria-controls={controls}
+    aria-valuemin={min} aria-valuemax={max} aria-valuenow={value} aria-valuetext={`${value}${unit}`}
     onPointerDown={startDrag} onPointerMove={moveDrag} onPointerUp={endDrag}
-    onPointerCancel={endDrag} onLostPointerCapture={endDrag} onKeyDown={resizeWithKey} />;
+    onPointerCancel={endDrag} onLostPointerCapture={endDrag} onKeyDown={resizeWithKey}
+    onDoubleClick={onReset} />;
 }
 
 function PoolsSplit({ selected, detail, queue, children }) {
@@ -372,6 +389,9 @@ export function PoolsView({ nodes, cases, timelineCases, cliTasks = [], config, 
   const [viewport, setViewport] = useState({ left: 0, width: 0 });
   const [measured, setMeasured] = useState(null);
   const [measuring, setMeasuring] = useState(null);
+  const [sidebarWidth, setSidebarWidth] = useState(null);
+  const [sidebarBounds, setSidebarBounds] = useState({ width: sidebarMinWidth, max: sidebarMinWidth });
+  const sidebarRef = useRef(null);
   const timelineScrollRef = useRef(null);
   const gesture = useRef(null);
   const suppressClick = useRef(false);
@@ -446,8 +466,21 @@ export function PoolsView({ nodes, cases, timelineCases, cliTasks = [], config, 
   };
   useLayoutEffect(() => {
     const scroll = timelineScrollRef.current;
-    const observer = new ResizeObserver(() => measureViewport(scroll));
+    const sidebar = sidebarRef.current;
+    const measureSidebar = () => {
+      const board = sidebar?.parentElement;
+      if (!sidebar || !board) return;
+      const width = Math.round(sidebar.getBoundingClientRect().width);
+      const max = Math.max(sidebarMinWidth, Math.round(board.clientWidth - sidebarSplitterWidth - timelineMinWidth));
+      setSidebarBounds((prev) => (prev.width === width && prev.max === max ? prev : { width, max }));
+    };
+    measureSidebar();
+    const observer = new ResizeObserver(() => {
+      measureViewport(scroll);
+      measureSidebar();
+    });
     observer.observe(scroll);
+    if (sidebar) observer.observe(sidebar);
     return () => observer.disconnect();
   }, []);
   useLayoutEffect(() => {
@@ -625,7 +658,8 @@ export function PoolsView({ nodes, cases, timelineCases, cliTasks = [], config, 
       </div>
       <PoolsSplit selected={selected} detail={detail} queue={queuePanel}>
       <div className="timeline-board" aria-label="Blue 与 Yellow 资源时间轴">
-        <div className="timeline-fixed">
+        <div className="timeline-fixed" id="timeline-resources" ref={sidebarRef}
+          style={sidebarWidth != null ? { width: `${sidebarWidth}px` } : undefined}>
           <div className="axis-label">资源 <span>（Worker / Pool / 节点 / 设备组）</span></div>
           <div className="resources">
             {rows.map((row) => <ResourceLabel key={row.key} row={row} config={config} folded={folded}
@@ -633,6 +667,11 @@ export function PoolsView({ nodes, cases, timelineCases, cliTasks = [], config, 
               changeFold={(key) => setFolded((previous) => ({ ...previous, [key]: !previous[key] }))} />)}
           </div>
         </div>
+        <PaneSplitter className="timeline-splitter" orientation="vertical" unit="px" step={24}
+          name="调整资源侧边栏宽度" controls="timeline-resources" title="拖拽调整侧边栏宽度，双击恢复默认"
+          value={Math.min(sidebarBounds.max, sidebarWidth ?? sidebarBounds.width)}
+          min={sidebarMinWidth} max={sidebarBounds.max}
+          change={setSidebarWidth} onReset={() => setSidebarWidth(null)} />
         <div className="timeline-scroll" ref={timelineScrollRef} onScroll={(event) => measureViewport(event.currentTarget)}
           onPointerMove={(event) => { pointer.current = { x: event.clientX, y: event.clientY }; }}
           onPointerLeave={() => { pointer.current = null; }}>
