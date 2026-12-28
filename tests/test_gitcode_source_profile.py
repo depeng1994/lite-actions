@@ -550,6 +550,65 @@ class SourceProfileTests(unittest.TestCase):
             with tarfile.open(archive, "r:gz") as content:
                 self.assertEqual(content.extractfile("marker").read(), b"fork commit")
 
+    def test_gitcode_fetch_uses_configured_ssh_key(self):
+        source, sha = self._local_commit("ssh-source")
+        home = self.root / "ssh-home"
+        home.mkdir()
+        for remote, repo in [
+            ("https://gitcode.com/cann/torchtitan-npu.git", self.root / "missing"),
+            ("git@gitcode.com:cann/torchtitan-npu.git", source),
+        ]:
+            subprocess.run(
+                [
+                    "git",
+                    "config",
+                    "--file",
+                    str(home / ".gitconfig"),
+                    f"url.file://{repo}.insteadOf",
+                    remote,
+                ],
+                check=True,
+            )
+        key = self.root / "id_ed25519_gitcode"
+        key.write_text("fixture key", encoding="utf-8")
+        work = self.root / "ssh-work"
+        work.mkdir()
+        env = {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_CONFIG_COUNT": "0",
+            "LITE_ACTIONS_GITCODE_SSH_KEY": str(key),
+        }
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch("ci_core.ssh_runner.ROOT", self.root),
+            patch("ci_core.ssh_runner.subprocess.run", wraps=subprocess.run) as run,
+        ):
+            archive = model_archive(
+                sha,
+                work,
+                source_repo=self.client.repo,
+                provider="gitcode",
+            )
+        with tarfile.open(archive, "r:gz") as content:
+            self.assertEqual(content.extractfile("marker").read(), b"ssh-source")
+        fetches = [
+            call
+            for call in run.call_args_list
+            if call.args
+            and call.args[0][:3] == ["git", "-C", str(work / "repo")]
+            and "fetch" in call.args[0]
+        ]
+        self.assertEqual(len(fetches), 1)
+        self.assertEqual(
+            fetches[0].args[0][-2], "git@gitcode.com:cann/torchtitan-npu.git"
+        )
+        command = fetches[0].kwargs["env"]["GIT_SSH_COMMAND"]
+        self.assertIn(str(key), command)
+        self.assertIn("-o IdentitiesOnly=yes", command)
+
     def test_gitcode_fetch_sets_non_git_user_agent(self):
         source = self.root / "user-agent-source"
         source.mkdir()
