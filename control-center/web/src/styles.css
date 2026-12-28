@@ -157,7 +157,7 @@ code, .mono { font-family: var(--mono); font-size: .94em; letter-spacing: -.25px
 .timeline-shortcuts kbd { display: inline-grid; place-items: center; width: 21px; height: 20px; border: 1px solid var(--line-strong); border-radius: 3px; font: 12px var(--mono); }
 .timeline-board { display: flex; min-width: 0; margin: 0 5px; border: 1px solid var(--line); border-radius: 2px; overflow: clip; background: var(--plot); }
 .timeline-fixed { flex: 0 0 auto; min-width: 180px; max-width: max(180px, min(65%, calc(100% - 208px))); overflow: hidden; background: var(--plot); }
-.timeline-fixed[style] { max-width: max(180px, calc(100% - 208px)); }
+.timeline-fixed[style*="width"] { max-width: max(180px, calc(100% - 208px)); }
 .timeline-splitter { flex: 0 0 8px; display: flex; justify-content: center; align-items: flex-start; border-inline: 1px solid var(--line); background: var(--plot); box-shadow: 5px 0 9px -9px var(--text); cursor: col-resize; }
 .timeline-splitter::before { position: sticky; top: calc(50% - 18px); width: 3px; height: 36px; }
 .timeline-splitter:focus-visible { outline-offset: -2px; }
