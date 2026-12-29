@@ -121,9 +121,16 @@ class NodeOccupancyTests(unittest.TestCase):
             if on_probe is not None:
                 on_probe(host, command)
             if command.startswith("python3 -c "):
-                return signal_result or SimpleNamespace(
-                    returncode=0, stdout="SIGNALED\n"
-                )
+                if signal_result is not None:
+                    return signal_result
+                parts = shlex.split(command)
+                if len(parts) > 3 and parts[3].startswith("["):
+                    pids = json.loads(parts[3])
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps({str(p): "SIGNALED" for p in pids}) + "\n",
+                    )
+                return SimpleNamespace(returncode=0, stdout="SIGNALED\n")
             if host == "worker-wait:22/fixture":
                 return SimpleNamespace(returncode=0, stdout=next(wait))
             if host in ("worker-preempt:22", "worker-preempt:22/fixture"):

@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import json
 import logging
+import math
 import os
 import pwd
 import select
@@ -45,7 +46,7 @@ from ci_core.plan import verify_definition
 from ci_core.registry import approve_case_environment
 from ci_core.reporting import case_passed, post, progress, report
 from ci_core.resources import ResourceBusy
-from ci_core.scheduler import busy_resources_for_pool, candidates
+from ci_core.scheduler import busy_resources_for_pool, candidates, resource_keys
 from ci_core.ssh_runner import (
     OffCardImageResolver,
     StageDiskLow,
@@ -121,6 +122,7 @@ subrun = dict(req["subrun"])
 subrun["_ci_pipeline_folder"] = pathlib.Path(subrun["_ci_pipeline_folder"])
 subrun["_ci_cancel_event"] = cancel
 subrun["_ci_lease"] = _LeaseProxy(req["lease_id"], req["lease_state"], req["remote_nodes"])
+subrun["_ci_phase_callback"] = lambda phase: rpc("phase", phase=phase)
 try:
     res = execute(req["case"], subrun, root=pathlib.Path(req["root"]))
     rpc(
@@ -317,6 +319,7 @@ class TestBrokerServer:
         execution_code_dir: Path | None = None,
         quarantine_enabled: bool = False,
         runs_provider=None,
+        idle_busy_provider=None,
         publish_retry_timeout: float = 120.0,
         publish_retry_interval: float = 2.5,
     ):
@@ -357,6 +360,7 @@ class TestBrokerServer:
         )
         self.quarantine_enabled = quarantine_enabled
         self.runs_provider = runs_provider
+        self.idle_busy_provider = idle_busy_provider
         self.publish_retry_timeout = float(publish_retry_timeout)
         self.publish_retry_interval = float(publish_retry_interval)
         self._cancel_events: dict[str, threading.Event] = {}
@@ -365,6 +369,7 @@ class TestBrokerServer:
         self._pinned_uid: int | None = None
         self._active_allocations: dict[str, list[dict]] = {}
         self._terminal_allocations: dict[str, list[dict]] = {}
+        self._external_busy_until: dict[frozenset[tuple[str, int]], float] = {}
         self._last_snapshot: dict | None = None
         self._alloc_lock = threading.RLock()
         self._plan_cache: dict[str, dict] = {}
@@ -547,6 +552,25 @@ class TestBrokerServer:
 
         class Handler(socketserver.StreamRequestHandler):
             def handle(self_handler):
+                def emit_phase(
+                    phase: str, allocation: list[dict] | None = None
+                ) -> None:
+                    frame: dict = {"event": "phase", "phase": phase}
+                    if allocation is not None:
+                        frame["allocation"] = _copy_allocation(allocation)
+                    try:
+                        self_handler.wfile.write(
+                            (
+                                json.dumps(
+                                    frame, ensure_ascii=False, separators=(",", ":")
+                                )
+                                + "\n"
+                            ).encode("utf-8")
+                        )
+                        self_handler.wfile.flush()
+                    except OSError:
+                        pass
+
                 try:
                     broker._verify_peer(self_handler.request)
                     raw = self_handler.rfile.readline(MAX_FRAME_BYTES + 1)
@@ -557,7 +581,7 @@ class TestBrokerServer:
                         }
                     else:
                         req = json.loads(raw.decode("utf-8"))
-                        resp = broker.dispatch(req)
+                        resp = broker.dispatch(req, on_phase=emit_phase)
                 except LeaseConfinementViolation as exc:
                     resp = {
                         "ok": False,
@@ -610,7 +634,7 @@ class TestBrokerServer:
             self._thread = None
         self.socket_path.unlink(missing_ok=True)
 
-    def dispatch(self, req: dict) -> dict:
+    def dispatch(self, req: dict, *, on_phase=None) -> dict:
         if not isinstance(req, dict):
             raise LeaseConfinementViolation("LEASE_CONFINEMENT_VIOLATION")
         op = req.get("op")
@@ -675,7 +699,10 @@ class TestBrokerServer:
                     ev.set()
             return {"ok": True, "result": {"cancelled": bool(ev)}}
         if op == "REQUEST_RUN":
-            return {"ok": True, "result": self._handle_request_run(payload)}
+            return {
+                "ok": True,
+                "result": self._handle_request_run(payload, on_phase=on_phase),
+            }
         if op == "REPORT_CONTROL_EVENTS":
             events = payload.get("events") or []
             snapshot = self._merge_active_allocations(payload.get("snapshot"))
@@ -1016,11 +1043,22 @@ class TestBrokerServer:
         )
 
     def _run_execution(
-        self, leased_case: dict, subrun: dict, *, lease, cancel: threading.Event
+        self,
+        leased_case: dict,
+        subrun: dict,
+        *,
+        lease,
+        cancel: threading.Event,
+        on_phase=None,
     ) -> Execution:
         code_dir = self.execution_code_dir
         if code_dir is None or not (code_dir / "ci_core/executor.py").is_file():
-            return execute(leased_case, subrun, root=self.main_root)
+            exec_subrun = (
+                {**subrun, "_ci_phase_callback": on_phase}
+                if on_phase is not None
+                else subrun
+            )
+            return execute(leased_case, exec_subrun, root=self.main_root)
 
         log_dir = Path(subrun["_ci_pipeline_folder"]).resolve()
         default_log = log_dir / "pipeline.log"
@@ -1029,7 +1067,7 @@ class TestBrokerServer:
             "subrun": {
                 k: (str(v) if isinstance(v, Path) else v)
                 for k, v in subrun.items()
-                if k not in {"_ci_cancel_event", "_ci_lease"}
+                if k not in {"_ci_cancel_event", "_ci_lease", "_ci_phase_callback"}
             },
             "root": str(code_dir),
             "lease_id": lease.lease_id,
@@ -1117,6 +1155,10 @@ class TestBrokerServer:
                                     )
                             elif op == "mark_active":
                                 lease.mark_active()
+                            elif op == "phase":
+                                phase = msg.get("phase")
+                                if on_phase is not None and isinstance(phase, str):
+                                    on_phase(phase)
                             elif op == "set_revoked":
                                 lease.set_remote_revoked_hosts(msg.get("hosts") or ())
                             elif op in {"result", "error"}:
@@ -1203,7 +1245,25 @@ class TestBrokerServer:
         ]
         return Execution(rc, tail, default_log, revoked_ok)
 
-    def _handle_request_run(self, payload: dict) -> dict:
+    def _mark_external_busy(self, allocation: list[dict], until: float) -> None:
+        alloc_keys = resource_keys(allocation)
+        if not alloc_keys:
+            return
+        with self._alloc_lock:
+            prev = self._external_busy_until.get(alloc_keys, 0.0)
+            if until > prev:
+                self._external_busy_until[alloc_keys] = until
+
+    def _active_external_busy(
+        self, now: float
+    ) -> dict[frozenset[tuple[str, int]], float]:
+        with self._alloc_lock:
+            expired = [k for k, u in self._external_busy_until.items() if u <= now]
+            for k in expired:
+                self._external_busy_until.pop(k, None)
+            return dict(self._external_busy_until)
+
+    def _handle_request_run(self, payload: dict, *, on_phase=None) -> dict:
         if any(k in payload for k in FORBIDDEN_OVERRIDE_KEYS):
             raise LeaseConfinementViolation("LEASE_CONFINEMENT_VIOLATION")
         key = payload.get("key")
@@ -1223,6 +1283,7 @@ class TestBrokerServer:
         ):
             raise LeaseConfinementViolation("LEASE_CONFINEMENT_VIOLATION")
 
+        stream_phases = on_phase is not None and bool(payload.get("stream_phases"))
         cancel = threading.Event()
         with self._cancel_lock:
             self._cancel_events[key] = cancel
@@ -1237,6 +1298,9 @@ class TestBrokerServer:
                     or item.get("resources") != {"nodes": 0, "devices_per_node": 0}
                 ):
                     raise ValueError("INVALID_WORKER_PROBE_ITEM")
+                if stream_phases:
+                    on_phase("LAUNCHING", [])
+                    on_phase("RUNNING", [])
                 proc = self._run_worker_probe()
                 expected = self.workers[self.zone].get("expected_hostname")
                 if (
@@ -1313,6 +1377,7 @@ class TestBrokerServer:
                 case = {**case, "resolved_image_ref": resolved["image_ref"]}
 
             last_busy = "RESOURCE_BUSY"
+            skipped_cooled_until: list[float] = []
             pool_cfg = self.pools[case["pool"]]
 
             def broker_busy():
@@ -1326,16 +1391,41 @@ class TestBrokerServer:
                 )
 
             def iter_candidates():
+                now = time.time()
+                cooled = self._active_external_busy(now)
+                idle_busy = (
+                    set(self.idle_busy_provider(case["pool"], now) or ())
+                    if self.idle_busy_provider is not None
+                    else set()
+                )
                 attempt_busy = broker_busy()
+                seen_allocs: set[frozenset[tuple[str, int]]] = set()
                 for _ in range(4):
                     options = candidates(
                         case, self.pools, exclude_resources=attempt_busy, limit=32
                     )
                     if not options:
                         return
-                    yield from options
+                    if idle_busy and len(options) > 1:
+                        options.sort(
+                            key=lambda alloc: any(
+                                r in idle_busy for r in resource_keys(alloc)
+                            )
+                        )
+                    yielded = False
+                    for alloc in options:
+                        alloc_keys = resource_keys(alloc)
+                        if alloc_keys in seen_allocs:
+                            continue
+                        seen_allocs.add(alloc_keys)
+                        cool_until = cooled.get(alloc_keys)
+                        if cool_until is not None and cool_until > time.time():
+                            skipped_cooled_until.append(cool_until)
+                            continue
+                        yielded = True
+                        yield alloc
                     refreshed = broker_busy()
-                    if refreshed.issubset(attempt_busy):
+                    if refreshed.issubset(attempt_busy) or not yielded:
                         return
                     attempt_busy |= refreshed
 
@@ -1383,6 +1473,11 @@ class TestBrokerServer:
                 clean_alloc = _copy_allocation(leased_case["allocation"])
                 terminal_allocation: list[dict] | None = None
                 self._set_active_allocation(key, clean_alloc)
+
+                def _forward_phase(phase: str) -> None:
+                    if stream_phases and phase in {"LAUNCHING", "RUNNING"}:
+                        on_phase(phase, clean_alloc)
+
                 try:
                     is_self_repo = run.get("_ci_repo", REPO) == SELF_REPO
                     incremental_ids = [
@@ -1424,7 +1519,11 @@ class TestBrokerServer:
                                 subrun["_ci_stage_archive"] = str(baseline_archive)
                                 subrun["_ci_defer_lease_revoke"] = defer_revoke
                                 execution = self._run_execution(
-                                    leased_case, subrun, lease=lease, cancel=cancel
+                                    leased_case,
+                                    subrun,
+                                    lease=lease,
+                                    cancel=cancel,
+                                    on_phase=_forward_phase,
                                 )
                                 launched = True
                                 valid = case_passed(execution.log, item["test_id"])
@@ -1470,7 +1569,11 @@ class TestBrokerServer:
                                     )
                     else:
                         execution = self._run_execution(
-                            leased_case, subrun, lease=lease, cancel=cancel
+                            leased_case,
+                            subrun,
+                            lease=lease,
+                            cancel=cancel,
+                            on_phase=_forward_phase,
                         )
                         launched = True
                         valid = case_passed(execution.log, item["test_id"])
@@ -1522,6 +1625,7 @@ class TestBrokerServer:
                         )
                         terminal_allocation = clean_alloc
                         return res
+                    self._mark_external_busy(allocation, time.time() + 60)
                     last_busy = (
                         "STAGE_DISK_LOW"
                         if isinstance(exc, StageDiskLow)
@@ -1544,10 +1648,17 @@ class TestBrokerServer:
                     else:
                         self._set_active_allocation(key, None)
                     lease.close()
+            if skipped_cooled_until and last_busy == "RESOURCE_BUSY":
+                last_busy = "EXTERNAL_OCCUPANCY"
+                retry_after = max(
+                    5, int(math.ceil(min(skipped_cooled_until) - time.time()))
+                )
+            else:
+                retry_after = 60 if last_busy == "EXTERNAL_OCCUPANCY" else 15
             return {
                 "retry_busy": True,
                 "reason": last_busy,
-                "retry_after": 60 if last_busy == "EXTERNAL_OCCUPANCY" else 15,
+                "retry_after": retry_after,
                 "allocation": [],
             }
         finally:
@@ -1570,7 +1681,12 @@ class BrokerClient:
         return self
 
     def _call(
-        self, op: str, payload: dict | None = None, *, timeout: float = 30.0
+        self,
+        op: str,
+        payload: dict | None = None,
+        *,
+        timeout: float = 30.0,
+        on_event=None,
     ) -> dict:
         body = {"op": op, "payload": payload or {}}
         if self.worker_id:
@@ -1580,20 +1696,30 @@ class BrokerClient:
         ).encode("utf-8")
         if len(encoded) > MAX_FRAME_BYTES:
             raise LeaseConfinementViolation("REQUEST_TOO_LARGE")
+        resp = None
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
             conn.settimeout(timeout)
             conn.connect(str(self.socket_path))
             conn.sendall(encoded)
-            chunks = []
-            while True:
+            buf = b""
+            while resp is None:
                 chunk = conn.recv(65536)
                 if not chunk:
                     break
-                chunks.append(chunk)
-                if b"\n" in chunk:
+                buf += chunk
+                while b"\n" in buf:
+                    raw_line, buf = buf.split(b"\n", 1)
+                    if not raw_line:
+                        continue
+                    frame = json.loads(raw_line.decode("utf-8"))
+                    if "event" in frame and "ok" not in frame:
+                        if on_event is not None:
+                            on_event(frame)
+                        continue
+                    resp = frame
                     break
-        line = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8")
-        resp = json.loads(line)
+        if resp is None:
+            raise RuntimeError("BROKER_EOF")
         if not resp.get("ok"):
             err = str(resp.get("error") or "BROKER_ERROR")
             if resp.get("error_type") == "Deferred":
@@ -1679,10 +1805,8 @@ class BrokerClient:
         use_instance_id: bool = False,
         cancel_event: threading.Event | None = None,
         on_phase=None,
+        on_allocation=None,
     ) -> dict:
-        if on_phase is not None:
-            on_phase("LAUNCHING")
-            on_phase("RUNNING")
         stop_watch = threading.Event()
 
         def watch_cancel():
@@ -1695,6 +1819,15 @@ class BrokerClient:
                     except Exception:
                         pass
 
+        def handle_event(frame: dict) -> None:
+            if frame.get("event") != "phase":
+                return
+            if on_allocation is not None and "allocation" in frame:
+                on_allocation(frame["allocation"])
+            phase = frame.get("phase")
+            if on_phase is not None and isinstance(phase, str):
+                on_phase(phase)
+
         watcher = threading.Thread(target=watch_cancel, daemon=True)
         watcher.start()
         try:
@@ -1706,6 +1839,7 @@ class BrokerClient:
                 "digest": digest,
                 "defaults": defaults,
                 "use_instance_id": use_instance_id,
+                "stream_phases": True,
             }
             if plan_image is not None:
                 req_payload["plan_image"] = plan_image
@@ -1713,6 +1847,7 @@ class BrokerClient:
                 "REQUEST_RUN",
                 req_payload,
                 timeout=timeout,
+                on_event=handle_event,
             )
         finally:
             stop_watch.set()

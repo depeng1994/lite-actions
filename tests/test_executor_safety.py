@@ -641,8 +641,10 @@ class TestTransientSshRetry(unittest.TestCase):
                 return subprocess.CompletedProcess(["ssh"], 0, stdout="", stderr="")
 
             def fake_ssh(host, cmd, timeout=90, check=True):
-                if cmd.startswith("test -f "):
-                    raise RuntimeError("cache miss")
+                if ".archive-cache" in cmd and "exit 42" in cmd:
+                    return subprocess.CompletedProcess(
+                        ["ssh"], 42, stdout="", stderr=""
+                    )
                 self.assertTrue(
                     "mkdir -p" in cmd
                     or expected_sha256 in cmd

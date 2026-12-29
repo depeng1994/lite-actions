@@ -163,7 +163,8 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
                 nonlocal stage_injected
                 dest = real_stage(node, base, archive, sha, test_case)
                 if node["host_id"] == hosts[1] and not stage_injected:
-                    self.assertEqual(kills, [(hosts[0], 123456)])
+                    # Reclaim must not run before source staging completes.
+                    self.assertEqual(kills, [])
                     busy[hosts[1]] = 234567
                     stage_injected = True
                 return dest
@@ -252,21 +253,27 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
                         list((root / "leases/active-leases").glob("*.json"))
                     )
 
+                # 1) Persistent occupancy during post-stage reclaim exhausts the
+                # bounded reclaim loop: must abort before rank launch, release
+                # lease cleanly, and requeue without false FAIL.
+                persistent = True
                 assert_requeued(pump())
                 cancel_owned.assert_not_called()
                 self.assertEqual(len(dispatcher_calls), 1)
+                self.assertEqual(kills.count((hosts[0], 123456)), 4)
+                self.assertEqual(kills.count((hosts[1], 234567)), 4)
                 staged = list(remote_root.glob("*/node*/repo"))
                 self.assertEqual(len(staged), 2)
                 (staged[0] / "leftover.py").touch()
-                # Persistent occupancy on the next lease exhausts the bounded
-                # reclaim loop. It must also requeue, not emit a false FAIL.
-                persistent = True
-                router.state.update(key, unavailable=[])
-                router._external_busy_until.clear()
-                assert_requeued(pump())
-                self.assertEqual(len(dispatcher_calls), 1)
-                self.assertEqual(kills.count((hosts[1], 234567)), 4)
+
+                # 2) Once occupancy is reclaimable (even if newly injected during
+                # stage()), post-stage reclaim clears both nodes in-place without
+                # a wasted requeue, wipes leftover.py, and reports PASS.
                 persistent = False
+                stage_injected = False
+                kills.clear()
+                busy[hosts[0]] = 123456
+                busy.pop(hosts[1], None)
                 router.state.update(key, unavailable=[])
                 router._external_busy_until.clear()
                 record = pump()
@@ -1968,6 +1975,61 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
                     self.assertEqual(poll_mock.call_count, 3)
                 finally:
                     router.close()
+
+    def test_st_ssh_multiplex_fallback_and_single_ssh_stage_cache_hit(self):
+        from ci_core import transport
+
+        with patch.dict(os.environ, {"LITE_ACTIONS_SSH_CONTROL_PERSIST": "120"}):
+            mux_cmd = transport.command("node-a", "echo ok")
+            self.assertIn("ControlMaster=auto", mux_cmd)
+            self.assertIn("ControlPersist=120", mux_cmd)
+            cp = next(arg for arg in mux_cmd if arg.startswith("ControlPath="))
+            self.assertTrue(cp.endswith("/%C"))
+            self.assertLess(len(cp.split("=", 1)[1]) + 40, 104)
+
+            with transport.no_multiplex():
+                direct_cmd = transport.command("node-a", "echo ok")
+            self.assertIn("ControlMaster=no", direct_cmd)
+            self.assertIn("ControlPath=none", direct_cmd)
+
+            seen_cmds = []
+
+            def fake_subproc(cmd, **kwargs):
+                seen_cmds.append(cmd)
+                if len(seen_cmds) == 1:
+                    return subprocess.CompletedProcess(cmd, 255, stdout="", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+            with patch("ci_core.transport.subprocess.run", side_effect=fake_subproc):
+                res = transport.run("node-a", "echo ok")
+            self.assertEqual(res.returncode, 0)
+            self.assertEqual(len(seen_cmds), 2)
+            self.assertIn("ControlMaster=auto", seen_cmds[0])
+            self.assertIn("ControlMaster=no", seen_cmds[1])
+
+        with patch.dict(os.environ, {"LITE_ACTIONS_SSH_CONTROL_PERSIST": "0"}):
+            disabled_cmd = transport.command("node-a", "echo ok")
+            self.assertIn("ControlMaster=no", disabled_cmd)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "src.tar.gz"
+            archive.write_bytes(b"cached-payload")
+            ssh_calls = []
+
+            def fake_ssh(host, cmd, timeout=90, check=True):
+                ssh_calls.append(cmd)
+                return subprocess.CompletedProcess(["ssh"], 0, stdout="", stderr="")
+
+            with patch("ci_core.ssh_runner.ssh", side_effect=fake_ssh):
+                dest = ssh_runner.stage(
+                    {"host_id": "h1", "ssh": "h1", "position": 0},
+                    str(root / "base"),
+                    archive,
+                    "a" * 40,
+                )
+            self.assertEqual(dest, str(root / "base/node0"))
+            self.assertEqual(len(ssh_calls), 1)
 
 
 if __name__ == "__main__":

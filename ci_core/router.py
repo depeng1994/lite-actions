@@ -378,6 +378,7 @@ class Router:
                 gitcode_repos=gitcode_repos,
                 control_provider=lambda: self.control,
                 quarantine_enabled=self.quarantine_enabled,
+                idle_busy_provider=self._idle_probe_busy_resources,
             )
             self._supervisor_active = True
             if deployment_config is not None:
@@ -2262,6 +2263,10 @@ class Router:
                     else:
                         self.transition(key, phase)
 
+                def broker_allocation(allocation):
+                    if allocation is not None:
+                        self.state.update(key, allocation=allocation)
+
                 outcome = self.broker.request_run(
                     key=key,
                     run=run,
@@ -2274,6 +2279,7 @@ class Router:
                     ),
                     cancel_event=cancel,
                     on_phase=broker_phase,
+                    on_allocation=broker_allocation,
                 )
                 if outcome.get("retry_busy"):
                     return {
@@ -2831,6 +2837,8 @@ class Router:
                         lease, case = claim
                         case["pools_snapshot"] = {pool: deepcopy(pool_cfg)}
                     else:
+                        if case["_temporarily_unavailable"]:
+                            continue
                         case["allocation"] = []
                         case["pools_snapshot"] = {pool: deepcopy(pool_cfg)}
                 updated_rec = self.state.update(

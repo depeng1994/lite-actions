@@ -187,6 +187,8 @@ def broadcast_job(
             delivered = False
             for attempt in range(retries):
                 try:
+                    from ci_core.transport import multiplex_options
+
                     finished = executor(
                         [
                             "ssh",
@@ -196,6 +198,7 @@ def broadcast_job(
                             "ConnectTimeout=25",
                             "-o",
                             "ServerAliveInterval=20",
+                            *multiplex_options(multiplex=attempt == 0),
                             target,
                             "wall -n",
                         ],
