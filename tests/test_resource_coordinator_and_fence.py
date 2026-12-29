@@ -507,6 +507,14 @@ class TestBrokerAndWorkerSandboxTests(unittest.TestCase):
         execution_code_dir=None,
     ):
         pools = _make_pools()
+        for index, node in enumerate(pools["a3_shared_pool"]["nodes"]):
+            node["environments"] = {
+                "torchtitan_ci_a3_r2": {
+                    "container_id": str(index + 1) * 64,
+                    "image_id": "sha256:" + "b" * 64,
+                    "image_ref": "fixture:a3",
+                }
+            }
         workers = _make_workers()
         sock = tmp / "broker" / "broker.sock"
         state_dir = tmp / "test-state"
@@ -672,6 +680,8 @@ class TestBrokerAndWorkerSandboxTests(unittest.TestCase):
             root = Path(tmp)
             seen_archive_entries = []
             broker, sock, main_root = self._make_broker(root)
+            # The first verified 8P node has no binding for this smoke container.
+            broker.pools["a3_shared_pool"]["nodes"][0]["environments"] = {}
 
             def fake_execute(case, subrun, *, root=None):
                 arch = Path(subrun["_ci_stage_archive"])
@@ -723,6 +733,7 @@ class TestBrokerAndWorkerSandboxTests(unittest.TestCase):
                         defaults={},
                     )
                 self.assertEqual(res["status"], "FAIL")
+                self.assertEqual(res["allocation"][0]["host_id"], "192.0.2.11:22")
                 self.assertTrue(res["published_by_broker"])
                 self.assertEqual(len(seen_archive_entries), 1)
                 self.assertIn("PROTECTED_BASELINE_MARKER", seen_archive_entries[0])
