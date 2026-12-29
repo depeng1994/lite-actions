@@ -145,6 +145,15 @@ def format_task_list(tasks: Sequence[Dict[str, Any]], *, mine: bool = False) -> 
     return format_plain_table(headers, rows)
 
 
+def _fmt_timeout(task: Dict[str, Any]) -> Any:
+    admin = task.get("admin_timeout_minute")
+    if type(admin) is int and admin > 0:
+        by = task.get("admin_timeout_by")
+        suffix = f"管理员锁定，by {by}" if by else "管理员锁定"
+        return f"{admin}（{suffix}）"
+    return task.get("timeout_minute")
+
+
 def format_task_show(task: Dict[str, Any]) -> str:
     keys = (
         ("TASK_ID", task.get("task_id")),
@@ -154,7 +163,7 @@ def format_task_show(task: Dict[str, Any]) -> str:
         ("POOL", task.get("pool")),
         ("STATE", task.get("status")),
         ("SHAPE", _fmt_shape(task)),
-        ("TIMEOUT_MIN", task.get("timeout_minute")),
+        ("TIMEOUT_MIN", _fmt_timeout(task)),
         ("QUEUE_POS", task.get("queue_pos") or "-"),
         ("IMAGE", task.get("image_ref")),
         ("IMAGE_DIGEST", task.get("image_digest")),

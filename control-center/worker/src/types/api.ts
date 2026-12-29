@@ -172,7 +172,6 @@ export interface ModelRepo {
   repo: string;
   cancel_supported: boolean;
   repo_scope?: "组织仓" | "个人仓";
-  visibility?: "public" | "authenticated";
 }
 export interface ModelTab {
   slug: string;
@@ -338,6 +337,20 @@ export type CliTaskStatus =
   | "timed_out"
   | "cancelled";
 
+export interface CliTimeoutChange {
+  change_id: number;
+  task_id: string;
+  actor_username: string;
+  actor_role: Role;
+  task_status: CliTaskStatus;
+  from_admin_minute: number | null;
+  to_admin_minute: number | null;
+  from_effective_minute: number;
+  to_effective_minute: number;
+  elapsed_sec: number | null;
+  created_at: number;
+}
+
 export interface CliTaskView {
   task_id: string;
   version_id: string;
@@ -349,6 +362,13 @@ export interface CliTaskView {
   nnodes: number;
   ngpus_per_node: number;
   timeout_minute: number;
+  requested_timeout_minute?: number | null;
+  pool_timeout_limit_minute?: number | null;
+  admin_timeout_minute?: number | null;
+  admin_timeout_by?: string | null;
+  admin_timeout_at?: number | null;
+  timeout_change_count?: number;
+  timeout_changes?: CliTimeoutChange[];
   image_ref: string;
   image_digest: string;
   gitea_repo: string;

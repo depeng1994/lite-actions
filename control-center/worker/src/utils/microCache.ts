@@ -11,4 +11,7 @@ export class PublicCache {
     if (this.entries.size >= 32) this.entries.delete(this.entries.keys().next().value!);
     this.entries.set(key, {expires: Date.now() + 5000, json});
   }
+  clear() {
+    this.entries.clear();
+  }
 }

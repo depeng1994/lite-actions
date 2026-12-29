@@ -464,11 +464,9 @@ export function CopyCode({ value, className = "", title }) {
   </span>;
 }
 
-export function CliCommandsPreview({ task, className = "", showNote = false }) {
+export function CliCommandsPreview({ task, className = "" }) {
   const entries = Object.entries(task?.commands || {});
-  if (!entries.length) {
-    return showNote ? <p className="subtle cli-commands-note">执行命令与环境变量仅管理员登录后可见。</p> : null;
-  }
+  if (!entries.length) return null;
   return <div className={`cli-commands-preview ${className}`.trim()} aria-label="执行命令">
     <div className="subtle">执行命令（环境变量 {cliEnvCount(task.env)} 项）</div>
     {entries.map(([rank, cmd]) => <pre key={rank} className="cli-command-line"><code>rank {rank}: {cmd}</code></pre>)}
@@ -840,6 +838,90 @@ export function QrunPolicyDialog({ target, currentPolicy, close, save }) {
         {error && <p role="alert" className="form-error span-two">{error}</p>}
       </div>
       <DialogActions close={close}><button className="button primary" type="submit">保存策略</button></DialogActions>
+    </form>
+  </Dialog>;
+}
+
+const TIMEOUT_PRESETS = [30, 60, 120, 240, 480, 1440];
+
+export function CliTimeoutDialog({ task, close, save }) {
+  const initialMin = task.admin_timeout_minute ?? task.timeout_minute ?? 30;
+  const [rawMinutes, setRawMinutes] = useState(String(initialMin));
+  const [error, setError] = useState("");
+  const inFlight = task.status === "staging" || task.status === "running" || task.status === "cancelling";
+  const elapsedMin = inFlight && task.started_at != null
+    ? Math.max(0, Math.floor((Date.now() - task.started_at * 1000) / 60000))
+    : null;
+  const parsed = /^\d+$/.test(rawMinutes.trim()) ? Number(rawMinutes.trim()) : null;
+  const willExpireImmediately = inFlight && elapsedMin != null && parsed != null && parsed >= 1 && parsed <= elapsedMin;
+  const requestedMin = task.requested_timeout_minute ?? task.timeout_minute;
+
+  return <Dialog
+    title="设置任务最终超时"
+    subtitle={`${task.task_id} · ${task.task_name || ""}`.trim()}
+    close={close}
+  >
+    <form onSubmit={(event) => {
+      event.preventDefault();
+      const text = rawMinutes.trim();
+      if (!/^\d+$/.test(text)) return setError("最终超时必须为 1–1440 的整数（分钟）。");
+      const value = Number(text);
+      if (!Number.isInteger(value) || value < 1 || value > 1440) {
+        return setError("最终超时必须在 1–1440 分钟之间。");
+      }
+      save(value);
+    }}>
+      <div className="form-fields">
+        <Details entries={[
+          ["任务状态", <Status key="st" value={cliStatusLabel(task.status)} />],
+          ["用户提交", <span key="req" className="mono">{requestedMin != null ? `${requestedMin} 分钟` : "—"}</span>],
+          ["池当前上限", <span key="pool" className="mono">{task.pool_timeout_limit_minute != null ? `${task.pool_timeout_limit_minute} 分钟` : "—"}</span>],
+          ["当前管理员锁定", <span key="adm" className="mono">{task.admin_timeout_minute != null ? `${task.admin_timeout_minute} 分钟${task.admin_timeout_by ? ` (by ${task.admin_timeout_by})` : ""}` : "未设置"}</span>],
+          ...(elapsedMin != null ? [["已运行时长", <span key="el" className="mono">{elapsedMin} 分钟</span>]] : []),
+        ]} />
+        <label>
+          最终超时时间（1–1440 分钟）
+          <input
+            type="number"
+            min={1}
+            max={1440}
+            step={1}
+            required
+            value={rawMinutes}
+            onChange={(event) => { setRawMinutes(event.target.value); setError(""); }}
+          />
+        </label>
+        <div className="timeout-presets" role="group" aria-label="常用超时档位">
+          {TIMEOUT_PRESETS.map((minutes) => (
+            <button
+              key={minutes}
+              type="button"
+              className={`button small ${parsed === minutes ? "primary" : ""}`}
+              onClick={() => { setRawMinutes(String(minutes)); setError(""); }}
+            >
+              {minutes >= 60 && minutes % 60 === 0 ? `${minutes / 60}h (${minutes}m)` : `${minutes}m`}
+            </button>
+          ))}
+        </div>
+        <p className="subtle">
+          管理员设置的最终超时优先级最高，将完全覆盖用户提交的超时和设备池忙闲时上限；清除后恢复原有计算规则。
+        </p>
+        {willExpireImmediately && (
+          <div className="callout warning" role="alert">
+            <Warning size={20} />
+            <p>该值（{parsed} 分钟）不大于任务已运行时长（{elapsedMin} 分钟），保存后任务将立即被判超时并终止。</p>
+          </div>
+        )}
+        {error && <p role="alert" className="form-error">{error}</p>}
+      </div>
+      <DialogActions close={close}>
+        {task.admin_timeout_minute != null && (
+          <button type="button" className="button" onClick={() => save(null)}>清除管理员设置</button>
+        )}
+        <button className={`button ${willExpireImmediately ? "danger" : "primary"}`} type="submit">
+          {willExpireImmediately ? "保存并立即超时终止" : "保存最终超时"}
+        </button>
+      </DialogActions>
     </form>
   </Dialog>;
 }

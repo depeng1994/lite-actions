@@ -809,7 +809,7 @@ test("completed test tasks preserve multi-node allocations on timeline and workf
   const wf = wfResp.history.find(r => r.run_id === runId && r.is_test)!;
   const c005 = wf.cases.find(c => c.task_uid === bCase005.ids.task_uid)!;
   expect(c005.allocated_cards).toBe(16);
-  expect(c005.allocation.map(a => a.display_host_id)).toEqual(["113.xxx.xxx.205:153", "113.xxx.xxx.205:154"]);
+  expect(c005.allocation.map(a => a.display_host_id)).toEqual(["113.46.17.205:153", "113.46.17.205:154"]);
   const c004 = wf.cases.find(c => c.task_uid === bCase004.ids.task_uid)!;
-  expect(c004.allocation.map(a => a.display_host_id)).toEqual(["113.xxx.xxx.205:153"]);
+  expect(c004.allocation.map(a => a.display_host_id)).toEqual(["113.46.17.205:153"]);
 });

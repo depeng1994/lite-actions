@@ -81,6 +81,8 @@ export async function runMaintenance(kind: "cancellations" | "retention", env: E
   }
 }
 
+const PUBLIC_QUEUE_READ_PATHS = /^\/api\/v1\/public\/(?:tasks(?:\/[^/]+)?|cli-tasks\/[^/]+|workflows|models)$/;
+
 export async function handleRequest(request: Request, env: Env, options: HandleOptions = {}): Promise<Response> {
   const url = new URL(request.url);
   const isApi = url.pathname.startsWith("/api/");
@@ -119,6 +121,7 @@ export async function handleRequest(request: Request, env: Env, options: HandleO
     const mutating = !isPublic && !isWebhook && ["POST", "DELETE", "PATCH", "PUT"].includes(request.method);
     if (mutating) await requireWriteQuota(context);
     const response = await router.dispatch(context);
+    if (mutating && response.ok) publicCache.clear();
     const schedule = options.scheduleBackground;
     if (schedule && response.ok) {
       const ticks = ticksFor(env.DB);
@@ -137,7 +140,10 @@ export async function handleRequest(request: Request, env: Env, options: HandleO
       }
     }
     if (isPublic && response.ok) {
-      const json = JSON.stringify(sanitizePublic(await response.json()));
+      const payload = await response.json();
+      const json = JSON.stringify(
+        PUBLIC_QUEUE_READ_PATHS.test(url.pathname) ? payload : sanitizePublic(payload),
+      );
       if (context.hostAuthorized) {
         return new Response(json, {
           status: response.status,

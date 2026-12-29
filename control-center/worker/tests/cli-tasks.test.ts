@@ -196,7 +196,7 @@ test("E07 cancel transitions queued immediately and keeps running in cancelling 
     data: {status: "running"},
     now: BASE_NOW + 4,
   }, envConfig);
-  expect(await midReport.json()).toEqual({ok: true, status: "cancelling", cancel_requested: true, timeout_minute: 30});
+  expect(await midReport.json()).toEqual({ok: true, status: "cancelling", cancel_requested: true, timeout_minute: 30, admin_timeout_minute: null});
 
   // Terminal worker report completes cancellation.
   const finalReport = await request("/worker/tasks/t-cancel-r/report", {
@@ -204,7 +204,7 @@ test("E07 cancel transitions queued immediately and keeps running in cancelling 
     data: {status: "cancelled", exit_codes: {"0": 130, "1": 130}},
     now: BASE_NOW + 5,
   }, envConfig);
-  expect(await finalReport.json()).toEqual({ok: true, status: "cancelled", cancel_requested: false, timeout_minute: 30});
+  expect(await finalReport.json()).toEqual({ok: true, status: "cancelled", cancel_requested: false, timeout_minute: 30, admin_timeout_minute: null});
 });
 
 test("E15 admin move-up swaps adjacent queued tasks and returns NOOP at queue head", async () => {
@@ -263,7 +263,7 @@ test("E21 resubmit by task_id and version_id reuses immutable image_ref and git_
   expect(await adminResub.json<CliTaskView>()).toMatchObject({task_id: "t-admin-resub-1", user_id: "alice"});
 });
 
-test("enforces worker pool ownership isolation and masks commands/env across users", async () => {
+test("enforces worker pool ownership isolation while exposing public queue read fields", async () => {
   expect((await request("/tasks", {
     headers: hostHeaders("alice"),
     data: makePayload({task_id: "t-yellow-1", pool: "a5_400g_yellow"}),
@@ -281,27 +281,9 @@ test("enforces worker pool ownership isolation and masks commands/env across use
 
   const pubList = await (await request("/public/tasks", {}, envConfig)).json<{tasks: CliTaskView[]}>();
   expect(pubList.tasks).toHaveLength(1);
-  expect(pubList.tasks[0].commands).toBeUndefined();
-  expect(pubList.tasks[0].env).toBeUndefined();
+  expect(pubList.tasks[0].commands).toBeDefined();
+  expect(pubList.tasks[0].env).toBeDefined();
 
-  // Cross-user host-proxy reads (and headerless host reads) must mask commands/env.
-  const bobGet = await (await request("/tasks/t-yellow-1", {headers: hostHeaders("bob")}, envConfig)).json<CliTaskView>();
-  expect(bobGet.commands).toBeUndefined();
-  expect(bobGet.env).toBeUndefined();
-  const bobList = await (await request("/tasks", {headers: hostHeaders("bob")}, envConfig)).json<{tasks: CliTaskView[]}>();
-  expect(bobList.tasks[0].commands).toBeUndefined();
-  expect(bobList.tasks[0].env).toBeUndefined();
-  const anonHost = await (await request("/tasks/t-yellow-1", {headers: hostHeaders()}, envConfig)).json<CliTaskView>();
-  expect(anonHost.commands).toBeUndefined();
-  expect(anonHost.env).toBeUndefined();
-
-  // Owner, admin, and owning worker receive commands/env.
-  const aliceGet = await (await request("/tasks/t-yellow-1", {headers: hostHeaders("alice")}, envConfig)).json<CliTaskView>();
-  expect(aliceGet.commands).toBeDefined();
-  expect(aliceGet.env).toBeDefined();
-  const adminGet = await (await request("/tasks/t-yellow-1", {cookie: adminCookie}, envConfig)).json<CliTaskView>();
-  expect(adminGet.commands).toBeDefined();
-  expect(adminGet.env).toBeDefined();
   const workerGet = await (await request("/worker/tasks/t-yellow-1", {headers: workerHeaders("yellow")}, envConfig)).json<CliTaskView>();
   expect(workerGet.commands).toBeDefined();
   expect(workerGet.env).toBeDefined();
@@ -668,4 +650,122 @@ test("aligns CLI submission validation with worker contract (allows multiline co
     now: BASE_NOW + 10,
   }, envConfig);
   expect(badResubmit.status).toBe(400);
+});
+
+test("admin final timeout overrides busy policy & user timeout, restores on clear, and records atomic history under CAS race", async () => {
+  // Busy window: 2026-12-17 10:00 Beijing (day_timeout_min=30, night_timeout_min=180).
+  const busyNow = Math.floor(Date.parse("2026-12-17T02:00:00Z") / 1000);
+  await db.prepare("INSERT INTO pools_configs(revision,sha256,config_json,created_by,created_at) VALUES(2,'sha2',?,'admin',?)")
+    .bind(JSON.stringify({
+      "a5-share-blue": {
+        type: "ascend-a5", owner: "blue", enabled: true, visibility: "authenticated", process_indexing: "card",
+        qrun_policy: {day_timeout_min: 30, night_timeout_min: 180, night_start_hour: 22, night_end_hour: 9},
+        nodes: [{host_id: "10.0.0.1:22", ssh: "root@10.0.0.1", device_ids: [0, 1, 2, 3, 4, 5, 6, 7],
+          allocation_groups: [{devices: [0, 1, 2, 3, 4, 5, 6, 7], verified: true}]}],
+      },
+    }), busyNow - 10).run();
+
+  expect((await request("/tasks", {
+    headers: hostHeaders("alice"),
+    data: makePayload({task_id: "t-adm-to-1", timeout_minute: 60}),
+    now: busyNow,
+  }, envConfig)).status).toBe(201);
+
+  // 1. Unauthenticated caller cannot set admin timeout.
+  expect((await request("/admin/tasks/t-adm-to-1/timeout", {
+    method: "POST", data: {timeout_minute: 120}, now: busyNow + 1,
+  }, envConfig)).status).toBe(401);
+
+  // 2. Queued task: admin sets 120m (exceeding busy ceiling 30m and user request 60m).
+  const set1 = await request("/admin/tasks/t-adm-to-1/timeout", {
+    method: "POST", cookie: adminCookie, data: {timeout_minute: 120}, now: busyNow + 2,
+  }, envConfig);
+  expect(set1.status).toBe(200);
+  expect(await set1.json()).toMatchObject({
+    ok: true, status: "APPLIED",
+    task: {admin_timeout_minute: 120, admin_timeout_by: "super", timeout_change_count: 1},
+  });
+
+  // Same value is NOOP and does not append history.
+  const noop = await request("/admin/tasks/t-adm-to-1/timeout", {
+    method: "POST", cookie: adminCookie, data: {timeout_minute: 120}, now: busyNow + 3,
+  }, envConfig);
+  expect(await noop.json()).toMatchObject({ok: true, status: "NOOP", task: {timeout_change_count: 1}});
+
+  // 3. Entering staging/running during busy window honors admin_timeout_minute (120m, not clamped to 30m).
+  const enterStaging = await request("/worker/tasks/t-adm-to-1/report", {
+    headers: workerHeaders("blue"),
+    data: {status: "staging", allocated_nodes: ["10.0.0.1:22"]},
+    now: busyNow + 10,
+  }, envConfig);
+  expect(await enterStaging.json()).toMatchObject({ok: true, status: "staging", timeout_minute: 120, admin_timeout_minute: 120});
+  await request("/worker/tasks/t-adm-to-1/report", {
+    headers: workerHeaders("blue"),
+    data: {status: "running"},
+    now: busyNow + 20,
+  }, envConfig);
+
+  // 4. Mid-run shorten to 45m while injecting a concurrent worker report to force CAS retry (zero orphan rows).
+  let raceInjected = false;
+  const racingDb: SqlStore = {
+    prepare(query: string) {
+      return db.prepare(query);
+    },
+    async batch(statements) {
+      if (!raceInjected) {
+        raceInjected = true;
+        await db.prepare("UPDATE cli_tasks SET updated_at=? WHERE task_id=?")
+          .bind(busyNow + 600, "t-adm-to-1").run();
+      }
+      return db.batch(statements);
+    },
+    dbSizeBytes: () => db.dbSizeBytes(),
+  };
+  const raceEnv = {...envConfig, DB: racingDb};
+  const set2 = await request("/admin/tasks/t-adm-to-1/timeout", {
+    method: "POST", cookie: adminCookie, data: {timeout_minute: 45}, now: busyNow + 610,
+  }, raceEnv);
+  expect(set2.status).toBe(200);
+  expect(await set2.json()).toMatchObject({
+    ok: true, status: "APPLIED",
+    task: {timeout_minute: 45, admin_timeout_minute: 45, timeout_change_count: 2},
+  });
+  const workerTasks = await (await request("/worker/tasks", {headers: workerHeaders("blue")}, envConfig)).json<{tasks: CliTaskView[]}>();
+  expect(workerTasks.tasks[0]).toMatchObject({task_id: "t-adm-to-1", timeout_minute: 45, admin_timeout_minute: 45});
+
+  // 5. Clear admin override while running: restores min(requested=60, busy_limit@started_at=30) = 30.
+  const clear = await request("/admin/tasks/t-adm-to-1/timeout", {
+    method: "POST", cookie: adminCookie, data: {timeout_minute: null}, now: busyNow + 670,
+  }, envConfig);
+  expect(clear.status).toBe(200);
+  expect(await clear.json()).toMatchObject({
+    ok: true, status: "APPLIED",
+    task: {timeout_minute: 30, admin_timeout_minute: null, admin_timeout_by: null, timeout_change_count: 3},
+  });
+
+  // 6. Anonymous reader fetches detail and sees exact 3-step history (no orphan from CAS retry).
+  const pubDetail = await (await request("/public/cli-tasks/t-adm-to-1", {}, envConfig)).json<CliTaskView>();
+  expect(pubDetail.timeout_change_count).toBe(3);
+  expect(pubDetail.timeout_changes).toHaveLength(3);
+  expect(pubDetail.timeout_changes).toMatchObject([
+    {actor_username: "super", task_status: "queued", from_admin_minute: null, to_admin_minute: 120, from_effective_minute: 30, to_effective_minute: 120, elapsed_sec: null},
+    {actor_username: "super", task_status: "running", from_admin_minute: 120, to_admin_minute: 45, from_effective_minute: 120, to_effective_minute: 45, elapsed_sec: 600},
+    {actor_username: "super", task_status: "running", from_admin_minute: 45, to_admin_minute: null, from_effective_minute: 45, to_effective_minute: 30, elapsed_sec: 660},
+  ]);
+
+  // Audit logs contain exactly 3 SET_TASK_TIMEOUT records.
+  const auditCount = await db.prepare("SELECT COUNT(*) AS c FROM audit_logs WHERE action='SET_TASK_TIMEOUT' AND target_id='t-adm-to-1'").first<number>("c");
+  expect(auditCount).toBe(3);
+
+  // 7. Terminal task rejects timeout edits with 409 TASK_STATE_CONFLICT.
+  await request("/worker/tasks/t-adm-to-1/report", {
+    headers: workerHeaders("blue"), data: {status: "passed"}, now: busyNow + 700,
+  }, envConfig);
+  expect((await request("/admin/tasks/t-adm-to-1/timeout", {
+    method: "POST", cookie: adminCookie, data: {timeout_minute: 90}, now: busyNow + 710,
+  }, envConfig)).status).toBe(409);
+
+  // 8. Authenticated pool remains hidden on /public/cluster (pool board unchanged).
+  const pubCluster = await (await request("/public/cluster", {}, envConfig)).json<{config: Record<string, unknown>}>();
+  expect(pubCluster.config["a5-share-blue"]).toBeUndefined();
 });

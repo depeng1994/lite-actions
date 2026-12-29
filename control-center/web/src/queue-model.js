@@ -73,6 +73,54 @@ function compareActiveEntries(a, b) {
   return (a.submitted ?? 0) - (b.submitted ?? 0) || a.key.localeCompare(b.key);
 }
 
+function resolveCliTimeoutInfo(task, nowMs) {
+  const adminMin = Number.isInteger(task.admin_timeout_minute) && task.admin_timeout_minute > 0
+    ? task.admin_timeout_minute
+    : null;
+  const requestedMin = Number.isInteger(task.requested_timeout_minute) && task.requested_timeout_minute > 0
+    ? task.requested_timeout_minute
+    : (Number.isInteger(task.timeout_minute) && task.timeout_minute > 0 ? task.timeout_minute : null);
+  const poolLimitMin = Number.isInteger(task.pool_timeout_limit_minute) && task.pool_timeout_limit_minute > 0
+    ? task.pool_timeout_limit_minute
+    : null;
+  const inFlight = IN_FLIGHT_CLI_STATUSES.has(task.status);
+  const isQueued = task.status === "queued";
+
+  let timeoutMinute = null;
+  let timeoutSource = "user";
+  if (adminMin != null) {
+    timeoutMinute = adminMin;
+    timeoutSource = "admin";
+  } else if (isQueued) {
+    if (requestedMin != null && poolLimitMin != null) {
+      timeoutMinute = Math.min(requestedMin, poolLimitMin);
+      timeoutSource = poolLimitMin < requestedMin ? "policy" : "user";
+    } else {
+      timeoutMinute = requestedMin;
+      timeoutSource = "user";
+    }
+  } else {
+    timeoutMinute = Number.isInteger(task.timeout_minute) && task.timeout_minute > 0 ? task.timeout_minute : requestedMin;
+    timeoutSource = requestedMin != null && timeoutMinute != null && timeoutMinute < requestedMin ? "policy" : "user";
+  }
+
+  let remainingMinutes = null;
+  if (inFlight && task.started_at != null && timeoutMinute != null) {
+    const elapsedMin = Math.max(0, (nowMs - task.started_at * 1000) / 60000);
+    remainingMinutes = Math.max(0, Math.ceil(timeoutMinute - elapsedMin));
+  }
+
+  return {
+    timeoutMinute,
+    timeoutSource,
+    requestedMin,
+    poolLimitMin,
+    adminMin,
+    adminBy: task.admin_timeout_by || null,
+    remainingMinutes,
+  };
+}
+
 function toWorkflowEntry(run, summary, seq, nowMs) {
   const wfKey = workflowKey(run);
   const elapsed = summary.start != null && (summary.end != null || summary.active)
@@ -103,6 +151,8 @@ function toWorkflowEntry(run, summary, seq, nowMs) {
     status: summary.result,
     actor: `@${run.actor}`,
     triggerSub,
+    timeoutMinute: null,
+    timeoutInfo: null,
     start: summary.start,
     end: summary.end,
     elapsed,
@@ -120,6 +170,7 @@ function toCliEntry(task, seq, nowMs) {
   const worker = workerDisplay(task.worker);
   const fullPool = task.pool ? (worker ? poolId(worker, task.pool) : task.pool) : "";
   const shortCommit = task.git_commit ? task.git_commit.slice(0, 8) : "";
+  const timeoutInfo = resolveCliTimeoutInfo(task, nowMs);
   return {
     kind: "cli",
     key: `cli:${task.task_id}`,
@@ -144,6 +195,8 @@ function toCliEntry(task, seq, nowMs) {
     status: cliStatusLabel(task.status),
     actor: task.user_id || "—",
     triggerSub: "lite-actions submit",
+    timeoutMinute: timeoutInfo.timeoutMinute,
+    timeoutInfo,
     start: task.started_at == null ? null : task.started_at * 1000,
     end: task.finished_at == null ? null : task.finished_at * 1000,
     elapsed: cliDurationMinutes(task, nowMs),
@@ -162,6 +215,15 @@ export const QUEUE_COLUMNS = [
   { key: "identity", label: "任务 ID / Workflow", value: (e) => `${e.identityPrimary} ${e.identitySecondary} ${e.run?.id ?? ""}` },
   { key: "status", label: "状态", value: (e) => e.status },
   { key: "actor", label: "用户 / 触发", value: (e) => `${e.actor} ${e.triggerSub}` },
+  {
+    key: "timeout",
+    label: "超时时间",
+    numeric: true,
+    value: (e) => e.timeoutMinute,
+    text: (e) => (e.timeoutMinute == null
+      ? "—"
+      : `${e.timeoutMinute} 分钟 ${e.timeoutInfo?.timeoutSource === "admin" ? "管理员" : ""}`),
+  },
   { key: "times", label: "开始 / 结束", date: true, value: (e) => e.start ?? e.end },
   { key: "hours", label: "耗时 / 卡时", numeric: true, value: (e) => (e.cardHours == null ? null : Number(e.cardHours.toFixed(2))) },
 ];

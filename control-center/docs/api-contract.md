@@ -10,8 +10,8 @@
 
 ## 认证、账号和缓存
 
-- `GET /public/*` 对所有访客返回同一脱敏视图，缓存头为 `public, max-age=10`。匿名响应绝不包含真实 `host_id`、`node_ip`、`container_id`、凭据或日志。
-- `GET /admin/*` 以及管理写请求使用 `la_session` Cookie（`HttpOnly; Secure; SameSite=Strict`，7 天有效）。管理员读视图包含完整节点 `host_id`。认证、管理及 Worker 响应固定使用 `private, no-store`。
+- `GET /public/*`：队列页相关接口（`/public/workflows`、`/public/models`、`/public/tasks`、`/public/cli-tasks/:id`、`/public/tasks/:taskUid`）向匿名用户完整开放阅读（包含真实节点名、CLI `commands`/`env`、管理员超时修改记录与全部代码仓）；资源池 / 集群看板接口（`/public/cluster` 与 `/public/timeline` 的设备池树）仍维持 `visibility: "authenticated"` 池隐藏与节点主机名脱敏。
+- `GET /admin/*` 以及管理写请求使用 `la_session` Cookie（`HttpOnly; Secure; SameSite=Strict`，7 天有效）。认证、管理及 Worker 响应固定使用 `private, no-store`。
 - `POST /auth/login`：请求 `{username, secret}`，返回 `Session` 并发放 7 天 Cookie；同用户名 + IP 10 分钟失败 5 次锁 10 分钟（`429`）。
 - `GET /auth/me`：返回 `Session`；`POST /auth/logout` 撤销会话并清除 Cookie。
 - `GET /admin/users`：返回 `{users: User[]}`（仅 Super，不返回密钥或哈希）。
@@ -44,6 +44,8 @@
 | `POST /admin/workflows/move-up` | **v1.5 新增 (`REQ-17`)** | `{provider, repo, run_id, attempt, queue_version, idempotency_key?}`。校验 `queue_version`（过期返回 `409 QUEUE_VERSION_CONFLICT`），将待调度 Workflow（`seq >= 2`）与真实前一位（`seq - 1`）原子交换；队首 `1` 返回 `200 NOOP`，已进在途 `0` 或离队返回 `409 WORKFLOW_NOT_WAITING`；成功返回 `202 {op_id, queue_version, from_seq, to_seq, swapped_with, worker_commands}`。 |
 | `GET /admin/workflow-priority-ops/:opId` | **v1.5 新增 (`REQ-17`)** | 分 Worker、Pool、任务类型返回 `SWAP_WORKFLOW` 受理/已应用/无变化/冲突/失败回执及受影响子用例新旧顺位。 |
 | `POST /admin/tasks/:taskUid/move-up` | 已移除 | 原 v1.1 case 级插队接口及 `MOVE_UP` 命令，已由 `/admin/workflows/move-up`（`SWAP_WORKFLOW`）替代并下线移除。 |
+| `POST /admin/tasks/:id/move-up` | 已落地 | 管理员将排队中的 CLI 任务与同池前一位交换顺位。 |
+| `POST /admin/tasks/:id/timeout` | 已落地 | `{timeout_minute: 1..1440 \| null}`。管理员为单个 CLI 任务设置最高优先级最终超时时间（直接覆盖用户请求与池 `qrun_policy` 忙闲上限；传 `null` 清除并恢复原有规则）。排队中与运行中均可修改，终态返回 `409 TASK_STATE_CONFLICT`，同值返回 `NOOP`。每次生效变更原子写入 `cli_task_timeout_changes` 与 `audit_logs (SET_TASK_TIMEOUT)`，并在任务详情 `GET /{public/cli-tasks,tasks}/:id` 返回 `timeout_changes[]`。 |
 | `GET /admin/commands/:cmdId` | 已落地 | 查询单条 Worker 命令状态及回执。 |
 | `POST /admin/cluster/preview` | v1.5 增强 (`REQ-18`) | `{base_revision, operation}` → `ClusterPreview`（差异、受影响组/跨机组合、排空取消用例、活动租约、`blocking_reasons[]`、`preview_hash`）。`operation.op` 支持 `PAUSE`、`RESUME`（同时支持退出排空态）、`DRAIN`（两步删除第一步：置暂停调度 + 标排空中 + 可选取消唯一依赖排队用例）、`ADD_POOL`/`ADD_NODE`/`ADD_DEVICE_GROUP`、`DELETE_POOL`/`DELETE_NODE`/`DELETE_DEVICE_GROUP`（两步删除第二步：强校验已排空且活动租约=0、排队引用=0、隔离=0，否则返回 `409 RESOURCE_NOT_DRAINED` / `NODE_QUARANTINED`）、`SET_OCCUPANCY_POLICY`/`SET_QRUN_POLICY`/`SET_QRUN_ONLY`/`SET_SCHEDULING_MODE`，以及 **`SET_AGENT_RUNTIME`**（在存量资源池设置/更新 `{user, default_image_ref?, build_args?}` 或传 `value: null` 在线移除回滚）。 |
 | `POST /admin/cluster/publish` | v1.5 增强 (`REQ-18`) | `{base_revision, operation, preview_hash}` → `ClusterSync`（递增版本并向涉及 Worker 下发 `SYNC_CONFIG`；Pool 暂停/恢复统一写 `enabled: false/true`）。 |

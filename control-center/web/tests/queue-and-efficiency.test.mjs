@@ -181,3 +181,42 @@ test("stage timing stats match backend percentiles, guard passRate, handle 0ms, 
   assert.deepEqual(focusedStage.map((item) => item.task.task_id), ["t-slow", "t-mid", "t-zero"]);
   assert.equal(focusedStage[2].meta.measuredCount, 4);
 });
+
+test("timeout column prioritizes admin override over policy limit and user timeout, and sorts/filters numerically", () => {
+  const tasks = [
+    makeCliTask({
+      task_id: "t-user", status: "queued", queue_pos: 1,
+      timeout_minute: 20, requested_timeout_minute: 20, pool_timeout_limit_minute: 30, admin_timeout_minute: null,
+    }),
+    makeCliTask({
+      task_id: "t-policy", status: "queued", queue_pos: 2,
+      timeout_minute: 60, requested_timeout_minute: 60, pool_timeout_limit_minute: 30, admin_timeout_minute: null,
+    }),
+    makeCliTask({
+      task_id: "t-admin", status: "running", queue_pos: null, started_at: nowSec - 600,
+      timeout_minute: 240, requested_timeout_minute: 60, pool_timeout_limit_minute: 30,
+      admin_timeout_minute: 240, admin_timeout_by: "depeng",
+    }),
+  ];
+  const { active } = buildQueueEntries({ cliTasks: tasks, nowMs });
+  const byId = Object.fromEntries(active.map((e) => [e.taskId, e]));
+
+  assert.equal(byId["t-user"].timeoutMinute, 20);
+  assert.equal(byId["t-user"].timeoutInfo.timeoutSource, "user");
+  assert.equal(byId["t-policy"].timeoutMinute, 30);
+  assert.equal(byId["t-policy"].timeoutInfo.timeoutSource, "policy");
+  assert.equal(byId["t-admin"].timeoutMinute, 240);
+  assert.equal(byId["t-admin"].timeoutInfo.timeoutSource, "admin");
+  assert.equal(byId["t-admin"].timeoutInfo.remainingMinutes, 230);
+
+  const asc = sortQueueEntries(active, { key: "timeout", direction: "ascending" });
+  assert.deepEqual(asc.map((e) => e.taskId), ["t-user", "t-policy", "t-admin"]);
+  assert.deepEqual(
+    active.filter((e) => matchesQueueFilters(e, {}, { timeout: ">=60" })).map((e) => e.taskId),
+    ["t-admin"],
+  );
+  assert.deepEqual(
+    active.filter((e) => matchesQueueFilters(e, {}, { timeout: "管理员" })).map((e) => e.taskId),
+    ["t-admin"],
+  );
+});

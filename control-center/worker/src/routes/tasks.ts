@@ -7,6 +7,7 @@ import {
   moveCliTaskUp,
   reportWorkerCliTask,
   resubmitCliTask,
+  setCliTaskTimeout,
   submitCliTask,
 } from "../services/tasks";
 
@@ -21,6 +22,8 @@ export function taskRoutes(router: Router) {
     Response.json(await getCliTaskTimings(context)));
   router.add("POST", "/api/v1/admin/tasks/:id/move-up", async context =>
     Response.json(await moveCliTaskUp(context, context.params.id)));
+  router.add("POST", "/api/v1/admin/tasks/:id/timeout", async context =>
+    Response.json(await setCliTaskTimeout(context, context.params.id, await body(context))));
 
   router.add("POST", "/api/v1/tasks", async context => {
     const result = await submitCliTask(context, await body(context, TASK_BODY_LIMIT));
