@@ -112,7 +112,7 @@ test("completed leases respect the 72-hour cutoff and leave current projections 
   expect(expected.map(uid => compact.tasks_by_uid[uid].task_uid)).toEqual(expected);
 });
 
-test("timeline reflects active CLI release time, queued 16P CLI head across both nodes, and EASY-backfill for train followers", async () => {
+test("timeline reflects active CLI release time, move_up CLI head across both nodes, cold-start non-backfill, and EASY-backfill", async () => {
   const h0 = "198.51.100.40:22";
   const h1 = "198.51.100.41:22";
   const rev = 2;
@@ -129,74 +129,68 @@ test("timeline reflects active CLI release time, queued 16P CLI head across both
       verified_multinode_allocations: [[{host_id: h0, devices}, {host_id: h1, devices}]],
     },
   };
+  const seedSamples = (testId: string, durs: number[]) => durs.flatMap((d, i) => [
+    db.prepare(`INSERT INTO task_index(
+      task_uid,finished_at,worker_id,provider,repo,logical_model,run_id,attempt,case_id,test_id,label,kind,
+      target_pool,req_nodes,req_devices,actual_allocation_json,status,timing_reliable,duration_sec,started_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(
+      `${testId}-s-${i}`, now - 10 - i, "blue", "github", "org/m", "m", `${testId}-r-${i}`, 1, "c0", testId, testId,
+      "train", "mixed_blue", 1, 8, "[]", "PASS", 1, d, null,
+    ),
+    db.prepare(`INSERT INTO duration_samples(
+      logical_model,test_id,target_pool,req_nodes,req_devices,duration_sec,finished_at,task_uid)
+      VALUES('m',?,'mixed_blue',1,8,?,?,?)`).bind(testId, d, now - 10 - i, `${testId}-s-${i}`),
+  ]);
   await db.batch([
     db.prepare("INSERT INTO pools_configs VALUES(?, 'hash2', ?, '{}', 'test', ?, NULL)").bind(rev, JSON.stringify(cfg), now),
     db.prepare("UPDATE workers SET applied_rev=? WHERE worker_id='blue'").bind(rev),
-    db.prepare(`INSERT INTO device_group_states(worker_id,pool_name,host_id,devices_json,occupancy_state,probe_at,
+    ...[h0, h1].map(h => db.prepare(`INSERT INTO device_group_states(worker_id,pool_name,host_id,devices_json,occupancy_state,probe_at,
       visibility_state,consecutive_failures,last_online_at,last_probe_round,updated_at)
-      VALUES('blue','mixed_blue',?,'[0,1,2,3,4,5,6,7]','idle',?,'online',0,?,?,?)`).bind(h0, now, now, 1, now),
-    db.prepare(`INSERT INTO device_group_states(worker_id,pool_name,host_id,devices_json,occupancy_state,probe_at,
-      visibility_state,consecutive_failures,last_online_at,last_probe_round,updated_at)
-      VALUES('blue','mixed_blue',?,'[0,1,2,3,4,5,6,7]','idle',?,'online',0,?,?,?)`).bind(h1, now, now, 1, now),
+      VALUES('blue','mixed_blue',?,'[0,1,2,3,4,5,6,7]','idle',?,'online',0,?,?,?)`).bind(h, now, now, 1, now)),
     // Active 15m CLI on h1 started 5m ago -> release_at = now + 600s.
     db.prepare(`INSERT INTO cli_tasks(task_id,version_id,user_id,task_name,pool,status,nnodes,ngpus_per_node,
       timeout_minute,requested_timeout_minute,image_ref,image_digest,gitea_repo,git_ref,git_commit,commands_json,env_json,allocated_nodes_json,
       queue_priority,created_at,updated_at,started_at)
       VALUES('cli-run-1','v1','u1','run-8p','mixed_blue','running',1,8,15,15,'img','sha256:aaa','u1/r','main','deadbeef','{}','{}',?,1,?,?,?)`)
       .bind(JSON.stringify([h1]), now - 400, now, now - 300),
-    // Queued 16P CLI head (created earlier than train tasks, 30m timeout).
+    // Queued CLI tasks where cli-head-16p was moved up (priority=1, newer created_at=now-50) ahead of cli-later (priority=2, created_at=now-200).
     db.prepare(`INSERT INTO cli_tasks(task_id,version_id,user_id,task_name,pool,status,nnodes,ngpus_per_node,
       timeout_minute,requested_timeout_minute,image_ref,image_digest,gitea_repo,git_ref,git_commit,commands_json,env_json,allocated_nodes_json,
       queue_priority,created_at,updated_at)
-      VALUES('cli-head-16p','v2','u2','head-16p','mixed_blue','queued',2,8,30,30,'img','sha256:bbb','u2/r','main','deadbeef','{}','{}','[]',2,?,?)`)
+      VALUES('cli-head-16p','v2','u2','head-16p','mixed_blue','queued',2,8,30,30,'img','sha256:bbb','u2/r','main','deadbeef','{}','{}','[]',1,?,?)`)
+      .bind(now - 50, now),
+    db.prepare(`INSERT INTO cli_tasks(task_id,version_id,user_id,task_name,pool,status,nnodes,ngpus_per_node,
+      timeout_minute,requested_timeout_minute,image_ref,image_digest,gitea_repo,git_ref,git_commit,commands_json,env_json,allocated_nodes_json,
+      queue_priority,created_at,updated_at)
+      VALUES('cli-later-16p','v3','u3','later-16p','mixed_blue','queued',2,8,30,30,'img','sha256:ccc','u3/r','main','deadbeef','{}','{}','[]',2,?,?)`)
       .bind(now - 200, now),
-    // Historical PASS samples: over-window train (P90=550s -> 550+120=670 > 600s), fit train (P90=360s -> 360+120=480 <= 600s).
-    ...[500, 520, 550].map((d, i) => db.prepare(`INSERT INTO task_index(
-      task_uid,finished_at,worker_id,provider,repo,logical_model,run_id,attempt,case_id,test_id,label,kind,
-      target_pool,req_nodes,req_devices,actual_allocation_json,status,timing_reliable,duration_sec,started_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(
-      `over-s-${i}`, now - 10 - i, "blue", "github", "org/m", "m", `over-r-${i}`, 1, "c0", "train_over", "Over",
-      "train", "mixed_blue", 1, 8, "[]", "PASS", 1, d, null,
-    )),
-    ...[320, 340, 360].map((d, i) => db.prepare(`INSERT INTO task_index(
-      task_uid,finished_at,worker_id,provider,repo,logical_model,run_id,attempt,case_id,test_id,label,kind,
-      target_pool,req_nodes,req_devices,actual_allocation_json,status,timing_reliable,duration_sec,started_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(
-      `fit-s-${i}`, now - 10 - i, "blue", "github", "org/m", "m", `fit-r-${i}`, 1, "c0", "train_fit", "Fit",
-      "train", "mixed_blue", 1, 8, "[]", "PASS", 1, d, null,
-    )),
-    ...[500, 520, 550].map((d, i) => db.prepare(`INSERT INTO duration_samples(
-      logical_model,test_id,target_pool,req_nodes,req_devices,duration_sec,finished_at,task_uid)
-      VALUES('m','train_over','mixed_blue',1,8,?,?,?)`).bind(d, now - 10 - i, `over-s-${i}`)),
-    ...[320, 340, 360].map((d, i) => db.prepare(`INSERT INTO duration_samples(
-      logical_model,test_id,target_pool,req_nodes,req_devices,duration_sec,finished_at,task_uid)
-      VALUES('m','train_fit','mixed_blue',1,8,?,?,?)`).bind(d, now - 10 - i, `fit-s-${i}`)),
-    db.prepare(`INSERT INTO tasks_active(task_uid,short_tid,task_key,worker_id,provider,repo,logical_model,run_id,
-      attempt,case_id,test_id,label,kind,target_pool,req_nodes,req_devices,phase,timing_reliable,queued_at,updated_at)
-      VALUES('t-over','t-over-short','k-over','blue','github','org/m','m','r1',1,'c0','train_over','Over','train','mixed_blue',1,8,'QUEUED',1,?,?)`)
-      .bind(now - 100, now),
-    db.prepare(`INSERT INTO tasks_active(task_uid,short_tid,task_key,worker_id,provider,repo,logical_model,run_id,
-      attempt,case_id,test_id,label,kind,target_pool,req_nodes,req_devices,phase,timing_reliable,queued_at,updated_at)
-      VALUES('t-fit','t-fit-short','k-fit','blue','github','org/m','m','r2',1,'c0','train_fit','Fit','train','mixed_blue',1,8,'QUEUED',1,?,?)`)
-      .bind(now - 90, now),
-    db.prepare(`INSERT INTO queue_orders(worker_id,pool_name,kind,task_uid,queue_pos,candidate_group_idxs_json,queue_ver,updated_at)
-      VALUES('blue','mixed_blue','train','t-over',0,'{"rev":2,"options":[[0],[1]]}',1,?)`).bind(now),
-    db.prepare(`INSERT INTO queue_orders(worker_id,pool_name,kind,task_uid,queue_pos,candidate_group_idxs_json,queue_ver,updated_at)
-      VALUES('blue','mixed_blue','train','t-fit',1,'{"rev":2,"options":[[0],[1]]}',1,?)`).bind(now),
+    ...seedSamples("train_cold", [180, 200]),
+    ...seedSamples("train_fit", [320, 340, 360]),
+    ...[
+      ["t-cold", "train_cold", now - 100, 0],
+      ["t-fit", "train_fit", now - 90, 1],
+    ].flatMap(([uid, tid, qat, pos]) => [
+      db.prepare(`INSERT INTO tasks_active(task_uid,short_tid,task_key,worker_id,provider,repo,logical_model,run_id,
+        attempt,case_id,test_id,label,kind,target_pool,req_nodes,req_devices,phase,timing_reliable,queued_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,1,'c0',?,?,'train','mixed_blue',1,8,'QUEUED',1,?,?)`)
+        .bind(uid, `${uid}-s`, `k-${uid}`, "blue", "github", "org/m", "m", `r-${uid}`, tid, tid, qat, now),
+      db.prepare(`INSERT INTO queue_orders(worker_id,pool_name,kind,task_uid,queue_pos,candidate_group_idxs_json,queue_ver,updated_at)
+        VALUES('blue','mixed_blue','train',?,?,'{"rev":2,"options":[[0],[1]]}',1,?)`).bind(uid, pos, now),
+    ]),
   ]);
 
   const tl = await (await request("/public/timeline?fixture=mixed-cli-backfill", {now})).json<Timeline>();
   const pool = tl.workers[0].pools.find(p => p.pool_name === "mixed_blue")!;
   const headProj = tl.projections.find(p => p.task_uid === "cli:cli-head-16p");
-  const overProj = tl.projections.find(p => p.task_uid === "t-over");
+  const coldProj = tl.projections.find(p => p.task_uid === "t-cold");
   const fitProj = tl.projections.find(p => p.task_uid === "t-fit");
 
-  // Active CLI on h1 pushes head 16P CLI start to now + 600 (never overlapping now), and projects on BOTH nodes.
+  // move_up preserves slot order: cli-head-16p takes slot now-200 ahead of train tasks, starts at h1 release (now+600) on BOTH nodes.
   expect(headProj).toMatchObject({projection_status: "SCHEDULED", est_start: now + 600, est_end: now + 2400});
   expect(pool.nodes[0].device_groups[0].dashed_blocks.some(b => b.task_uid === "cli:cli-head-16p")).toBe(true);
   expect(pool.nodes[1].device_groups[0].dashed_blocks.some(b => b.task_uid === "cli:cli-head-16p")).toBe(true);
   expect(tl.cli_tasks?.some(c => c.task_id === "cli-head-16p" && c.status === "queued")).toBe(true);
-  // Over-window train waits after 16P head; fitting train backfills onto idle h0 at now.
-  expect(overProj).toMatchObject({projection_status: "SCHEDULED", est_start: now + 2400});
+  // Cold-start train (<3 samples) does NOT backfill; 3-sample fitting train backfills onto idle h0 at now.
+  expect(coldProj).toMatchObject({projection_status: "SCHEDULED", est_start: now + 2400});
   expect(fitProj).toMatchObject({projection_status: "SCHEDULED", est_start: now, est_end: now + 340});
 });

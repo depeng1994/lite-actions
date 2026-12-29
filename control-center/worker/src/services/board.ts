@@ -4,7 +4,7 @@ import {type Context, HttpError} from "../router";
 import type {SqlStatement} from "../storage/sqlStore";
 import type {CaseKind, CliTaskStatus, DeviceGroup, ModelRepo, ModelTab, OccupancyBlock, OccupancyOccupant, Phase, Projection, Provider, TaskDetail, TaskSummary, Timeline, TimelineCliTask, WorkflowList, WorkflowResult, WorkflowRow, WorkerId} from "../types/api";
 import {pepper} from "./auth";
-import {aggregateHealth, type GroupRow, isPoolVisible, normalizeOccupants, occupantOwnerKey, offline, overlaps, parseOccupants, type Pool, type Pools, projectDevice, type RawAllocation, type WorkerRow, workerStatus} from "./deviceState";
+import {aggregateHealth, type GroupRow, isPoolVisible, normalizeOccupants, occupantOwnerKey, offline, overlaps, parseOccupants, type Pool, type Pools, projectDevice, type RawAllocation, resolveNodeSchedulingMode, type WorkerRow, workerStatus} from "./deviceState";
 import {refreshWorkflowRuns, type WorkflowIdentity as IngestWorkflowIdentity} from "./ingest";
 import {backfillEstimateSec, durationKey, estimate, estimates, projectSchedule, type ProjectionRow, type QueueTask} from "./schedule";
 import {resolveEffectiveTimeoutLimitMin} from "./tasks";
@@ -509,49 +509,46 @@ type CliLease = CliTimelineRow & {allocated_hosts: string[]};
 function cliCandidateOptions(
   pool: Pool,
   physical: RawAllocation[],
-  states: ProjectionRow[],
   nnodes: number,
   ngpus: number,
 ): number[][] {
   if (nnodes < 1 || ngpus < 1 || !physical.length) return [];
-  const indexByKey = new Map(
-    physical.map((alloc, idx) => [JSON.stringify([alloc.host_id, alloc.devices]), idx]),
+  const eligibleHosts = new Set(
+    pool.nodes
+      .filter(node => resolveNodeSchedulingMode(pool, node) === "lite-actions"
+        && (!Array.isArray(node.capabilities) || node.capabilities.includes("cli")))
+      .map(node => node.host_id),
   );
+  const byHost = new Map<string, number[]>();
+  const indexByKey = new Map<string, number>();
+  for (let idx = 0; idx < physical.length; idx += 1) {
+    const {host_id, devices} = physical[idx];
+    if (!eligibleHosts.has(host_id)) continue;
+    indexByKey.set(JSON.stringify([host_id, devices]), idx);
+    if (devices.length === ngpus) (byHost.get(host_id) ?? (byHost.set(host_id, []), byHost.get(host_id)!)).push(idx);
+  }
   if (nnodes === 1) {
-    const out: number[][] = [];
-    for (let idx = 0; idx < physical.length && out.length < 64; idx += 1) {
-      if (!states[idx].paused && physical[idx].devices.length === ngpus) out.push([idx]);
+    const single = [...byHost.values()].flat().slice(0, 64).map(idx => [idx]);
+    if (single.length) return single;
+    // Fallback to whole-node multi-group aggregation matching ci_core/scheduler.py.
+    const whole: number[][] = [];
+    for (const hostId of eligibleHosts) {
+      const idxs = physical.flatMap((alloc, idx) => alloc.host_id === hostId ? [idx] : []);
+      if (idxs.length >= 2 && new Set(idxs.flatMap(idx => physical[idx].devices)).size === ngpus) {
+        whole.push(idxs);
+      }
     }
-    return out;
+    return whole.slice(0, 64);
   }
   const verified = pool.verified_multinode_allocations ?? [];
   if (verified.length) {
-    const out: number[][] = [];
-    for (const alloc of verified) {
-      if (alloc.length !== nnodes) continue;
-      const idxs: number[] = [];
-      let ok = true;
-      for (const entry of alloc) {
-        if (entry.devices.length !== ngpus) { ok = false; break; }
-        const sorted = entry.devices.slice().sort((a, b) => a - b);
-        const idx = indexByKey.get(JSON.stringify([entry.host_id, sorted]));
-        if (idx === undefined || states[idx].paused) { ok = false; break; }
-        idxs.push(idx);
-      }
-      if (ok) out.push(idxs);
-      if (out.length >= 64) break;
-    }
-    return out;
-  }
-  const byHost = new Map<string, number[]>();
-  for (let idx = 0; idx < physical.length; idx += 1) {
-    if (states[idx].paused || physical[idx].devices.length !== ngpus) continue;
-    const list = byHost.get(physical[idx].host_id) ?? [];
-    list.push(idx);
-    byHost.set(physical[idx].host_id, list);
+    return verified
+      .filter(alloc => alloc.length === nnodes && alloc.every(entry => entry.devices.length === ngpus))
+      .map(alloc => alloc.map(entry => indexByKey.get(JSON.stringify([entry.host_id, entry.devices.slice().sort((a, b) => a - b)]))))
+      .filter((idxs): idxs is number[] => idxs.every((idx): idx is number => idx !== undefined))
+      .slice(0, 64);
   }
   const hosts = [...byHost.values()];
-  if (hosts.length < nnodes) return [];
   const out: number[][] = [];
   const walk = (start: number, picked: number[]) => {
     if (out.length >= 32) return;
@@ -565,8 +562,61 @@ function cliCandidateOptions(
       }
     }
   };
-  walk(0, []);
+  if (hosts.length >= nnodes) walk(0, []);
   return out;
+}
+
+function mergeOrderedStreams(
+  trainStream: Array<{at: number; task: QueueTask}>,
+  cliStream: Array<{at: number; task: QueueTask}>,
+): QueueTask[] {
+  // Mirror ordered_queued() in-place slot replacement when move_up reorders within a stream.
+  const trainSlots = trainStream.map(entry => entry.at).sort((a, b) => a - b);
+  const cliSlots = cliStream.map(entry => entry.at).sort((a, b) => a - b);
+  const merged: QueueTask[] = [];
+  let ti = 0;
+  let ci = 0;
+  while (ti < trainStream.length && ci < cliStream.length) {
+    merged.push(trainSlots[ti] <= cliSlots[ci] ? trainStream[ti++].task : cliStream[ci++].task);
+  }
+  while (ti < trainStream.length) merged.push(trainStream[ti++].task);
+  while (ci < cliStream.length) merged.push(cliStream[ci++].task);
+  return merged;
+}
+
+function collectQueuedCliStream(
+  zone: WorkerId,
+  poolName: string,
+  pool: Pool,
+  physical: RawAllocation[],
+  queuedCliRows: CliTimelineRow[],
+  cliTimelineMap: Map<string, TimelineCliTask>,
+  now: number,
+): Array<{at: number; task: QueueTask}> {
+  if (pool.observe_only) return [];
+  const limitMin = resolveEffectiveTimeoutLimitMin(pool.qrun_policy, now);
+  const stream: Array<{at: number; task: QueueTask}> = [];
+  for (const cli of queuedCliRows) {
+    if (cli.pool !== poolName) continue;
+    const effectiveMin = Math.max(1, Math.min(cli.requested_timeout_minute ?? cli.timeout_minute, limitMin));
+    stream.push({
+      at: cli.created_at,
+      task: {
+        task_uid: `cli:${cli.task_id}`,
+        estimated_sec: effectiveMin * 60,
+        backfill_sec: effectiveMin * 60,
+        options: cliCandidateOptions(pool, physical, cli.nnodes, cli.ngpus_per_node),
+      },
+    });
+    if (!cliTimelineMap.has(cli.task_id)) {
+      cliTimelineMap.set(cli.task_id, {
+        task_id: cli.task_id, task_name: cli.task_name, user_id: cli.user_id, gitea_repo: cli.gitea_repo,
+        worker_id: zone, pool: cli.pool, status: cli.status, nnodes: cli.nnodes, ngpus_per_node: cli.ngpus_per_node,
+        timeout_minute: effectiveMin, started_at: null, finished_at: null, allocation: [],
+      });
+    }
+  }
+  return stream;
 }
 
 function parseAllocatedHosts(raw: string | null | undefined): string[] {
@@ -811,10 +861,8 @@ export async function timeline(context: Context): Promise<Timeline> {
             uncertain ||= detail.estimated_sec === null || ending <= context.now || task.phase === "CLEANING";
           }
           for (const cli of activeCliForGroup) {
-            const start_at = cli.started_at ?? cli.created_at;
-            const ending = start_at + cli.timeout_minute * 60;
+            const ending = (cli.started_at ?? cli.created_at) + cli.timeout_minute * 60;
             if (ending > context.now) release_at = Math.max(release_at, ending);
-            uncertain = true;
           }
           for (const {task, allocation: allocatedNodes} of [...activeForGroup, ...historyLeases.filter(matchesGroup)]) {
             const start_at = task.running_at ?? task.reserved_at ?? task.started_at ?? context.now;
@@ -885,7 +933,7 @@ export async function timeline(context: Context): Promise<Timeline> {
         const qTask: QueueTask = {
           task_uid: queued.task_uid,
           estimated_sec: entry.detail.estimated_sec,
-          backfill_sec: backfillEstimateSec(shapeSamples) ?? entry.detail.estimated_sec,
+          backfill_sec: backfillEstimateSec(shapeSamples),
           options: candidates.options,
         };
         if (queued.kind === "npu_smoke") {
@@ -894,57 +942,11 @@ export async function timeline(context: Context): Promise<Timeline> {
           trainStream.push({at: entry.task.queued_at ?? 0, task: qTask});
         }
       }
-      const cliStream: Array<{at: number; task: QueueTask}> = [];
-      if (!pool.observe_only) {
-        const limitMin = resolveEffectiveTimeoutLimitMin(pool.qrun_policy, context.now);
-        for (const cli of queuedCliRows) {
-          if (cli.pool !== pool_name) continue;
-          const requestedMin = cli.requested_timeout_minute ?? cli.timeout_minute;
-          const effectiveMin = Math.max(1, Math.min(requestedMin, limitMin));
-          const uid = `cli:${cli.task_id}`;
-          cliStream.push({
-            at: cli.created_at,
-            task: {
-              task_uid: uid,
-              estimated_sec: effectiveMin * 60,
-              backfill_sec: effectiveMin * 60,
-              options: cliCandidateOptions(pool, physical, states, cli.nnodes, cli.ngpus_per_node),
-            },
-          });
-          if (!cliTimelineMap.has(cli.task_id)) {
-            cliTimelineMap.set(cli.task_id, {
-              task_id: cli.task_id,
-              task_name: cli.task_name,
-              user_id: cli.user_id,
-              gitea_repo: cli.gitea_repo,
-              worker_id: zone,
-              pool: cli.pool,
-              status: cli.status,
-              nnodes: cli.nnodes,
-              ngpus_per_node: cli.ngpus_per_node,
-              timeout_minute: effectiveMin,
-              started_at: null,
-              finished_at: null,
-              allocation: [],
-            });
-          }
-        }
-      }
-      const nonSmokeQueue: QueueTask[] = [];
-      let ti = 0;
-      let ci = 0;
-      while (ti < trainStream.length && ci < cliStream.length) {
-        if (trainStream[ti].at <= cliStream[ci].at) {
-          nonSmokeQueue.push(trainStream[ti++].task);
-        } else {
-          nonSmokeQueue.push(cliStream[ci++].task);
-        }
-      }
-      while (ti < trainStream.length) nonSmokeQueue.push(trainStream[ti++].task);
-      while (ci < cliStream.length) nonSmokeQueue.push(cliStream[ci++].task);
-      const scheduleQueues: QueueTask[][] = [];
-      if (nonSmokeQueue.length) scheduleQueues.push(nonSmokeQueue);
-      if (smokeQueue.length) scheduleQueues.push(smokeQueue);
+      const nonSmokeQueue = mergeOrderedStreams(
+        trainStream,
+        collectQueuedCliStream(zone, pool_name, pool, physical, queuedCliRows, cliTimelineMap, context.now),
+      );
+      const scheduleQueues = [nonSmokeQueue, smokeQueue].filter(q => q.length > 0);
       for (const {projection, groupIndexes} of projectSchedule(scheduleQueues, states, context.now)) {
         projections.push(projection);
         for (const index of groupIndexes) rows[index].dashed_blocks.push(projection);

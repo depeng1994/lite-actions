@@ -351,9 +351,11 @@ class Router:
         self.state = JobState(self.root)
         self._duration_lock = threading.Lock()
         self._duration_samples = (
-            self.state.read_duration_samples(limit_per_key=BACKFILL_ESTIMATE_WINDOW)
-            if not self.is_test and hasattr(self.state, "read_duration_samples")
-            else {}
+            {}
+            if self.is_test
+            else self.state.read_duration_samples(
+                limit_per_key=BACKFILL_ESTIMATE_WINDOW
+            )
         )
         self.quarantine_enabled = False
         self.supervisor = None
@@ -1380,22 +1382,17 @@ class Router:
         return min(requested_min, limit_min) * 60
 
     def _record_duration_sample(self, record):
-        if getattr(self, "is_test", False):
-            return
         samples_map = getattr(self, "_duration_samples", None)
-        if samples_map is None:
+        if getattr(self, "is_test", False) or samples_map is None:
             return
         extracted = extract_pass_duration(record)
         if extracted is None:
             return
         sample_key, duration = extracted
-        lock = getattr(self, "_duration_lock", None)
-        with lock if lock is not None else nullcontext():
-            bucket = samples_map.get(sample_key)
-            if bucket is None:
-                bucket = deque(maxlen=BACKFILL_ESTIMATE_WINDOW)
-                samples_map[sample_key] = bucket
-            bucket.append(duration)
+        with getattr(self, "_duration_lock", None) or nullcontext():
+            samples_map.setdefault(
+                sample_key, deque(maxlen=BACKFILL_ESTIMATE_WINDOW)
+            ).append(duration)
 
     def _historical_duration_seconds(self, item, *, record=None):
         samples_map = getattr(self, "_duration_samples", None)
@@ -1403,41 +1400,17 @@ class Router:
             return None
         sample_key = duration_sample_key(
             item,
-            (record or {}).get("run") if isinstance(record, dict) else None,
-            repo=str((record or {}).get("repo") or "")
-            if isinstance(record, dict)
-            else "",
+            record.get("run") if isinstance(record, dict) else None,
+            repo=str(record.get("repo") or "") if isinstance(record, dict) else "",
         )
         if sample_key is None:
             return None
-        lock = getattr(self, "_duration_lock", None)
-        with lock if lock is not None else nullcontext():
+        with getattr(self, "_duration_lock", None) or nullcontext():
             vals = list(samples_map.get(sample_key) or ())
         if len(vals) < BACKFILL_ESTIMATE_MIN_SAMPLES:
             return None
         vals.sort()
-        idx = max(
-            0,
-            min(
-                len(vals) - 1,
-                math.ceil(BACKFILL_ESTIMATE_PERCENTILE * len(vals)) - 1,
-            ),
-        )
-        return int(vals[idx])
-
-    def _backfill_duration_seconds(self, case, pool_cfg, now, *, record=None):
-        raw = self._effective_execution_timeout_seconds(
-            case, pool_cfg, now, record=record
-        )
-        if case.get("kind") == "cli":
-            return raw
-        item = (
-            record.get("item")
-            if isinstance(record, dict) and isinstance(record.get("item"), dict)
-            else case
-        )
-        est = self._historical_duration_seconds(item, record=record)
-        return min(est, raw) if est is not None else raw
+        return int(vals[math.ceil(BACKFILL_ESTIMATE_PERCENTILE * len(vals)) - 1])
 
     def _record_end_time(self, record, pool_cfg, now):
         phase = record.get("phase")
@@ -1528,11 +1501,24 @@ class Router:
             >= BACKFILL_MAX_BYPASS
         ):
             return None
-        t_est = self._backfill_duration_seconds(case, pool_cfg, now, record=record)
+        t_eff = self._effective_execution_timeout_seconds(
+            case, pool_cfg, now, record=record
+        )
+        is_cli = case.get("kind") == "cli"
+        est = (
+            None
+            if is_cli
+            else self._historical_duration_seconds(
+                record["item"]
+                if isinstance(record, dict) and "item" in record
+                else case,
+                record=record,
+            )
+        )
+        t_est = min(est, t_eff) if est is not None else t_eff
         if now + t_est + BACKFILL_BUFFER_SECONDS > same.shadow_time:
             return None
-        clamp_sec = t_est if case.get("kind") == "cli" else None
-        return cross, clamp_sec, True
+        return cross, (t_est if is_cli else None), True
 
     def _record_backfill_launch(
         self,

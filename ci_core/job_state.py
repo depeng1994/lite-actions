@@ -180,24 +180,33 @@ def queue_identity(record):
     return item.get("target_pool"), item.get("kind")
 
 
+def _is_test_worker(worker) -> bool:
+    if not isinstance(worker, str):
+        return False
+    from ci_core.contract import parse_worker_identity
+
+    try:
+        return bool(parse_worker_identity(worker)["is_test"])
+    except ValueError:
+        return False
+
+
 def duration_sample_key(
     item: dict, run: dict | None = None, *, repo: str = ""
 ) -> tuple[str, str, str, int, int] | None:
-    if not isinstance(item, dict) or item.get("kind") not in {"train", "npu_smoke"}:
+    if item.get("kind") not in {"train", "npu_smoke"}:
         return None
     test_id = item.get("test_id")
     pool = item.get("target_pool") or item.get("pool")
-    resources = item.get("resources") if isinstance(item.get("resources"), dict) else {}
-    nodes, devices = resources.get("nodes"), resources.get("devices_per_node")
-    if (
-        not isinstance(test_id, str)
-        or not test_id
-        or not isinstance(pool, str)
-        or not pool
-        or type(nodes) is not int
-        or nodes < 1
-        or type(devices) is not int
-        or devices < 1
+    res = item.get("resources") or {}
+    nodes, devices = res.get("nodes"), res.get("devices_per_node")
+    if not (
+        test_id
+        and pool
+        and type(nodes) is int
+        and nodes > 0
+        and type(devices) is int
+        and devices > 0
     ):
         return None
     raw_repo = (
@@ -207,46 +216,30 @@ def duration_sample_key(
         or ""
     )
     model = str(raw_repo).rsplit("/", 1)[-1].strip().lower()
-    if not model:
-        return None
-    return (model, test_id, pool, nodes, devices)
+    return (model, test_id, pool, nodes, devices) if model else None
 
 
 def extract_pass_duration(
     record: dict,
 ) -> tuple[tuple[str, str, str, int, int], int] | None:
-    if not isinstance(record, dict) or record.get("reconciled"):
+    if record.get("reconciled") or (record.get("report") or {}).get("status") != "PASS":
         return None
-    report = record.get("report")
-    if not isinstance(report, dict) or report.get("status") != "PASS":
+    item = record.get("item") or {}
+    if _is_test_worker(item.get("worker")):
         return None
-    item = record.get("item")
-    if not isinstance(item, dict):
-        return None
-    worker = item.get("worker")
-    if isinstance(worker, str):
-        from ci_core.contract import parse_worker_identity
-
-        try:
-            if parse_worker_identity(worker)["is_test"]:
-                return None
-        except ValueError:
-            pass
     key = duration_sample_key(
-        item,
-        record.get("run") if isinstance(record.get("run"), dict) else None,
-        repo=str(record.get("repo") or ""),
+        item, record.get("run"), repo=str(record.get("repo") or "")
     )
-    if key is None:
-        return None
-    pts = record.get("phase_timestamps")
-    if not isinstance(pts, dict):
-        return None
+    pts = record.get("phase_timestamps") or {}
     start = pts.get("RUNNING")
     if not isinstance(start, (int, float)):
         start = pts.get("RESERVED")
     end = pts.get("FINISHED")
-    if not isinstance(start, (int, float)) or not isinstance(end, (int, float)):
+    if (
+        key is None
+        or not isinstance(start, (int, float))
+        or not isinstance(end, (int, float))
+    ):
         return None
     duration = int(end - start)
     return (key, duration) if duration > 0 else None
@@ -279,19 +272,14 @@ def workflow_order_key(identity):
 
 def _skip_workflow_priority(record):
     item = record.get("item", {})
-    kind = item.get("kind")
-    if kind in {"worker_probe", "test_worker_deploy", "test_worker_cleanup", "cli"}:
+    if item.get("kind") in {
+        "worker_probe",
+        "test_worker_deploy",
+        "test_worker_cleanup",
+        "cli",
+    }:
         return True
-    worker = item.get("worker")
-    if isinstance(worker, str):
-        from ci_core.contract import parse_worker_identity
-
-        try:
-            if parse_worker_identity(worker)["is_test"]:
-                return True
-        except ValueError:
-            pass
-    return False
+    return _is_test_worker(item.get("worker"))
 
 
 def _queue_sort_key(kv):
@@ -937,18 +925,12 @@ class JobState:
             ).fetchall()
         for (record_json,) in rows:
             try:
-                rec = json.loads(record_json)
+                extracted = extract_pass_duration(json.loads(record_json))
             except ValueError:
                 continue
-            extracted = extract_pass_duration(rec)
-            if extracted is None:
-                continue
-            key, duration = extracted
-            bucket = samples.get(key)
-            if bucket is None:
-                bucket = deque(maxlen=limit_per_key)
-                samples[key] = bucket
-            bucket.append(duration)
+            if extracted is not None:
+                key, duration = extracted
+                samples.setdefault(key, deque(maxlen=limit_per_key)).append(duration)
         return samples
 
     def update(self, key: str, **fields) -> dict:
