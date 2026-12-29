@@ -12,9 +12,10 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from ci_core.contract import validate_cli_payload
+from ci_core.contract import CLI_MAX_TIMEOUT_MINUTES, validate_cli_payload
 from ci_core.control_tasks import ControlCenterTaskClient
 from ci_core.egress_policy import Egress
 from ci_core.gitcode import MultiPlatformClient
@@ -139,6 +140,20 @@ class FakeControlServer:
             self.tasks[task_id]["cancel_requested"] = True
             self.tasks[task_id]["status"] = "cancelling"
 
+    def set_admin_timeout(self, task_id: str, timeout_minute: int | None) -> None:
+        with self.lock:
+            task = self.tasks[task_id]
+            task["admin_timeout_minute"] = timeout_minute
+            task["timeout_change_count"] = (
+                int(task.get("timeout_change_count") or 0) + 1
+            )
+            if timeout_minute is not None and task["status"] in {
+                "staging",
+                "running",
+                "cancelling",
+            }:
+                task["timeout_minute"] = timeout_minute
+
     def handle(self, method: str, path: str, body: dict | None = None) -> dict:
         with self.lock:
             if method == "GET" and path == "/api/v1/worker/tasks":
@@ -167,12 +182,15 @@ class FakeControlServer:
                     "ok": True,
                     "status": task["status"],
                     "cancel_requested": task["cancel_requested"],
+                    "timeout_change_count": int(task.get("timeout_change_count") or 0),
                 }
-                if (
-                    payload.get("status") == "staging"
-                    and self.staging_timeout_minute is not None
-                ):
-                    resp["timeout_minute"] = self.staging_timeout_minute
+                if "admin_timeout_minute" in task:
+                    resp["admin_timeout_minute"] = task["admin_timeout_minute"]
+                if payload.get("status") == "staging":
+                    if task.get("admin_timeout_minute") is not None:
+                        resp["timeout_minute"] = task["admin_timeout_minute"]
+                    elif self.staging_timeout_minute is not None:
+                        resp["timeout_minute"] = self.staging_timeout_minute
                 return resp
         raise AssertionError(f"unexpected request: {method} {path}")
 
@@ -365,11 +383,17 @@ class CliTaskDispatchST(unittest.TestCase):
             self.assertEqual(rec["report"]["status"], "PASS")
             # CLI tasks use cli_tasks as single source of truth and never leak into legacy telemetry.
             self.assertEqual(router.control_view()["records"], {})
-            # Prepare uses full lease TTL (+780s margin) and user-only identity; run uses execution timeout.
+            # Prepare/run use the 1440m ceiling on the host agent so Router can
+            # dynamically extend or shorten live deadlines; effective timeout stays in runtime.
             self.assertEqual(prepare_payloads[0]["user"], task["user_id"])
             self.assertNotIn("uid", prepare_payloads[0])
-            self.assertEqual(prepare_payloads[0]["timeout_seconds"], 30 * 60 + 780)
-            self.assertEqual(run_payloads[0]["timeout_seconds"], 30 * 60)
+            self.assertEqual(
+                prepare_payloads[0]["timeout_seconds"],
+                CLI_MAX_TIMEOUT_MINUTES * 60 + 780,
+            )
+            self.assertEqual(
+                run_payloads[0]["timeout_seconds"], CLI_MAX_TIMEOUT_MINUTES * 60
+            )
             self.assertEqual(
                 run_payloads[0]["env"],
                 {
@@ -500,6 +524,8 @@ class CliTaskDispatchST(unittest.TestCase):
                 server = FakeControlServer([task], staging_timeout_minute=cc_timeout)
                 seen_prepare_timeouts: list[int] = []
                 seen_run_timeouts: list[int] = []
+                seen_deadlines: list[tuple[float, int, str] | None] = []
+                router_ref: list[Router] = []
 
                 def fake_run(host, script, timeout=90, check=True, stdin=None):
                     action, payload = _parse_agent_cmd(script)
@@ -510,6 +536,10 @@ class CliTaskDispatchST(unittest.TestCase):
                         return _ssh_json({"stage_a_ms": 100})
                     if action == "run":
                         seen_run_timeouts.append(payload["timeout_seconds"])
+                        if router_ref and payload.get("rank") == 0:
+                            r = router_ref[0]
+                            k = next(iter(r.state.read()))
+                            seen_deadlines.append(r._cli_run_deadline(k))
                         return _ssh_json({"stage_b_ms": 100})
                     if action == "finalize":
                         return _ssh_json(
@@ -528,17 +558,26 @@ class CliTaskDispatchST(unittest.TestCase):
                     ),
                     patch("ci_core.transport.run", side_effect=fake_run),
                     patch("ci_core.config.time.time", return_value=busy_ts),
+                    patch("ci_core.router.time.time", return_value=busy_ts),
                 ):
                     router = _make_router(root, server)
+                    router_ref.append(router)
                     rec = _drive_until_reported(router)
 
                 self.assertEqual(rec["report"]["status"], "PASS")
+                self.assertEqual(len(seen_deadlines), 1)
+                self.assertIsNotNone(seen_deadlines[0])
+                self.assertEqual(seen_deadlines[0][1], expected_min)
                 self.assertEqual(
                     seen_prepare_timeouts,
-                    [expected_min * 60 + 780, expected_min * 60 + 780],
+                    [
+                        CLI_MAX_TIMEOUT_MINUTES * 60 + 780,
+                        CLI_MAX_TIMEOUT_MINUTES * 60 + 780,
+                    ],
                 )
                 self.assertEqual(
-                    seen_run_timeouts, [expected_min * 60, expected_min * 60]
+                    seen_run_timeouts,
+                    [CLI_MAX_TIMEOUT_MINUTES * 60, CLI_MAX_TIMEOUT_MINUTES * 60],
                 )
 
     def test_worker_restart_cancels_orphaned_cli_task_releases_lease_and_preserves_nodes(
@@ -1011,5 +1050,235 @@ class CliTaskDispatchST(unittest.TestCase):
                     router.tick()
                     self.assertEqual(coord.all_active_leases(), [])
                     self.assertEqual(reconcile_cancel_hosts, [hosts[0]])
+                finally:
+                    router.close()
+
+    def _run_live_cli_timeout_scenario(
+        self, task: dict, *, qrun_policy: dict | None = None, on_running=None
+    ) -> tuple[dict, FakeControlServer, list[int], list[int], list[str]]:
+        """Run a 1-node CLI task with controllable virtual clock until remote cancel/report."""
+        clock = [1797470520.0]  # 2026-12-17 09:22 +08:00 (Thursday busy hour)
+        in_run, stop_run = threading.Event(), threading.Event()
+        prep_timeouts: list[int] = []
+        run_timeouts: list[int] = []
+        cancel_reasons: list[str] = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _configure_pools(
+                root, assets_groups=("209", "209"), qrun_policy=qrun_policy
+            )
+            server = FakeControlServer([task])
+
+            def fake_run(host, script, timeout=90, check=True, stdin=None):
+                action, payload = _parse_agent_cmd(script)
+                if action == "prepare":
+                    prep_timeouts.append(payload["timeout_seconds"])
+                    return _ssh_json({"stage_a_ms": 20})
+                if action == "run":
+                    run_timeouts.append(payload["timeout_seconds"])
+                    in_run.set()
+                    stop_run.wait(timeout=5.0)
+                    return _ssh_json({"exit_code": 137, "stage_b_ms": 20}, rc=137)
+                if action == "cancel":
+                    cancel_reasons.append(str(payload.get("reason")))
+                    stop_run.set()
+                    return _ssh_json({"lease_released": True})
+                if action == "finalize":
+                    return _ssh_json(
+                        {
+                            "lease_released": True,
+                            "stage_c_ms": 20,
+                            "result_dir": "/tmp/out/node0",
+                        }
+                    )
+                return _ssh_json({"ok": True})
+
+            with (
+                patch.dict(
+                    os.environ,
+                    {"LITE_ACTIONS_RESOURCE_LOCK_ROOT": str(root / "locks")},
+                ),
+                patch("ci_core.transport.run", side_effect=fake_run),
+                patch("ci_core.router.time.time", side_effect=lambda: clock[0]),
+                patch("ci_core.executor.time.time", side_effect=lambda: clock[0]),
+                patch("ci_core.config.time.time", side_effect=lambda: clock[0]),
+            ):
+                router = _make_router(root, server)
+                try:
+                    deadline = time.monotonic() + 5.0
+                    while not in_run.is_set() and time.monotonic() < deadline:
+                        router.tick()
+                        time.sleep(0.02)
+                    self.assertTrue(in_run.is_set())
+                    if on_running is not None:
+                        on_running(router, server, clock, cancel_reasons)
+                    rec = _drive_until_reported(router, timeout=6.0)
+                finally:
+                    stop_run.set()
+                    router.close()
+        return rec, server, prep_timeouts, run_timeouts, cancel_reasons
+
+    def test_admin_timeout_shorten_while_running_triggers_timed_out_not_cancelled(
+        self,
+    ) -> None:
+        """ST: admin shortening a running CLI task triggers TIMED_OUT (rc=124) and ignores stale async progress replies."""
+        task = {
+            **_sample_cli_task("20261229-100001-a00888888-sh01", nnodes=1),
+            "commands": {"0": "sleep 3600"},
+            "env": {"global": {}, "nodes": {}},
+            "timeout_minute": 60,
+        }
+
+        def shorten(router, server, clock, _cancel_reasons):
+            server.set_admin_timeout(task["task_id"], 1)
+            router.poll_external()
+            # A stale async progress response with an older timeout_change_count (0 < 1) must NOT clobber 1m.
+            key, rec = next(iter(router.state.read().items()))
+            router._sync_cli_timeout_state(
+                key, rec, None, 60, has_admin=True, change_count=0
+            )
+            self.assertEqual(router.state.get(key)["cli_admin_timeout_minute"], 1)
+            clock[0] += 65.0
+
+        rec, server, _, _, cancel_reasons = self._run_live_cli_timeout_scenario(
+            task, on_running=shorten
+        )
+        self.assertIn("timed_out", cancel_reasons)
+        self.assertEqual(rec["report"]["status"], "TIMED_OUT")
+        self.assertEqual(rec["report"]["exit_code"], 124)
+        self.assertEqual(server.tasks[task["task_id"]]["status"], "timed_out")
+        self.assertTrue(
+            any(
+                "RUNTIME_LIMIT_EXCEEDED limit=1m source=admin" in line
+                for line in rec["report"]["last_20_lines"]
+            ),
+            rec["report"]["last_20_lines"],
+        )
+
+    def test_admin_timeout_extend_beyond_busy_ceiling_survives_policy_and_expires_at_admin_limit(
+        self,
+    ) -> None:
+        """ST: admin 90m override survives 30m busy ceiling with 1440m remote fallback and expires at 90m."""
+        policy = {
+            "day_timeout_min": 30,
+            "night_timeout_min": 180,
+            "night_start_hour": 22,
+            "night_end_hour": 9,
+        }
+        task = {
+            **_sample_cli_task("20261229-100002-a00888888-ex01", nnodes=1),
+            "commands": {"0": "sleep 7200"},
+            "env": {"global": {}, "nodes": {}},
+            "timeout_minute": 60,
+            "admin_timeout_minute": 90,
+        }
+
+        def advance(router, _server, clock, cancel_reasons):
+            live_rec = next(iter(router.state.read().values()))
+            self.assertEqual(live_rec["runtime"]["execution_timeout_seconds"], 90 * 60)
+            # Past 30m busy ceiling (at 45m): must NOT be terminated.
+            clock[0] += 45 * 60.0
+            time.sleep(0.7)
+            self.assertEqual(cancel_reasons, [])
+            # Past 90m admin limit (at 91m): must terminate as TIMED_OUT.
+            clock[0] += 46 * 60.0
+
+        rec, _, prep_to, run_to, cancel_reasons = self._run_live_cli_timeout_scenario(
+            task, qrun_policy=policy, on_running=advance
+        )
+        self.assertEqual(prep_to, [CLI_MAX_TIMEOUT_MINUTES * 60 + 780])
+        self.assertEqual(run_to, [CLI_MAX_TIMEOUT_MINUTES * 60])
+        self.assertIn("timed_out", cancel_reasons)
+        self.assertEqual(rec["report"]["status"], "TIMED_OUT")
+        self.assertEqual(rec["report"]["exit_code"], 124)
+        self.assertTrue(
+            any(
+                "RUNTIME_LIMIT_EXCEEDED limit=90m source=admin" in line
+                for line in rec["report"]["last_20_lines"]
+            ),
+            rec["report"]["last_20_lines"],
+        )
+
+    def test_admin_timeout_survives_requeue_and_is_not_clamped_by_backfill(
+        self,
+    ) -> None:
+        """ST: admin timeout persists across prelaunch requeue and backfill never clamps it into a smaller hole."""
+        policy = {
+            "day_timeout_min": 30,
+            "night_timeout_min": 180,
+            "night_start_hour": 22,
+            "night_end_hour": 9,
+        }
+        busy_ts = 1797470520.0
+        task = {
+            **_sample_cli_task("20261229-100003-a00888888-bf01", nnodes=1),
+            "commands": {"0": "echo ok"},
+            "env": {"global": {}, "nodes": {}},
+            "timeout_minute": 60,
+            "admin_timeout_minute": 90,
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _configure_pools(root, assets_groups=("209", "209"), qrun_policy=policy)
+            server = FakeControlServer([task])
+            with (
+                patch.dict(
+                    os.environ,
+                    {"LITE_ACTIONS_RESOURCE_LOCK_ROOT": str(root / "locks")},
+                ),
+                patch("ci_core.config.time.time", return_value=busy_ts),
+            ):
+                router = _make_router(root, server)
+                try:
+                    router.receive(router.client.running_workflows())
+                    key, rec = next(iter(router.state.read().items()))
+                    self.assertEqual(rec["cli_admin_timeout_minute"], 90)
+                    pool_cfg = router.pools["pool_blue"]
+                    case = router._build_runtime_case(rec["item"], rec)
+                    queue = ("pool_blue", "cli")
+                    # Head 16P job shadow_time is 50m from now: 90m admin timeout must NOT be clamped to fit.
+                    head_res = {
+                        queue: (
+                            "head-16p",
+                            {},
+                            SimpleNamespace(
+                                shield_keys=frozenset(),
+                                shadow_time=busy_ts + 50 * 60.0,
+                                atomic_release=False,
+                            ),
+                        )
+                    }
+                    records = {"head-16p": {"bypass_count": 0}, key: rec}
+                    self.assertIsNone(
+                        router._backfill_plan(
+                            case, rec, queue, pool_cfg, head_res, records, busy_ts
+                        )
+                    )
+                    # Without admin override, the same 60m task is capped by 30m busy policy and fits the 50m hole.
+                    rec_no_admin = {**rec, "cli_admin_timeout_minute": None}
+                    plan = router._backfill_plan(
+                        case, rec_no_admin, queue, pool_cfg, head_res, records, busy_ts
+                    )
+                    self.assertIsNotNone(plan)
+                    self.assertEqual(plan[1], 30 * 60)
+
+                    # Simulate prelaunch requeue via _complete_active: cli_admin_timeout_minute must survive.
+                    fut = router.training.submit(
+                        lambda: {"allocation": [], "until": busy_ts + 60}
+                    )
+                    fut.result()
+                    router.state.update(
+                        key, phase="STAGING", cli_effective_timeout_minute=90
+                    )
+                    router.active[key] = (fut, threading.Event(), task["task_id"])
+                    router._complete_active()
+                    requeued = router.state.get(key)
+                    self.assertEqual(requeued["phase"], "QUEUED")
+                    self.assertIsNone(requeued["cli_effective_timeout_minute"])
+                    self.assertEqual(requeued["cli_admin_timeout_minute"], 90)
+                    adjusted = router._apply_cli_dispatch_timeout(key, case, rec["run"])
+                    self.assertEqual(adjusted["execution_timeout_seconds"], 90 * 60)
                 finally:
                     router.close()

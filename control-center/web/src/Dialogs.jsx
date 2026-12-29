@@ -464,11 +464,9 @@ export function CopyCode({ value, className = "", title }) {
   </span>;
 }
 
-export function CliCommandsPreview({ task, className = "", showNote = false }) {
+export function CliCommandsPreview({ task, className = "" }) {
   const entries = Object.entries(task?.commands || {});
-  if (!entries.length) {
-    return showNote ? <p className="subtle cli-commands-note">执行命令与环境变量仅管理员登录后可见。</p> : null;
-  }
+  if (!entries.length) return null;
   return <div className={`cli-commands-preview ${className}`.trim()} aria-label="执行命令">
     <div className="subtle">执行命令（环境变量 {cliEnvCount(task.env)} 项）</div>
     {entries.map(([rank, cmd]) => <pre key={rank} className="cli-command-line"><code>rank {rank}: {cmd}</code></pre>)}
@@ -562,7 +560,7 @@ export function CliTaskTimelineDetail({
         ["最大占用卡数", <span key="cards" className="mono">{maxCards} 卡（{task.nnodes ?? 1} 节点 × {task.ngpus_per_node ?? 8} 卡/节点）</span>],
         ["分配节点", <span key="nodes" className="mono">{formatAllocatedNodes(task.allocated_nodes)}</span>],
         ...(block ? [["当前探测占用", <span key="occ" className="mono">{formatOccupantsTooltip(block.occupants) || target?.label || "—"}</span>]] : []),
-        ["超时上限", <span key="to" className="mono">{task.timeout_minute != null ? `${task.timeout_minute} 分钟` : "—"}</span>],
+        ["超时上限", <span key="to" className="mono">{task.admin_timeout_minute != null ? `${task.admin_timeout_minute} 分钟（管理员锁定）` : (task.timeout_minute != null ? `${task.timeout_minute} 分钟` : "—")}</span>],
         ["资源组", <span key="ag" className="mono">{task.assets_group || "—"}</span>],
         ["退出码", <span key="ec" className="mono">{formatCliExitCodes(task.exit_codes)}</span>],
         ["产物目录", <CopyCode key="dir" value={task.result_dir} title={task.result_dir || undefined} />],
@@ -840,6 +838,70 @@ export function QrunPolicyDialog({ target, currentPolicy, close, save }) {
         {error && <p role="alert" className="form-error span-two">{error}</p>}
       </div>
       <DialogActions close={close}><button className="button primary" type="submit">保存策略</button></DialogActions>
+    </form>
+  </Dialog>;
+}
+
+const TIMEOUT_PRESETS = [30, 60, 120, 240, 480, 1440];
+
+export function CliTimeoutDialog({ task, close, save }) {
+  const [rawMinutes, setRawMinutes] = useState(String(task.admin_timeout_minute ?? task.timeout_minute ?? 30));
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [error, setError] = useState("");
+  const isRunning = task.status === "running";
+  const elapsedMin = isRunning && task.started_at != null ? Math.max(0, Math.floor((Date.now() - task.started_at * 1000) / 60000)) : null;
+  const parsed = /^\d+$/.test(rawMinutes.trim()) ? Number(rawMinutes.trim()) : null;
+  const validMinutes = parsed != null && parsed >= 1 && parsed <= 1440 ? parsed : null;
+  const requestedMin = task.requested_timeout_minute ?? task.timeout_minute;
+  const fallbackMin = requestedMin != null && task.pool_timeout_limit_minute != null
+    ? Math.min(requestedMin, task.pool_timeout_limit_minute) : (requestedMin ?? task.pool_timeout_limit_minute ?? null);
+  const willExpire = isRunning && elapsedMin != null && validMinutes != null && validMinutes <= elapsedMin;
+  const clearWillExpire = isRunning && elapsedMin != null && fallbackMin != null && fallbackMin <= elapsedMin;
+  const setVal = (v) => { setRawMinutes(v); setConfirmClear(false); setError(""); };
+  const expireMsg = confirmClear
+    ? `清除管理员设置后将回退为 ${fallbackMin} 分钟，不大于已运行时长（${elapsedMin} 分钟），任务将立即被判超时并终止。`
+    : willExpire ? `该值（${validMinutes} 分钟）不大于任务已运行时长（${elapsedMin} 分钟），保存后任务将立即被判超时并终止。` : "";
+
+  return <Dialog title="设置任务最终超时" subtitle={`${task.task_id} · ${task.task_name || ""}`.trim()} close={close}>
+    <form onSubmit={(event) => {
+      event.preventDefault();
+      if (validMinutes == null) return setError("最终超时必须为 1–1440 的整数（分钟）。");
+      save(validMinutes);
+    }}>
+      <div className="form-fields">
+        <Details entries={[
+          ["任务状态", <Status key="st" value={cliStatusLabel(task.status)} />],
+          ["用户提交", <span key="req" className="mono">{requestedMin != null ? `${requestedMin} 分钟` : "—"}</span>],
+          ["池当前上限", <span key="pool" className="mono">{task.pool_timeout_limit_minute != null ? `${task.pool_timeout_limit_minute} 分钟` : "—"}</span>],
+          ["当前管理员锁定", <span key="adm" className="mono">{task.admin_timeout_minute != null ? `${task.admin_timeout_minute} 分钟${task.admin_timeout_by ? ` (by ${task.admin_timeout_by})` : ""}` : "未设置"}</span>],
+          ...(elapsedMin != null ? [["已运行时长", <span key="el" className="mono">{elapsedMin} 分钟</span>]] : []),
+        ]} />
+        <label>最终超时时间（1–1440 分钟）
+          <input type="number" min={1} max={1440} step={1} required value={rawMinutes} onChange={(event) => setVal(event.target.value)} />
+        </label>
+        <div className="timeout-presets" role="group" aria-label="常用超时档位">
+          {TIMEOUT_PRESETS.map((minutes) => (
+            <button key={minutes} type="button" className={`button small ${validMinutes === minutes ? "primary" : ""}`}
+              onClick={() => setVal(String(minutes))}>
+              {minutes >= 60 && minutes % 60 === 0 ? `${minutes / 60}h (${minutes}m)` : `${minutes}m`}
+            </button>
+          ))}
+        </div>
+        <p className="subtle">管理员设置的最终超时优先级最高，将完全覆盖用户提交的超时和设备池忙闲时上限；清除后恢复原有计算规则。</p>
+        {expireMsg && <div className="callout warning" role="alert"><Warning size={20} /><p>{expireMsg}</p></div>}
+        {error && <p role="alert" className="form-error">{error}</p>}
+      </div>
+      <DialogActions close={close}>
+        {task.admin_timeout_minute != null && (
+          <button type="button" className={`button ${confirmClear ? "danger" : ""}`}
+            onClick={() => (clearWillExpire && !confirmClear ? setConfirmClear(true) : save(null))}>
+            {confirmClear ? "确认清除并立即超时终止" : "清除管理员设置"}
+          </button>
+        )}
+        <button className={`button ${willExpire ? "danger" : "primary"}`} type="submit">
+          {willExpire ? "保存并立即超时终止" : "保存最终超时"}
+        </button>
+      </DialogActions>
     </form>
   </Dialog>;
 }

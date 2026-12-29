@@ -1,5 +1,5 @@
 import {installation, supportsCancel} from "./cancelPlatform";
-import {isPublicRepo, modelMap} from "../modelMap";
+import {modelMap} from "../modelMap";
 import {type Context, HttpError} from "../router";
 import type {SqlStatement} from "../storage/sqlStore";
 import type {CaseKind, CliTaskStatus, DeviceGroup, ModelRepo, ModelTab, OccupancyBlock, OccupancyOccupant, Phase, Projection, Provider, TaskDetail, TaskSummary, Timeline, TimelineCliTask, WorkflowList, WorkflowResult, WorkflowRow, WorkerId} from "../types/api";
@@ -39,18 +39,19 @@ function allocation(row: TaskRow): RawAllocation[] {
 function canCancel(context: Context, provider: Provider, repo: string): boolean {
   return supportsCancel(context.env, provider, repo);
 }
-function repoVisible(context: Context, provider: string, repo: string): boolean {
-  // The tasks and runs of a repository marked authenticated are shown to signed-in readers only.
-  return Boolean(context.principal) || isPublicRepo(provider as Provider, repo);
-}
 
-async function summaries(context: Context, rows: TaskRow[], preloadedSamples?: Map<string, number[]>): Promise<TaskSummary[]> {
+async function summaries(
+  context: Context,
+  rows: TaskRow[],
+  preloadedSamples?: Map<string, number[]>,
+  revealHost = true,
+): Promise<TaskSummary[]> {
   const samples = preloadedSamples ?? await estimates(context.env.DB, rows);
   const nodes = new Map<string, ReturnType<typeof nodeIdentity>>();
   const node = (host: string) => {
     let result = nodes.get(host);
     if (!result) {
-      result = nodeIdentity(pepper(context), host, Boolean(context.principal));
+      result = nodeIdentity(pepper(context), host, revealHost);
       nodes.set(host, result);
     }
     return result;
@@ -101,17 +102,15 @@ export async function models(context: Context) {
     SELECT logical_model,provider,repo,count(*) AS active_count FROM tasks_active GROUP BY logical_model,provider,repo
     UNION ALL SELECT DISTINCT logical_model,provider,repo,0 FROM workflow_runs
   `).all<{logical_model: string; provider: Provider; repo: string; active_count: number}>();
-  const visible = (provider: string, repo: string) => repoVisible(context, provider, repo);
   const tabs = new Map<string, ModelTab>(modelMap.models.map(model => [model.slug, {
     slug: model.slug, display_name: model.display_name,
     default: model.slug === modelMap.default_model, active_count: 0,
-    repos: model.repos.filter(repo => visible(repo.provider, repo.repo)).map(repo => ({provider: repo.provider as Provider, repo: repo.repo,
+    repos: model.repos.map(repo => ({provider: repo.provider as Provider, repo: repo.repo,
       repo_scope: repo.repo_scope as ModelRepo["repo_scope"],
       cancel_supported: canCancel(context, repo.provider as Provider, repo.repo)})),
   }]));
   for (const row of results) {
     const {logical_model: slug, provider, repo, active_count} = row;
-    if (!visible(provider, repo)) continue;
     if (!tabs.has(slug)) tabs.set(slug, {slug, display_name: slug, default: false, active_count: 0, repos: []});
     const tab = tabs.get(slug)!;
     tab.active_count += active_count;
@@ -269,12 +268,6 @@ export async function workflows(context: Context): Promise<WorkflowList> {
   if (repo) { filterClauses.push("repo=?"); filterParams.push(repo); }
   if (platform) { filterClauses.push("provider=?"); filterParams.push(platform); }
   if (pool) { filterClauses.push("EXISTS (SELECT 1 FROM json_each(pools_json) WHERE value=?)"); filterParams.push(pool); }
-  if (!context.principal) {
-    // The runs of a repository marked authenticated stay with signed-in readers.
-    for (const repo of modelMap.models.flatMap(model => model.repos).filter(repo => (repo as ModelRepo).visibility === "authenticated")) {
-      filterClauses.push("NOT (provider=? AND repo=?)"); filterParams.push(repo.provider, repo.repo);
-    }
-  }
   const filterSql = filterClauses.length ? " AND " + filterClauses.join(" AND ") : "";
 
   const metaStatements: SqlStatement[] = [
@@ -327,8 +320,7 @@ export async function workflows(context: Context): Promise<WorkflowList> {
     return {run, sequence: seq};
   }).filter(({run}) => {
     const pools = JSON.parse(run.pools_json || "[]") as string[];
-    return repoVisible(context, run.provider, run.repo) &&
-      (!model || run.logical_model === model) && (!repo || run.repo === repo) &&
+    return (!model || run.logical_model === model) && (!repo || run.repo === repo) &&
       (!platform || run.provider === platform) && (!pool || pools.includes(pool));
   });
 
@@ -442,7 +434,6 @@ export async function taskDetail(context: Context): Promise<TaskDetail> {
       if (typeof detail[field] === "number") row[field] = detail[field];
     }
   }
-  if (!repoVisible(context, row.provider, row.repo)) throw new HttpError(404, "TASK_NOT_FOUND");
   const [summary] = await summaries(context, [row]);
   return {...summary, reserved_at: row.reserved_at ?? null, staging_at: row.staging_at ?? null,
     running_at: row.running_at ?? null, cleaning_at: row.cleaning_at ?? null, duration_sec: row.duration_sec ?? null,
@@ -501,6 +492,7 @@ type CliTimelineRow = {
   task_id: string; task_name: string; user_id: string; gitea_repo: string; pool: string;
   status: CliTaskStatus; nnodes: number; ngpus_per_node: number; timeout_minute: number;
   requested_timeout_minute?: number | null;
+  admin_timeout_minute?: number | null;
   allocated_nodes_json: string; created_at: number;
   started_at: number | null; finished_at: number | null;
 };
@@ -598,7 +590,9 @@ function collectQueuedCliStream(
   const stream: Array<{at: number; task: QueueTask}> = [];
   for (const cli of queuedCliRows) {
     if (cli.pool !== poolName) continue;
-    const effectiveMin = Math.max(1, Math.min(cli.requested_timeout_minute ?? cli.timeout_minute, limitMin));
+    const effectiveMin = cli.admin_timeout_minute != null
+      ? cli.admin_timeout_minute
+      : Math.max(1, Math.min(cli.requested_timeout_minute ?? cli.timeout_minute, limitMin));
     stream.push({
       at: cli.created_at,
       task: {
@@ -677,12 +671,12 @@ export async function timeline(context: Context): Promise<Timeline> {
     db.prepare("SELECT * FROM queue_orders ORDER BY worker_id,pool_name,kind,queue_pos,task_uid"),
     db.prepare("SELECT worker_id,scope,pool_name,host_id,devices_json FROM cluster_drain_targets"),
     db.prepare(`SELECT task_id,task_name,user_id,gitea_repo,pool,status,nnodes,ngpus_per_node,timeout_minute,
-        requested_timeout_minute,allocated_nodes_json,created_at,started_at,finished_at
+        requested_timeout_minute,admin_timeout_minute,allocated_nodes_json,created_at,started_at,finished_at
       FROM cli_tasks
       WHERE status IN ('staging','running','cancelling') AND allocated_nodes_json != '[]'
       ORDER BY COALESCE(started_at,created_at) ASC, task_id ASC`),
     db.prepare(`SELECT task_id,task_name,user_id,gitea_repo,pool,status,nnodes,ngpus_per_node,timeout_minute,
-        requested_timeout_minute,allocated_nodes_json,created_at,started_at,finished_at
+        requested_timeout_minute,admin_timeout_minute,allocated_nodes_json,created_at,started_at,finished_at
       FROM cli_tasks
       WHERE status='queued'
       ORDER BY queue_priority ASC, created_at ASC, task_id ASC
@@ -714,10 +708,8 @@ export async function timeline(context: Context): Promise<Timeline> {
   const results = await db.batch(statements);
   const [health, versions, activeRows, observations, queueRows, drains, activeCliRows, queuedCliRows] = results.slice(0, 8).map(result => result.results ?? []) as unknown as
     [WorkerRow[], Revision[], TaskRow[], GroupRow[], QueueRow[], Array<{worker_id: WorkerId; scope: string; pool_name: string; host_id: string | null; devices_json: string | null}>, CliTimelineRow[], CliTimelineRow[]];
-  // The tasks of a repository marked authenticated stay with signed-in readers.
-  const visible = (rows: TaskRow[]) => rows.filter(task => repoVisible(context, task.provider, task.repo));
-  const tasks = visible(activeRows);
-  const historyTasks = historyHours > 0 ? visible((results[8]?.results ?? []) as unknown as TaskRow[]) : [];
+  const tasks = activeRows;
+  const historyTasks = historyHours > 0 ? ((results[8]?.results ?? []) as unknown as TaskRow[]) : [];
   const occupancyRows = (results[9]?.results ?? []) as unknown as Array<OccupancyBlock & {
     worker_id: WorkerId; pool_name: string; host_id: string; devices_json: string; occupants_json?: string | null;
   }>;
@@ -747,8 +739,9 @@ export async function timeline(context: Context): Promise<Timeline> {
   const latest = versions.at(-1)?.revision ?? 0;
   const latestPools = JSON.parse(versions.at(-1)?.config_json ?? "{}") as Pools;
   const activeSamples = await estimates(db, tasks);
-  const details = await summaries(context, tasks, activeSamples);
-  const historyDetails = historyTasks.length ? await summaries(context, historyTasks) : [];
+  const revealTimelineHosts = Boolean(context.principal);
+  const details = await summaries(context, tasks, activeSamples, revealTimelineHosts);
+  const historyDetails = historyTasks.length ? await summaries(context, historyTasks, undefined, revealTimelineHosts) : [];
   const byUid = new Map(tasks.map((task, i) => [task.task_uid, {task, detail: details[i], allocation: allocation(task)}]));
   const activeLeases = [...byUid.values()].filter(lease => lease.allocation.length && lease.task.phase !== "QUEUED");
   const historyLeases = historyTasks.map(task => ({task, allocation: allocation(task)}));
@@ -861,7 +854,8 @@ export async function timeline(context: Context): Promise<Timeline> {
             uncertain ||= detail.estimated_sec === null || ending <= context.now || task.phase === "CLEANING";
           }
           for (const cli of activeCliForGroup) {
-            const ending = (cli.started_at ?? cli.created_at) + cli.timeout_minute * 60;
+            const activeTimeoutMin = cli.admin_timeout_minute ?? cli.timeout_minute;
+            const ending = (cli.started_at ?? cli.created_at) + activeTimeoutMin * 60;
             if (ending > context.now) release_at = Math.max(release_at, ending);
           }
           for (const {task, allocation: allocatedNodes} of [...activeForGroup, ...historyLeases.filter(matchesGroup)]) {
@@ -896,7 +890,7 @@ export async function timeline(context: Context): Promise<Timeline> {
                 status: cli.status,
                 nnodes: cli.nnodes,
                 ngpus_per_node: cli.ngpus_per_node,
-                timeout_minute: cli.timeout_minute,
+                timeout_minute: cli.admin_timeout_minute ?? cli.timeout_minute,
                 started_at: start_at,
                 finished_at: cli.finished_at,
                 allocation: [],

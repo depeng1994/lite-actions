@@ -1,18 +1,20 @@
-import { ArrowDown, ArrowRight, ArrowSquareOut, ArrowUp, CaretUpDown, FunnelSimple, Minus, Plus } from "@phosphor-icons/react";
+import { ArrowDown, ArrowRight, ArrowSquareOut, ArrowUp, CaretUpDown, FunnelSimple, LockSimple, Minus, PencilSimple, Plus } from "@phosphor-icons/react";
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { allocationEntries, clock, plannedTime, poolId, repositories, workflowKey } from "./formal-data.js";
+import { allocationEntries, clock, dateFormatter, plannedTime, poolId, repositories, workflowKey } from "./formal-data.js";
 import { actionsUrl, computeElapsedMinutes, initialWorkflowHistorySize, queuedChildren, terminalStatuses, workflowHistoryPageSize } from "./workflows.js";
 import {
   STAGE_TIMING_SPECS,
   canCancelCliTask,
   canMoveUpCliTask,
   cliMaxCards,
+  cliStatusLabel,
   formatAllocatedNodes,
   formatCliExitCodes,
   formatStageDuration,
   validStageTiming,
 } from "./cli-tasks.js";
 import { buildQueueEntries, matchesQueueFilters, QUEUE_COLUMNS, sortQueueEntries } from "./queue-model.js";
+import { getCliTaskDetail } from "./control-api.js";
 import { CliCommandsPreview, CopyCode } from "./Dialogs.jsx";
 import { StageProportionTrack } from "./EfficiencyView.jsx";
 import { Details, Status, Tag, WorkflowTime } from "./Views.jsx";
@@ -82,13 +84,103 @@ function CasesTable({ run, config, nodes, open }) {
   </table>;
 }
 
-function CliTaskExpandedPanel({ task, go }) {
+function formatElapsedSeconds(sec) {
+  if (sec == null) return "—";
+  if (sec < 60) return `${sec} 秒`;
+  const mins = Math.round(sec / 60);
+  return `${mins} 分钟`;
+}
+
+function CliTimeoutHistoryCard({ task, access, live }) {
+  const changeCount = Number(task.timeout_change_count ?? 0);
+  const fetchKey = live && changeCount > 0 ? `${access}:${task.task_id}:${changeCount}` : null;
+  const [state, setState] = useState({ key: null, changes: [], error: "" });
+
+  useEffect(() => {
+    if (!fetchKey) return undefined;
+    let cancelled = false;
+    getCliTaskDetail(access, task.task_id)
+      .then((d) => { if (!cancelled) setState({ key: fetchKey, changes: Array.isArray(d?.timeout_changes) ? d.timeout_changes : [], error: "" }); })
+      .catch((e) => { if (!cancelled) setState({ key: fetchKey, changes: [], error: e?.message || "加载超时修改记录失败" }); });
+    return () => { cancelled = true; };
+  }, [access, task.task_id, fetchKey]);
+
+  const loading = Boolean(fetchKey && state.key !== fetchKey);
+  const changes = fetchKey ? (state.key === fetchKey ? state.changes : []) : (task.timeout_changes ?? []);
+  const requestedMin = task.requested_timeout_minute ?? task.timeout_minute;
+  const poolLimit = task.pool_timeout_limit_minute;
+
+  return <section className="cli-meta-card cli-timeout-history" aria-label="超时设置记录">
+    <div className="cli-timeout-history-head">
+      <h3>超时设置记录</h3>
+      {changeCount > 0 && <Tag tone="amber">{changeCount} 次修改</Tag>}
+    </div>
+    {loading ? <p className="subtle">正在加载超时修改记录…</p>
+      : state.error ? <p className="form-error" role="alert">{state.error}</p>
+      : !changes.length ? <p className="subtle">暂无管理员修改记录 · 当前按用户请求 {requestedMin ?? "—"} 分钟{poolLimit != null ? `与池当前上限 ${poolLimit} 分钟取小生效` : "生效"}。</p>
+      : <div className="table-scroll">
+        <table className="data-table timeout-history-table">
+          <thead><tr>
+            <th scope="col">时间</th><th scope="col">管理员</th><th scope="col">当时状态</th><th scope="col">最终超时</th><th scope="col">已运行</th>
+          </tr></thead>
+          <tbody>{changes.map((item) => {
+            const immediate = item.elapsed_sec != null && item.to_effective_minute * 60 <= item.elapsed_sec;
+            return <tr key={item.change_id} className={immediate ? "timeout-change-immediate" : undefined}>
+              <td className="mono">{dateFormatter.format(item.created_at * 1000)}</td>
+              <td><span className="mono">{item.actor_username}</span> <small className="subtle">({item.actor_role})</small></td>
+              <td>{cliStatusLabel(item.task_status)}</td>
+              <td className="mono">
+                {item.from_effective_minute} → <strong>{item.to_effective_minute}</strong> 分钟
+                {item.to_admin_minute == null && <span className="subtle">（清除管理员设置）</span>}
+                {immediate && <> <Tag tone="red">触发立即超时</Tag></>}
+              </td>
+              <td className="mono">{formatElapsedSeconds(item.elapsed_sec)}</td>
+            </tr>;
+          })}</tbody>
+        </table>
+      </div>}
+  </section>;
+}
+
+function CliTimeoutCell({ entry, canManage, open }) {
+  const info = entry.timeoutInfo;
+  if (!info || info.timeoutMinute == null) return <span className="subtle">—</span>;
+  const isAdmin = info.timeoutSource === "admin";
+  const adminTip = [
+    `管理员锁定${info.adminBy ? ` · by ${info.adminBy}` : ""}`,
+    info.requestedMin != null ? `用户请求 ${info.requestedMin} 分钟` : null,
+    info.poolLimitMin != null ? `池当前上限 ${info.poolLimitMin} 分钟` : null,
+  ].filter(Boolean).join(" · ");
+  const sub = entry.inFlight && info.remainingMinutes != null
+    ? (info.remainingMinutes === 0 ? "即将超时" : `剩余 ${info.remainingMinutes} 分钟`)
+    : entry.active && !entry.inFlight
+      ? [info.requestedMin != null && `用户 ${info.requestedMin}m`, info.poolLimitMin != null && `池上限 ${info.poolLimitMin}m`].filter(Boolean).join(" / ")
+      : isAdmin ? `管理员锁定${info.adminBy ? ` · ${info.adminBy}` : ""}` : "";
+  return <div className="queue-timeout-cell">
+    <div className="queue-timeout-main">
+      <span className="mono">{info.timeoutMinute} 分钟</span>
+      {isAdmin && <Tag tone="amber" title={adminTip}><LockSimple size={11} weight="bold" /> 管理员</Tag>}
+      {canManage && entry.active && entry.task.status !== "cancelling" && (
+        <button type="button" className="icon-button timeout-edit-btn" aria-label={`设置任务 ${entry.taskId} 超时时间`}
+          title="设置最终超时时间（管理员）" onClick={() => open({ type: "cli-timeout", taskId: entry.taskId })}>
+          <PencilSimple size={13} />
+        </button>
+      )}
+    </div>
+    {sub && <small className={entry.inFlight && info.remainingMinutes === 0 ? "timeout-soon" : undefined}>{sub}</small>}
+  </div>;
+}
+
+function CliTaskExpandedPanel({ task, access, live, go }) {
   const maxCards = cliMaxCards(task);
   const segments = STAGE_TIMING_SPECS.map((spec) => ({
     ...spec,
     value: validStageTiming(task, spec.key),
   }));
   const totalOverhead = segments.reduce((sum, item) => sum + (item.value ?? 0), 0);
+  const timeoutLabel = task.admin_timeout_minute != null
+    ? `${task.admin_timeout_minute} 分钟（管理员锁定${task.admin_timeout_by ? `，by ${task.admin_timeout_by}` : ""}）`
+    : (task.timeout_minute != null ? `${task.timeout_minute} 分钟` : "—");
 
   return <div className="cli-expanded-panel" aria-label={`CLI 任务 ${task.task_id} 详情`}>
     <section className="cli-expanded-stages">
@@ -141,7 +233,7 @@ function CliTaskExpandedPanel({ task, go }) {
           ["版本 ID", <code key="ver">{task.version_id || "—"}</code>],
           ["产物目录", <CopyCode key="dir" value={task.result_dir} title={task.result_dir || undefined} />],
           ["资源组", <span key="ag" className="mono">{task.assets_group || "—"}</span>],
-          ["超时上限", <span key="to" className="mono">{task.timeout_minute != null ? `${task.timeout_minute} 分钟` : "—"}</span>],
+          ["超时上限", <span key="to" className="mono">{timeoutLabel}</span>],
           ["退出码", <span key="ec" className="mono">{formatCliExitCodes(task.exit_codes)}</span>],
         ]} />
       </section>
@@ -155,9 +247,11 @@ function CliTaskExpandedPanel({ task, go }) {
           ["Git Ref", <span key="ref" className="mono">{task.git_ref || "—"}</span>],
           ["Commit", <code key="sha">{task.git_commit ? task.git_commit.slice(0, 12) : "—"}</code>],
         ]} />
-        <CliCommandsPreview task={task} showNote />
+        <CliCommandsPreview task={task} />
       </section>
     </div>
+
+    <CliTimeoutHistoryCard task={task} access={access} live={live} />
   </div>;
 }
 
@@ -242,7 +336,7 @@ export function QueueView({
   cases, nodes, clusterPools = [], config, cancellations, priorities, queue,
   cliTasks = [], cliTasksError = "", busyCliTaskId = null, onMoveUpCliTask,
   history, historyHasMore, historyLoaded, historyLoading, historyTotal, truncatedByCapacity, purgedNotice,
-  loadMoreHistory, onHistoryFiltersChange, canManage, open, go,
+  loadMoreHistory, onHistoryFiltersChange, canManage, access = "public", live = false, open, go,
 }) {
   const [filters, setFilters] = useState({ source: initialSource, model, repo: "", pool: "", status: "", keyword: "" });
   const [columnFilters, setColumnFilters] = useState({});
@@ -432,6 +526,11 @@ export function QueueView({
           <span className={!isWorkflow ? "mono" : undefined}>{entry.actor}</span>
           {entry.triggerSub && <small>{entry.triggerSub}</small>}
         </td>
+        <td>
+          {isWorkflow
+            ? <span className="subtle">—</span>
+            : <CliTimeoutCell entry={entry} canManage={canManage} open={open} />}
+        </td>
         <td className="case-times">
           <WorkflowTime value={entry.start} />
           <span className="subtle"> / </span>
@@ -466,7 +565,7 @@ export function QueueView({
         <td colSpan={columnCount}>
           {isWorkflow
             ? <CasesTable run={entry.run} nodes={nodes} config={config} open={open} />
-            : <CliTaskExpandedPanel task={entry.task} go={go} />}
+            : <CliTaskExpandedPanel task={entry.task} access={access} live={live} go={go} />}
         </td>
       </tr>}
     </Fragment>;

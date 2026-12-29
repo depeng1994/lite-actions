@@ -508,3 +508,92 @@ test("Pools sidebar shows resource notes uniformly across pools and supports dra
     await setNote("blue_pool", "192.0.2.1:22", "6–7", "");
   }
 });
+
+test("admin sets final CLI task timeout in #/queue and anonymous visitors can read queue task & change history without edit controls", async ({ page, browser }) => {
+  const taskId = "20261229-160000-u009-to99";
+  const digest = "sha256:" + "d".repeat(64);
+  const submit = await page.request.post("/api/v1/tasks", {
+    headers: {
+      Authorization: "Bearer browser-fixture-worker-key-host",
+      "X-Lite-User-Id": "u009",
+    },
+    data: {
+      task_id: taskId,
+      version_id: "a1b2c3d4e5f6",
+      task_name: "admin-timeout-e2e",
+      pool: "private_observe_blue",
+      nnodes: 1,
+      ngpus_per_node: 8,
+      timeout_minute: 60,
+      image_ref: `10.200.0.209:5000/u009/bench@${digest}`,
+      image_digest: digest,
+      gitea_repo: "u009/bench",
+      git_ref: `refs/runs/${taskId}`,
+      git_commit: "e".repeat(40),
+      commands: { "0": "python3 bench.py --steps 100" },
+      env: { global: { BENCH_MODE: "full" } },
+    },
+  });
+  expect(submit.status()).toBe(201);
+
+  try {
+    // 1. Anonymous user opens #/queue: sees authenticated-pool CLI task & command, but NO timeout edit button.
+    await page.goto("/#/queue");
+    const row = page.getByRole("row", { name: `CLI 任务 ${taskId}`, exact: true });
+    await expect(row).toBeVisible();
+    await expect(row).toContainText("30 分钟");
+    await expect(row.getByRole("button", { name: `设置任务 ${taskId} 超时时间` })).toHaveCount(0);
+
+    await row.click();
+    const expanded = page.locator(".cli-expanded-panel");
+    await expect(expanded).toBeVisible();
+    await expect(expanded).toContainText("python3 bench.py --steps 100");
+    await expect(expanded.locator(".cli-timeout-history")).toContainText("暂无管理员修改记录");
+
+    // 2. Admin signs in, sets final timeout to 240m via dialog, verifies badge & history timeline.
+    await loginAsSuper(page);
+    await page.reload();
+    const adminRow = page.getByRole("row", { name: `CLI 任务 ${taskId}`, exact: true });
+    await expect(adminRow).toBeVisible();
+    await adminRow.getByRole("button", { name: `设置任务 ${taskId} 超时时间` }).click();
+
+    const dialog = page.getByRole("dialog", { name: "设置任务最终超时" });
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole("button", { name: "4h (240m)" }).click();
+    await dialog.getByRole("button", { name: "保存最终超时" }).click();
+    await expect(dialog).toBeHidden();
+
+    await expect(adminRow).toContainText("240 分钟");
+    await expect(adminRow).toContainText("管理员");
+
+    await adminRow.click();
+    const adminHistory = page.locator(".cli-timeout-history");
+    await expect(adminHistory).toBeVisible();
+    await expect(adminHistory).toContainText("1 次修改");
+    await expect(adminHistory).toContainText("super");
+    await expect(adminHistory).toContainText("30 → 240 分钟");
+
+    // 3. A fresh anonymous visitor sees the updated 240m timeout & history immediately
+    // (server publicCache invalidated on write), has no edit button, and still cannot see private_observe_blue on #/cluster.
+    const anonContext = await browser.newContext();
+    try {
+      const anonPage = await anonContext.newPage();
+      await anonPage.goto("/#/queue");
+      const anonRow = anonPage.getByRole("row", { name: `CLI 任务 ${taskId}`, exact: true });
+      await expect(anonRow).toContainText("240 分钟");
+      await expect(anonRow.getByRole("button", { name: `设置任务 ${taskId} 超时时间` })).toHaveCount(0);
+      await anonRow.click();
+      await expect(anonPage.locator(".cli-timeout-history")).toContainText("30 → 240 分钟");
+      await expect(anonPage.locator(".cli-timeout-history")).toContainText("super");
+
+      await anonPage.goto("/#/cluster");
+      await expect(anonPage.locator("body")).not.toContainText("private_observe_blue");
+    } finally {
+      await anonContext.close();
+    }
+  } finally {
+    await loginAsSuper(page);
+    await page.request.post(`/api/v1/tasks/${taskId}/cancel`, { data: {} });
+    await page.request.post("/api/v1/auth/logout");
+  }
+});

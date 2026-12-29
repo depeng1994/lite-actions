@@ -26,6 +26,7 @@ from ci_core.broadcast import broadcast_job
 from ci_core.config import DEFAULT_STAGE_RETENTION_DAYS, execution_pools
 from ci_core.contract import (
     CLI_IMAGE_REF,
+    CLI_MAX_TIMEOUT_MINUTES,
     CLI_PROVIDER,
     PRELAUNCH_BUSY_EXIT,
     RANK_DISPATCH_MARKER,
@@ -39,6 +40,9 @@ from ci_core.logs import metadata, select_remote
 from ci_core.permissions import DIAGNOSTIC_DIR_MODE, DIAGNOSTIC_FILE_MODE
 from ci_core.ssh_runner import StageDiskLow, stage_root_for
 from ci_core.task_cgroup import reclaim_task_cgroup, task_cgroup
+
+_CANCEL_RETRY_INTERVAL_SEC = 15.0
+_CANCEL_ABORT_GRACE_SEC = 90.0
 
 BASE = Path(__file__).resolve().parents[1]
 CHIP_PROCESS = re.compile(r"^\|\s*(\d+)\s*([01])\s*\|\s*(\d+)\s*\|")
@@ -1641,11 +1645,22 @@ def _execute_via_agent(case: dict, run: dict, *, root: Path = BASE) -> Execution
             callback("RUNNING")
 
             exec_timeout = int(case["execution_timeout_seconds"])
-            cancel_dispatched = cancelled_by_control = False
-            with ThreadPoolExecutor(max_workers=len(nodes)) as run_exec:
+            invoke_timeout = (
+                exec_timeout
+                if is_ci
+                else max(exec_timeout, CLI_MAX_TIMEOUT_MINUTES * 60)
+            ) + 60
+            deadline_fn = None if is_ci else run.get("_ci_deadline_fn")
+            cancel_reason: str | None = None
+            cancelled_by_control = timed_out_by_control = forced_abort = False
+            cancel_at = last_retry_at = 0.0
+            release_attempts = 0
+            timeout_info: tuple[int, str] | None = None
+            run_exec = ThreadPoolExecutor(max_workers=len(nodes))
+            try:
                 pending = {
                     run_exec.submit(
-                        sr.agent_invoke, n, "run", _run_pl(n), timeout=exec_timeout + 60
+                        sr.agent_invoke, n, "run", _run_pl(n), timeout=invoke_timeout
                     ): n
                     for n in nodes
                 }
@@ -1676,22 +1691,61 @@ def _execute_via_agent(case: dict, run: dict, *, root: Path = BASE) -> Execution
                             first_error = (hid, int(nrc))
                     if not pending:
                         break
-                    reason_now = (
-                        "cancelled"
-                        if (cancel is not None and cancel.is_set())
-                        else ("sibling_failed" if first_error is not None else None)
-                    )
-                    if reason_now == "cancelled":
-                        cancelled_by_control = True
-                    if reason_now and not cancel_dispatched:
-                        cancel_dispatched = True
-                        stream.write(
-                            f"PROPAGATE_CANCEL reason={reason_now} task={task_id}\n"
-                        )
-                        stream.flush()
-                        _release(reason_now, targets=nodes, stream=stream)
+                    if cancel_reason is None:
+                        if cancel is not None and cancel.is_set():
+                            cancel_reason, cancelled_by_control = "cancelled", True
+                        elif first_error is not None:
+                            cancel_reason = "sibling_failed"
+                        elif (
+                            deadline_fn
+                            and (dl := deadline_fn())
+                            and time.time() >= dl[0]
+                        ):
+                            cancel_reason, timed_out_by_control, timeout_info = (
+                                "timed_out",
+                                True,
+                                (dl[1], dl[2]),
+                            )
+                        if cancel_reason:
+                            cancel_at = last_retry_at = time.monotonic()
+                            release_attempts = 1
+                            if timeout_info:
+                                stream.write(
+                                    f"RUNTIME_LIMIT_EXCEEDED limit={timeout_info[0]}m source={timeout_info[1]}\n"
+                                )
+                            stream.write(
+                                f"PROPAGATE_CANCEL reason={cancel_reason} task={task_id}\n"
+                            )
+                            stream.flush()
+                            _release(cancel_reason, targets=nodes, stream=stream)
+                    else:
+                        now_mono = time.monotonic()
+                        if now_mono - cancel_at >= _CANCEL_ABORT_GRACE_SEC:
+                            forced_abort = True
+                            stream.write(
+                                f"PROPAGATE_CANCEL_TIMEOUT reason={cancel_reason} task={task_id} pending={len(pending)}\n"
+                            )
+                            stream.flush()
+                            break
+                        if (
+                            release_attempts < 3
+                            and now_mono - last_retry_at >= _CANCEL_RETRY_INTERVAL_SEC
+                        ):
+                            targets = [
+                                n
+                                for n in pending.values()
+                                if n["ssh"] not in all_revoked
+                            ]
+                            if targets:
+                                release_attempts += 1
+                                last_retry_at = now_mono
+                                _release(cancel_reason, targets=targets, stream=stream)
+            finally:
+                run_exec.shutdown(wait=not forced_abort, cancel_futures=True)
 
-            _fill_missing_codes(130 if cancelled_by_control else 125)
+            _fill_missing_codes(
+                130 if cancelled_by_control else (124 if timed_out_by_control else 125)
+            )
             for n in nodes:
                 if (run_results.get(n["host_id"], {}).get("data") or {}).get(
                     "lease_released"
@@ -1702,7 +1756,9 @@ def _execute_via_agent(case: dict, run: dict, *, root: Path = BASE) -> Execution
 
             if cancelled_by_control or (cancel is not None and cancel.is_set()):
                 rc, status = 130, "CANCELLED"
-            elif any(code == 124 for code in exit_codes.values()):
+            elif timed_out_by_control or any(
+                code == 124 for code in exit_codes.values()
+            ):
                 rc, status = 124, "TIMED_OUT"
             elif all(code == 0 for code in exit_codes.values()):
                 rc, status = 0, "PASS"
@@ -1717,6 +1773,10 @@ def _execute_via_agent(case: dict, run: dict, *, root: Path = BASE) -> Execution
                 final_tail = [
                     f"{label} task {task_id} finished status={cur_status} rc={cur_rc}"
                 ]
+                if timed_out_by_control and timeout_info is not None:
+                    final_tail.append(
+                        f"RUNTIME_LIMIT_EXCEEDED limit={timeout_info[0]}m source={timeout_info[1]}"
+                    )
                 final_locator, diagnostic = default_locator, None
                 if is_ci:
                     eh = first_error[0] if first_error else None

@@ -5,7 +5,7 @@ import { ClusterView, formatClusterOperationDetail, PoolsView, schedulingModeLab
 import { QueueView } from "./QueueView.jsx";
 import { EfficiencyView } from "./EfficiencyView.jsx";
 import {
-  AddNodeDialog, buildClusterOperation, buildScopedOperation, CancelDialog, CancellationReceipt, CaseDialog, CliTaskCancelDialog, CliTaskTimelineDetail, ConfigDialog, DeleteUserDialog, ExpediteDialog,
+  AddNodeDialog, buildClusterOperation, buildScopedOperation, CancelDialog, CancellationReceipt, CaseDialog, CliTaskCancelDialog, CliTaskTimelineDetail, CliTimeoutDialog, ConfigDialog, DeleteUserDialog, ExpediteDialog,
   HistoryDialog, LoginForm, NewUserDialog, PriorityReceipt, QrunPolicyDialog, ResourceDetail, ResetUserKeyDialog, UserKeyDialog,
 } from "./Dialogs.jsx";
 import { dateTimeSecondFormatter, initialCases, initialNodes, initialQueueOrder, poolId, repositories, runs, timelineRuns, workflowKey } from "./formal-data.js";
@@ -31,6 +31,7 @@ import {
   moveWorkflowUp as apiMoveWorkflowUp,
   priorityOpDetail as apiPriorityOpDetail,
   resetUserKey as apiResetUserKey,
+  setCliTaskTimeout as apiSetCliTaskTimeout,
 } from "./control-api.js";
 
 const pages = [["pools", "Pools任务看板"], ["queue", "任务队列"], ["efficiency", "任务效率分析"], ["cluster", "集群管理"]];
@@ -626,6 +627,14 @@ export function App() {
       : `已向任务 ${task.task_name} 下发取消请求`;
   }, { closeModal: true });
 
+  const saveCliTaskTimeout = (task, timeoutMinute) => runCliTaskAction(task, async () => {
+    const response = await apiSetCliTaskTimeout(task.task_id, timeoutMinute);
+    if (response?.status === "NOOP") return "最终超时未发生变化";
+    return timeoutMinute === null
+      ? `已清除任务 ${task.task_name} 的管理员超时设置`
+      : `已将任务 ${task.task_name} 最终超时设为 ${timeoutMinute} 分钟`;
+  }, { closeModal: true });
+
   const switchSchedulingMode = (target, nextMode) => open({
     type: "config",
     target,
@@ -677,6 +686,7 @@ export function App() {
     {modal?.type === "history" && historicalCase && <HistoryDialog run={historicalRun} item={historicalCase} nodes={nodes} access={access} live={dataMode === "live"} close={close} />}
     {modal?.type === "cancel" && canManage && run && <CancelDialog run={run} cases={cases} close={close} confirm={() => cancelRun(run)} />}
     {modal?.type === "cli-cancel" && canManage && selectedCliTask && <CliTaskCancelDialog task={selectedCliTask} close={close} confirm={() => cancelCliTask(selectedCliTask)} />}
+    {modal?.type === "cli-timeout" && canManage && selectedCliTask && <CliTimeoutDialog task={selectedCliTask} close={close} save={(minutes) => saveCliTaskTimeout(selectedCliTask, minutes)} />}
     {modal?.type === "cancel-receipt" && run && cancellations[workflowKey(run)] && <CancellationReceipt run={run} receipt={cancellations[workflowKey(run)]} close={close} />}
     {modal?.type === "expedite" && canManage && run && <ExpediteDialog run={run} cases={queuedChildren(cases, run)} position={typeof run.sequence === "number" ? run.sequence : (queue.indexOf(workflowKey(run)) + 1)} close={close} confirm={() => expedite(run)} />}
     {modal?.type === "priority-receipt" && run && priorities[workflowKey(run)] && <PriorityReceipt run={run}

@@ -221,6 +221,9 @@ class ControlCenterTaskClient(ControlTransport):
             "run_attempt": 1,
             "cancelled": cancelled,
             "task_status": status,
+            "admin_timeout_minute": task.get("admin_timeout_minute"),
+            "timeout_minute": task.get("timeout_minute"),
+            "timeout_change_count": task.get("timeout_change_count"),
         }
 
     def send_result(self, task_id: str, payload: dict):

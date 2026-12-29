@@ -494,6 +494,12 @@ export async function cancelCliTask(taskId) {
 export async function moveCliTaskUp(taskId) {
   return request(`/admin/tasks/${encodeURIComponent(taskId)}/move-up`, {method: "POST", body: {}});
 }
+export async function setCliTaskTimeout(taskId, timeoutMinute) {
+  return request(`/admin/tasks/${encodeURIComponent(taskId)}/timeout`, {
+    method: "POST",
+    body: {timeout_minute: timeoutMinute},
+  });
+}
 export async function listAudits(limit = 50) { return request(`/admin/audits?limit=${limit}`); }
 export async function clusterSetNote(target, note) { return request("/admin/cluster/note", {method: "PUT", body: {pool: target.pool, host_id: target.node || "", group: target.group || "", note}}); }
 export async function clusterPreview(baseRevision, operation) { return request("/admin/cluster/preview", {method: "POST", body: {base_revision: baseRevision, operation}}); }
@@ -506,7 +512,7 @@ export async function deleteUser(userId) { return request(`/admin/users/${encode
 
 export const controlApi = {
   request, getTaskDetail, getCliTaskDetail, getSession, login, logout, cancelWorkflow, cancellationDetail,
-  moveWorkflowUp, priorityOpDetail, getCliTaskTimings, cancelCliTask, moveCliTaskUp, listAudits,
+  moveWorkflowUp, priorityOpDetail, getCliTaskTimings, cancelCliTask, moveCliTaskUp, setCliTaskTimeout, listAudits,
   clusterPreview, clusterPublish, clusterRollback, clusterSetNote,
   listUsers, createUser, resetUserKey, deleteUser, loadMoreHistory,
 };

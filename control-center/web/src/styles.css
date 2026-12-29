@@ -589,3 +589,14 @@ th[aria-sort] .column-sort, th[aria-sort] .column-sort svg, .column-sort:hover {
 .efficiency-chip { padding: 1px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface-raised); }
 .efficiency-chip.is-warn { border-color: color-mix(in srgb, var(--amber) 55%, var(--line)); background: var(--amber-tint); }
 .efficiency-chip.is-focused { border-color: var(--accent); }
+.queue-timeout-cell { display: grid; gap: 2px; }
+.queue-timeout-main { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.queue-timeout-main .tag { display: inline-flex; align-items: center; gap: 3px; }
+.timeout-edit-btn { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 1px solid var(--line); border-radius: 4px; background: var(--surface-raised); color: var(--muted); cursor: pointer; }
+.timeout-edit-btn:hover { color: var(--ink); border-color: var(--accent); }
+.timeout-soon { color: var(--red); font-weight: 600; }
+.timeout-presets { display: flex; flex-wrap: wrap; gap: 6px; }
+.cli-timeout-history { margin-top: 10px; }
+.cli-timeout-history-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.timeout-history-table { font-size: 12.5px; }
+.timeout-change-immediate { background: color-mix(in srgb, var(--red) 8%, transparent); }

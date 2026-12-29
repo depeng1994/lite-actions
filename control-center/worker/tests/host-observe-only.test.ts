@@ -402,13 +402,15 @@ test("worker leased IP refresh and snapshot do not split host-reported occupancy
     occupants: [{username: "u001", container_name: `la-${taskId}-n0`, cards: [0, 1, 2, 3, 4, 5, 6, 7]}],
   });
 
-  // Visibility isolation: authenticated pool CLI task is hidden from public endpoints (404 / omitted),
-  // while public pool CLI task is readable via /public/cli-tasks/:id with commands/env masked.
-  expect((await request(`/public/cli-tasks/${taskId}`, {now: t0 + 105}, config)).status).toBe(404);
+  // Public queue task endpoints expose all CLI tasks (including authenticated pools and commands/env)
+  // while /public/cluster continues hiding authenticated pools.
+  expect((await request(`/public/cli-tasks/${taskId}`, {now: t0 + 105}, config)).status).toBe(200);
   const pubList = await (await request("/public/tasks", {now: t0 + 105}, config)).json<{tasks: Array<{task_id: string}>}>();
-  expect(pubList.tasks.some(item => item.task_id === taskId)).toBe(false);
-  const pubFiltered = await (await request("/public/tasks?pool=share_la_pool", {now: t0 + 105}, config)).json<{tasks: unknown[]}>();
-  expect(pubFiltered.tasks).toEqual([]);
+  expect(pubList.tasks.some(item => item.task_id === taskId)).toBe(true);
+  const pubFiltered = await (await request("/public/tasks?pool=share_la_pool", {now: t0 + 105}, config)).json<{tasks: Array<{task_id: string}>}>();
+  expect(pubFiltered.tasks.map(item => item.task_id)).toContain(taskId);
+  const pubCluster = await (await request("/public/cluster", {now: t0 + 105}, config)).json<{config: Record<string, unknown>}>();
+  expect(pubCluster.config.share_la_pool).toBeUndefined();
 
   const pubTaskId = "20261217-095800-u001-pub1";
   expect((await request("/tasks", {
@@ -418,14 +420,15 @@ test("worker leased IP refresh and snapshot do not split host-reported occupancy
       nnodes: 1, ngpus_per_node: 8, timeout_minute: 30,
       image_ref: `10.200.0.209:5000/u001/vllm@${digest}`, image_digest: digest,
       gitea_repo: "u001/vllm", git_ref: `refs/runs/${pubTaskId}`, git_commit: "b".repeat(40),
-      commands: {"0": "bash public.sh"}, env: {global: {SECRET: "hidden"}},
+      commands: {"0": "bash public.sh"}, env: {global: {SECRET: "visible"}},
     },
     now: t0 + 106,
   }, config)).status).toBe(201);
   const pubTask = await (await request(`/public/cli-tasks/${pubTaskId}`, {now: t0 + 107}, config)).json<any>();
-  expect(pubTask).toMatchObject({task_id: pubTaskId, task_name: "public-smoke", nnodes: 1, ngpus_per_node: 8});
-  expect(pubTask.commands).toBeUndefined();
-  expect(pubTask.env).toBeUndefined();
+  expect(pubTask).toMatchObject({
+    task_id: pubTaskId, task_name: "public-smoke", nnodes: 1, ngpus_per_node: 8,
+    commands: {"0": "bash public.sh"}, env: {global: {SECRET: "visible"}},
+  });
 
   const adminTask = await (await request(`/tasks/${taskId}`, {cookie, now: t0 + 107}, config)).json<any>();
   expect(adminTask).toMatchObject({task_id: taskId, task_name: "k3-long-eval", commands: {"0": "bash run.sh", "1": "bash run.sh"}});

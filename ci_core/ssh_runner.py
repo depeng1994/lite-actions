@@ -39,7 +39,12 @@ from ci_core.config import (
     resolve_stage_root,
     validate_stage_root,
 )
-from ci_core.contract import CLI_IMAGE_REF, PRELAUNCH_BUSY_EXIT, RANK_DISPATCH_MARKER
+from ci_core.contract import (
+    CLI_IMAGE_REF,
+    CLI_MAX_TIMEOUT_MINUTES,
+    PRELAUNCH_BUSY_EXIT,
+    RANK_DISPATCH_MARKER,
+)
 from ci_core.contract import REPO as MODEL_REPO
 from ci_core.contract import digest as canonical_digest
 from ci_core.logs import sanitized_lines
@@ -517,7 +522,16 @@ def _agent_payload(
 
 
 def _agent_distributed_run_payload(
-    node, nodes, case, task_id, lease_id, *, command, env, meta
+    node,
+    nodes,
+    case,
+    task_id,
+    lease_id,
+    *,
+    command,
+    env,
+    meta,
+    timeout_seconds: int | None = None,
 ) -> dict:
     extra: dict = {
         "nnodes": len(nodes),
@@ -526,7 +540,11 @@ def _agent_distributed_run_payload(
         "devices": list(node["devices"]),
         "command": command,
         "env": env,
-        "timeout_seconds": int(case["execution_timeout_seconds"]),
+        "timeout_seconds": int(
+            case["execution_timeout_seconds"]
+            if timeout_seconds is None
+            else timeout_seconds
+        ),
     }
     for key, cast in (
         ("master_port", int),
@@ -552,8 +570,21 @@ def agent_run_payload(
         **((cli_env.get("nodes") or {}).get(rank) or {}),
     }
     cmd = cli["commands"][rank]
+    # CLI runs use the 1440m ceiling on the host agent so Router can extend/shorten
+    # live deadlines without the remote agent cutting the container short.
+    remote_timeout = max(
+        int(case["execution_timeout_seconds"]), CLI_MAX_TIMEOUT_MINUTES * 60
+    )
     return _agent_distributed_run_payload(
-        node, nodes, case, task_id, lease_id, command=cmd, env=merged, meta=cli
+        node,
+        nodes,
+        case,
+        task_id,
+        lease_id,
+        command=cmd,
+        env=merged,
+        meta=cli,
+        timeout_seconds=remote_timeout,
     )
 
 
@@ -658,6 +689,10 @@ def agent_prepare_all(
     lease_timeout_seconds = int(
         case.get("timeout_seconds", int(case["execution_timeout_seconds"]) + 780)
     )
+    if ci_meta is None:
+        lease_timeout_seconds = max(
+            lease_timeout_seconds, CLI_MAX_TIMEOUT_MINUTES * 60 + 780
+        )
 
     def _payload(node: dict) -> dict:
         extra: dict = {

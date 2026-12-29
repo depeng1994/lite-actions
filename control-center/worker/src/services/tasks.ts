@@ -3,6 +3,7 @@ import type {SqlStore} from "../storage/sqlStore";
 import type {
   CliTaskStatus,
   CliTaskView,
+  CliTimeoutChange,
   QrunPolicy,
   StageTimingKey,
   StageTimingStats,
@@ -10,7 +11,7 @@ import type {
   WorkerId,
 } from "../types/api";
 import {auditStatement} from "./audit";
-import {isPoolVisible, loadLatestPools, type Pools} from "./deviceState";
+import {loadLatestPools, type Pools} from "./deviceState";
 import {
   array, ASSETS_GROUP, CLI_CONTRACT, CLI_GIT_REF, CLI_IMAGE_REF, CLI_POOL, CLI_TASK_STATUSES, CLI_USER_ID,
   CLI_VERSION_ID, CMD_CTRL_CHAR, CTRL_CHAR, ENV_KEY, IMAGE_DIGEST, integer, invalid, member, nullableInt,
@@ -109,6 +110,10 @@ export interface CliTaskRow {
   ngpus_per_node: number;
   timeout_minute: number;
   requested_timeout_minute?: number | null;
+  admin_timeout_minute?: number | null;
+  admin_timeout_by?: string | null;
+  admin_timeout_at?: number | null;
+  timeout_change_count?: number | null;
   image_ref: string;
   image_digest: string;
   gitea_repo: string;
@@ -349,16 +354,32 @@ function assertWorkerPoolOwnership(context: Context, pool: string, poolOwners: M
   }
 }
 
+const MAX_TIMEOUT_CHANGES = 50;
+
+async function loadTimeoutChanges(db: SqlStore, taskId: string): Promise<CliTimeoutChange[]> {
+  const {results} = await db.prepare(`
+    SELECT change_id, task_id, actor_username, actor_role, task_status,
+           from_admin_minute, to_admin_minute, from_effective_minute, to_effective_minute,
+           elapsed_sec, created_at
+    FROM cli_task_timeout_changes
+    WHERE task_id=?
+    ORDER BY change_id ASC
+    LIMIT ?
+  `).bind(taskId, MAX_TIMEOUT_CHANGES).all<CliTimeoutChange>();
+  return results;
+}
+
 function formatTaskRow(
   row: CliTaskRow,
   queuePositions: Map<string, number>,
   userRunningCounts: Map<string, number>,
   poolOwners: Map<string, WorkerId>,
   context: Context,
-  options: {publicView?: boolean} = {},
+  pools?: Pools,
 ): CliTaskView {
   const queuePos = row.status === "queued" ? (queuePositions.get(row.task_id) ?? null) : null;
   const userRunning = userRunningCounts.get(row.user_id) ?? 0;
+  const poolCfg = pools && Object.hasOwn(pools, row.pool) ? pools[row.pool] : undefined;
   const view: CliTaskView = {
     task_id: row.task_id,
     version_id: row.version_id,
@@ -370,11 +391,19 @@ function formatTaskRow(
     nnodes: row.nnodes,
     ngpus_per_node: row.ngpus_per_node,
     timeout_minute: row.timeout_minute,
+    requested_timeout_minute: row.requested_timeout_minute ?? row.timeout_minute,
+    pool_timeout_limit_minute: resolveEffectiveTimeoutLimitMin(poolCfg?.qrun_policy, context.now),
+    admin_timeout_minute: row.admin_timeout_minute ?? null,
+    admin_timeout_by: row.admin_timeout_by ?? null,
+    admin_timeout_at: row.admin_timeout_at ?? null,
+    timeout_change_count: Number(row.timeout_change_count ?? 0),
     image_ref: row.image_ref,
     image_digest: row.image_digest,
     gitea_repo: row.gitea_repo,
     git_ref: row.git_ref,
     git_commit: row.git_commit,
+    commands: safeParseJson<Record<string, string>>(row.commands_json, {}),
+    env: safeParseJson<Record<string, unknown>>(row.env_json, {}),
     allocated_nodes: safeParseJson<string[]>(row.allocated_nodes_json, []),
     exit_codes: safeParseJson<Record<string, number>>(row.exit_codes_json, {}),
     result_dir: row.result_dir ?? null,
@@ -390,12 +419,6 @@ function formatTaskRow(
     started_at: row.started_at ?? null,
     finished_at: row.finished_at ?? null,
   };
-  const canReadSecrets = !options.publicView
-    && (Boolean(context.principal) || Boolean(context.workerId) || context.taskUserId === row.user_id);
-  if (canReadSecrets) {
-    view.commands = safeParseJson<Record<string, string>>(row.commands_json, {});
-    view.env = safeParseJson<Record<string, unknown>>(row.env_json, {});
-  }
   return view;
 }
 
@@ -403,15 +426,23 @@ async function formatSingleTask(
   db: SqlStore,
   row: CliTaskRow,
   context: Context,
-  options: {publicView?: boolean} = {},
+  options: {includeTimeoutChanges?: boolean} = {},
   preloadedOwners?: Map<string, WorkerId>,
+  preloadedPools?: Pools,
 ): Promise<CliTaskView> {
-  const [queuePositions, userRunningCounts, poolOwners] = await Promise.all([
+  const changeCount = Number(row.timeout_change_count ?? 0);
+  const [queuePositions, userRunningCounts, pools, timeoutChanges] = await Promise.all([
     loadQueuePositions(db, row.pool),
     loadUserRunningCounts(db),
-    preloadedOwners ? Promise.resolve(preloadedOwners) : loadPoolOwners(db),
+    preloadedPools ? Promise.resolve(preloadedPools) : loadLatestPools(db),
+    options.includeTimeoutChanges && changeCount > 0 ? loadTimeoutChanges(db, row.task_id) : Promise.resolve(null),
   ]);
-  return formatTaskRow(row, queuePositions, userRunningCounts, poolOwners, context, options);
+  const poolOwners = preloadedOwners ?? poolOwnersFrom(pools);
+  const view = formatTaskRow(row, queuePositions, userRunningCounts, poolOwners, context, pools);
+  if (options.includeTimeoutChanges) {
+    view.timeout_changes = timeoutChanges ?? [];
+  }
+  return view;
 }
 
 async function insertQueuedCliTask(
@@ -504,7 +535,7 @@ export async function submitCliTask(context: Context, input: Record<string, unkn
   return {created, task: await formatSingleTask(db, row, context)};
 }
 
-export async function listCliTasks(context: Context, options: {publicView?: boolean; defaultStatus?: string | null} = {}) {
+export async function listCliTasks(context: Context, options: {defaultStatus?: string | null} = {}) {
   const params = context.url.searchParams;
   const userParam = params.get("user_id");
   const poolParam = params.get("pool");
@@ -526,18 +557,6 @@ export async function listCliTasks(context: Context, options: {publicView?: bool
 
   const clauses: string[] = [];
   const binds: unknown[] = [];
-  if (options.publicView) {
-    const hiddenPools = Object.entries(pools)
-      .filter(([, pool]) => !isPoolVisible(pool, context.principal))
-      .map(([name]) => name);
-    if (poolParam && hiddenPools.includes(poolParam)) {
-      return {tasks: [], now: context.now};
-    }
-    if (hiddenPools.length) {
-      clauses.push(`pool NOT IN (${hiddenPools.map(() => "?").join(",")})`);
-      binds.push(...hiddenPools);
-    }
-  }
   if (context.workerId) {
     const ownedPools = [...poolOwners.entries()]
       .filter(([, owner]) => owner === context.workerId)
@@ -571,11 +590,11 @@ export async function listCliTasks(context: Context, options: {publicView?: bool
     loadUserRunningCounts(db),
   ]);
 
-  const tasks = rows.map(row => formatTaskRow(row, queuePositions, userRunningCounts, poolOwners, context, {publicView: options.publicView}));
+  const tasks = rows.map(row => formatTaskRow(row, queuePositions, userRunningCounts, poolOwners, context, pools));
   return {tasks, now: context.now};
 }
 
-export async function getCliTask(context: Context, taskId: string, options: {publicView?: boolean} = {}) {
+export async function getCliTask(context: Context, taskId: string) {
   const id = string(taskId, "task_id", 128, RUN_ID);
   const db = context.env.DB;
   const [row, pools] = await Promise.all([
@@ -583,15 +602,9 @@ export async function getCliTask(context: Context, taskId: string, options: {pub
     loadLatestPools(db),
   ]);
   if (!row) throw new HttpError(404, "TASK_NOT_FOUND");
-  if (options.publicView) {
-    const poolCfg = Object.hasOwn(pools, row.pool) ? pools[row.pool] : undefined;
-    if (poolCfg && !isPoolVisible(poolCfg, context.principal)) {
-      throw new HttpError(404, "TASK_NOT_FOUND");
-    }
-  }
   const poolOwners = poolOwnersFrom(pools);
   assertWorkerPoolOwnership(context, row.pool, poolOwners);
-  return formatSingleTask(db, row, context, options, poolOwners);
+  return formatSingleTask(db, row, context, {includeTimeoutChanges: true}, poolOwners, pools);
 }
 
 export async function cancelCliTask(context: Context, taskId: string) {
@@ -746,6 +759,105 @@ export async function moveCliTaskUp(context: Context, taskId: string) {
   };
 }
 
+export async function setCliTaskTimeout(context: Context, taskId: string, input: Record<string, unknown>) {
+  const actor = context.principal;
+  if (!actor) {
+    throw new HttpError(403, "ADMIN_REQUIRED", "Admin authentication is required to override task timeout");
+  }
+  const id = string(taskId, "task_id", 128, RUN_ID);
+  const targetAdmin = input.timeout_minute === null
+    ? null
+    : integer(input.timeout_minute, "timeout_minute", 1, MAX_TIMEOUT_MINUTE);
+
+  const db = context.env.DB;
+  const pools = await loadLatestPools(db);
+  const poolOwners = poolOwnersFrom(pools);
+
+  for (let attempt = 0; attempt < REPORT_CAS_ATTEMPTS; attempt += 1) {
+    const task = await db.prepare("SELECT * FROM cli_tasks WHERE task_id=?").bind(id).first<CliTaskRow>();
+    if (!task) throw new HttpError(404, "TASK_NOT_FOUND");
+    if (TERMINAL_STATUSES.has(task.status) || task.status === "cancelling") {
+      throw new HttpError(409, "TASK_STATE_CONFLICT", `Task ${id} cannot change timeout in state ${task.status}`);
+    }
+
+    const prevAdmin = task.admin_timeout_minute ?? null;
+    if (prevAdmin === targetAdmin) {
+      return {
+        ok: true,
+        status: "NOOP" as const,
+        task: await formatSingleTask(db, task, context, {includeTimeoutChanges: true}, poolOwners, pools),
+      };
+    }
+
+    const requestedMin = task.requested_timeout_minute ?? task.timeout_minute;
+    const poolCfg = Object.hasOwn(pools, task.pool) ? pools[task.pool] : undefined;
+    const inFlight = RUNNING_STATUSES.has(task.status);
+    const policyLimit = resolveEffectiveTimeoutLimitMin(
+      poolCfg?.qrun_policy,
+      inFlight ? (task.started_at ?? context.now) : context.now,
+    );
+    const fallbackMin = Math.min(requestedMin, policyLimit);
+    const fromEffective = inFlight ? (prevAdmin ?? task.timeout_minute) : (prevAdmin ?? fallbackMin);
+    const toEffective = targetAdmin ?? fallbackMin;
+    const nextTimeoutMinute = inFlight ? toEffective : task.timeout_minute;
+    const elapsedSec = task.status === "running" && task.started_at != null
+      ? Math.max(0, context.now - task.started_at)
+      : null;
+
+    const prevCount = Number(task.timeout_change_count ?? 0);
+    const nextAdminBy = targetAdmin === null ? null : actor.username;
+    const nextAdminAt = targetAdmin === null ? null : context.now;
+
+    const batchResults = await db.batch([
+      db.prepare(`
+        UPDATE cli_tasks
+        SET admin_timeout_minute=?, admin_timeout_by=?, admin_timeout_at=?,
+            timeout_minute=?, timeout_change_count=?, updated_at=?
+        WHERE task_id=? AND status=? AND updated_at=? AND timeout_change_count=?
+      `).bind(
+        targetAdmin, nextAdminBy, nextAdminAt,
+        nextTimeoutMinute, prevCount + 1, context.now,
+        id, task.status, task.updated_at, prevCount,
+      ),
+      db.prepare(`
+        INSERT INTO cli_task_timeout_changes(
+          task_id, actor_username, actor_role, task_status,
+          from_admin_minute, to_admin_minute, from_effective_minute, to_effective_minute,
+          elapsed_sec, created_at
+        )
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        WHERE changes() = 1
+      `).bind(
+        id, actor.username, actor.role, task.status,
+        prevAdmin, targetAdmin, fromEffective, toEffective,
+        elapsedSec, context.now,
+      ),
+    ]);
+
+    if (batchResults[0].meta.changes === 1) {
+      await (await auditStatement(context, "SET_TASK_TIMEOUT", "cli_task", id, {
+        summary: {
+          pool: task.pool,
+          task_status: task.status,
+          from_admin_minute: prevAdmin,
+          to_admin_minute: targetAdmin,
+          from_effective_minute: fromEffective,
+          to_effective_minute: toEffective,
+          elapsed_sec: elapsedSec,
+        },
+      })).run();
+      const updated = await db.prepare("SELECT * FROM cli_tasks WHERE task_id=?").bind(id).first<CliTaskRow>();
+      return {
+        ok: true,
+        status: "APPLIED" as const,
+        task: await formatSingleTask(db, updated ?? task, context, {includeTimeoutChanges: true}, poolOwners, pools),
+      };
+    }
+  }
+
+  throw new HttpError(409, "TASK_STATE_CONFLICT", `Task ${id} changed concurrently`);
+}
+
 export async function reportWorkerCliTask(context: Context, taskId: string, input: Record<string, unknown>) {
   const id = string(taskId, "task_id", 128, RUN_ID);
   const requestedStatus = input.status !== undefined && input.status !== null
@@ -788,9 +900,10 @@ export async function reportWorkerCliTask(context: Context, taskId: string, inpu
 
     const enteringRunning = task.status === "queued" && RUNNING_STATUSES.has(nextStatus);
     const requestedMin = task.requested_timeout_minute ?? task.timeout_minute;
+    const adminMin = task.admin_timeout_minute ?? null;
     const nextTimeoutMinute = enteringRunning
-      ? await clampTaskTimeoutMinute(db, task.pool, requestedMin, context.now)
-      : (nextStatus === "queued" ? requestedMin : task.timeout_minute);
+      ? (adminMin ?? await clampTaskTimeoutMinute(db, task.pool, requestedMin, context.now))
+      : (nextStatus === "queued" ? requestedMin : (adminMin ?? task.timeout_minute));
     const nextStartedAt = startedAtInput !== null
       ? (task.started_at ?? startedAtInput)
       : (RUNNING_STATUSES.has(nextStatus) && task.started_at === null ? context.now : task.started_at);
@@ -805,6 +918,7 @@ export async function reportWorkerCliTask(context: Context, taskId: string, inpu
     const mergedTimings = incomingTimings
       ? {...safeParseJson<Record<string, number>>(task.stage_timings_json, {}), ...incomingTimings}
       : safeParseJson<Record<string, number>>(task.stage_timings_json, {});
+    const prevChangeCount = Number(task.timeout_change_count ?? 0);
 
     const runningCapClause = enteringRunning
       ? " AND (SELECT COUNT(*) FROM cli_tasks WHERE user_id=? AND status IN ('staging', 'running', 'cancelling') AND task_id<>?) < ?"
@@ -813,7 +927,7 @@ export async function reportWorkerCliTask(context: Context, taskId: string, inpu
       UPDATE cli_tasks
       SET status=?, timeout_minute=?, allocated_nodes_json=?, exit_codes_json=?, result_dir=?, assets_group=?, stage_timings_json=?,
           started_at=?, finished_at=?, updated_at=?
-      WHERE task_id=? AND status=?${runningCapClause}
+      WHERE task_id=? AND status=? AND timeout_change_count=?${runningCapClause}
     `).bind(
       nextStatus,
       nextTimeoutMinute,
@@ -827,6 +941,7 @@ export async function reportWorkerCliTask(context: Context, taskId: string, inpu
       context.now,
       id,
       task.status,
+      prevChangeCount,
       ...(enteringRunning ? [task.user_id, task.task_id, MAX_RUNNING_PER_USER] : []),
     ).run();
 
@@ -836,12 +951,15 @@ export async function reportWorkerCliTask(context: Context, taskId: string, inpu
         status: nextStatus,
         cancel_requested: nextStatus === "cancelling",
         timeout_minute: nextTimeoutMinute,
+        admin_timeout_minute: adminMin,
+        timeout_change_count: prevChangeCount,
       };
     }
 
-    const latest = await db.prepare("SELECT status FROM cli_tasks WHERE task_id=?").bind(id).first<{status: CliTaskStatus}>();
+    const latest = await db.prepare("SELECT status, timeout_change_count FROM cli_tasks WHERE task_id=?")
+      .bind(id).first<{status: CliTaskStatus; timeout_change_count: number}>();
     if (!latest) throw new HttpError(404, "TASK_NOT_FOUND");
-    if (enteringRunning && latest.status === task.status) {
+    if (enteringRunning && latest.status === task.status && Number(latest.timeout_change_count ?? 0) === prevChangeCount) {
       throw new HttpError(
         409,
         "USER_RUNNING_LIMIT",

@@ -247,16 +247,16 @@ BACKFILL_ESTIMATE_PERCENTILE = 0.90
 _IN_FLIGHT_PHASES = ("RESERVED", "STAGING", "RUNNING", "CLEANING")
 
 
-def _clamp_case_timeout(case, max_seconds):
-    if case["execution_timeout_seconds"] <= max_seconds:
+def _set_case_timeout(case, target_seconds):
+    if case["execution_timeout_seconds"] == target_seconds:
         return case
     updated = {
         **case,
-        "execution_timeout_seconds": max_seconds,
-        "timeout_seconds": max_seconds + 780,
+        "execution_timeout_seconds": target_seconds,
+        "timeout_seconds": target_seconds + 780,
     }
     if case.get("kind") == "cli" and isinstance(case.get("cli"), dict):
-        updated["cli"] = {**case["cli"], "timeout_minute": max(1, max_seconds // 60)}
+        updated["cli"] = {**case["cli"], "timeout_minute": max(1, target_seconds // 60)}
     return updated
 
 
@@ -901,7 +901,7 @@ class Router:
                 return
             is_cli = r["run"].get("_ci_provider") == CLI_PROVIDER
             try:
-                extra_state = {}
+                cli_resp = None
                 if getattr(self, "_broker_active", False) is True:
                     ident = self.broker.post_progress(
                         r["run"],
@@ -924,9 +924,7 @@ class Router:
                         return
                     ident = r.get("progress_id") or f"cli:{r['run']['id']}"
                     if isinstance(resp, dict):
-                        cc_to = resp.get("timeout_minute")
-                        if type(cc_to) is int and 1 <= cc_to <= CLI_MAX_TIMEOUT_MINUTES:
-                            extra_state["cli_effective_timeout_minute"] = cc_to
+                        cli_resp = resp
                 else:
                     ident = progress(
                         self.client_for(r["run"]),
@@ -944,9 +942,19 @@ class Router:
                     updates["progress_id"] = ident
                 if not async_delivery or latest.get("phase") == phase:
                     updates["last_sent_phase"] = phase
-                    updates.update(extra_state)
                 if updates:
                     self.state.update(key, **updates)
+                if cli_resp is not None and (
+                    not async_delivery or latest.get("phase") == phase
+                ):
+                    self._sync_cli_timeout_state(
+                        key,
+                        latest,
+                        cli_resp.get("admin_timeout_minute"),
+                        cli_resp.get("timeout_minute"),
+                        has_admin="admin_timeout_minute" in cli_resp,
+                        change_count=cli_resp.get("timeout_change_count"),
+                    )
             except urllib.error.HTTPError as exc:
                 if is_cli and exc.code == 409 and not async_delivery:
                     raise
@@ -1140,6 +1148,50 @@ class Router:
         for admitted in self.state.admit([(key, record)]):
             self.transition(admitted, "QUEUED")
 
+    @staticmethod
+    def _valid_cli_timeout_minute(raw) -> int | None:
+        return raw if type(raw) is int and 1 <= raw <= CLI_MAX_TIMEOUT_MINUTES else None
+
+    def _sync_cli_timeout_state(
+        self,
+        key,
+        record,
+        raw_admin,
+        raw_effective=None,
+        *,
+        has_admin: bool = True,
+        change_count=None,
+    ):
+        if record is None or (record.get("item") or {}).get("kind") != "cli":
+            return
+        cur_count = record.get("cli_timeout_change_count")
+        incoming_count = (
+            change_count if type(change_count) is int and change_count >= 0 else None
+        )
+        if (
+            incoming_count is not None
+            and type(cur_count) is int
+            and incoming_count < cur_count
+        ):
+            return
+        updates = {}
+        if incoming_count is not None and incoming_count != cur_count:
+            updates["cli_timeout_change_count"] = incoming_count
+        if has_admin:
+            admin_min = self._valid_cli_timeout_minute(raw_admin)
+            if record.get("cli_admin_timeout_minute") != admin_min:
+                updates["cli_admin_timeout_minute"] = admin_min
+        if record.get("phase") != "QUEUED":
+            eff_min = self._valid_cli_timeout_minute(raw_effective)
+            if (
+                eff_min is not None
+                and record.get("cli_effective_timeout_minute") != eff_min
+            ):
+                updates["cli_effective_timeout_minute"] = eff_min
+        if updates:
+            self.state.update(key, **updates)
+            self._notify_wake()
+
     def _sync_cli_queue_priority(self, run):
         raw_prio = (run.get("_ci_task") or {}).get("queue_priority")
         if type(raw_prio) is not int:
@@ -1197,9 +1249,18 @@ class Router:
             if (effective_image := _effective_image(item, plan=plan)) is not None:
                 entry_record["plan_image"] = effective_image
             if item.get("kind") == "cli":
-                raw_prio = (run.get("_ci_task") or {}).get("queue_priority")
+                ci_task = run.get("_ci_task") or {}
+                raw_prio = ci_task.get("queue_priority")
                 if type(raw_prio) is int:
                     entry_record["queue_rank"] = raw_prio
+                raw_admin = self._valid_cli_timeout_minute(
+                    ci_task.get("admin_timeout_minute")
+                )
+                if raw_admin is not None:
+                    entry_record["cli_admin_timeout_minute"] = raw_admin
+                raw_cnt = ci_task.get("timeout_change_count")
+                if type(raw_cnt) is int and raw_cnt >= 0:
+                    entry_record["cli_timeout_change_count"] = raw_cnt
             entries.append((key, entry_record))
         if (
             run.get("_ci_provider") == "gitcode"
@@ -1241,6 +1302,20 @@ class Router:
 
         if run.get("_ci_provider") == CLI_PROVIDER:
             self._sync_cli_queue_priority(run)
+            ci_task = run.get("_ci_task")
+            if isinstance(ci_task, dict) and cached is not None:
+                has_admin = "admin_timeout_minute" in ci_task
+                for c in cached["cases"]:
+                    if c["worker"] == self.worker:
+                        ck = task_key(run, c)
+                        self._sync_cli_timeout_state(
+                            ck,
+                            self.state.get(ck),
+                            ci_task.get("admin_timeout_minute"),
+                            ci_task.get("timeout_minute"),
+                            has_admin=has_admin,
+                            change_count=ci_task.get("timeout_change_count"),
+                        )
         if primary_pending:
             if getattr(self, "_broker_active", False) is True:
                 if not self.eligible(run):
@@ -1372,14 +1447,45 @@ class Router:
         raw = int(case["execution_timeout_seconds"])
         if case.get("kind") != "cli":
             return raw
+        admin_timeout = self._valid_cli_timeout_minute(
+            (record or {}).get("cli_admin_timeout_minute")
+        )
+        if admin_timeout is not None:
+            return admin_timeout * 60
         requested_min = max(1, raw // 60)
-        cc_timeout = (record or {}).get("cli_effective_timeout_minute")
-        if type(cc_timeout) is int and 1 <= cc_timeout <= CLI_MAX_TIMEOUT_MINUTES:
+        cc_timeout = self._valid_cli_timeout_minute(
+            (record or {}).get("cli_effective_timeout_minute")
+        )
+        if cc_timeout is not None:
             return min(requested_min, cc_timeout) * 60
         limit_min = effective_timeout_limit_minutes(
             (pool_cfg or {}).get("qrun_policy"), now=now
         )
         return min(requested_min, limit_min) * 60
+
+    def _cli_run_deadline(self, key) -> tuple[float, int, str] | None:
+        rec = self.state.get(key)
+        if not rec:
+            return None
+        item = rec.get("item") or {}
+        if item.get("kind") != "cli":
+            return None
+        pts = rec.get("phase_timestamps") or {}
+        start = pts.get("RUNNING")
+        if start is None:
+            return None
+        admin = self._valid_cli_timeout_minute(rec.get("cli_admin_timeout_minute"))
+        if admin is not None:
+            return float(start) + admin * 60, admin, "admin"
+        pool_name = (
+            item.get("target_pool") or (rec.get("runtime") or {}).get("pool") or ""
+        )
+        with self.config_lock:
+            pool_cfg = self.pools.get(pool_name)
+        eff_sec = self._effective_execution_timeout_seconds(
+            item, pool_cfg, float(start), record=rec
+        )
+        return float(start) + eff_sec, max(1, eff_sec // 60), "policy"
 
     def _record_duration_sample(self, record):
         samples_map = getattr(self, "_duration_samples", None)
@@ -1424,11 +1530,11 @@ class Router:
         )
         pts = record.get("phase_timestamps") or {}
         if item.get("kind") == "cli":
-            if phase in {"RESERVED", "STAGING"}:
+            if phase in {"RESERVED", "STAGING", "RUNNING"}:
                 exec_sec = self._effective_execution_timeout_seconds(
-                    {"kind": "cli", "execution_timeout_seconds": exec_sec},
+                    item,
                     pool_cfg,
-                    now,
+                    float(pts.get("RUNNING") or now) if phase == "RUNNING" else now,
                     record=record,
                 )
         else:
@@ -2290,22 +2396,24 @@ class Router:
         )
 
     def _apply_cli_dispatch_timeout(self, key, case, run):
-        requested_min = max(1, int(case["execution_timeout_seconds"]) // 60)
+        rec = self.state.get(key)
+        item = (rec or {}).get("item") or case
+        requested_min = max(1, int(item["execution_timeout_seconds"]) // 60)
         with self.config_lock:
             pool_cfg = self.pools.get(case["pool"])
         effective_seconds = self._effective_execution_timeout_seconds(
-            case, pool_cfg, time.time(), record=self.state.get(key)
+            item, pool_cfg, time.time(), record=rec
         )
-        if effective_seconds >= case["execution_timeout_seconds"]:
+        if effective_seconds == case["execution_timeout_seconds"]:
             return case
         effective_min = effective_seconds // 60
         logging.info(
-            "clamped CLI task %s timeout %dm -> %dm at dispatch",
+            "adjusted CLI task %s timeout %dm -> %dm at dispatch",
             run["id"],
             requested_min,
             effective_min,
         )
-        updated = _clamp_case_timeout(case, effective_seconds)
+        updated = _set_case_timeout(case, effective_seconds)
         self.state.update(key, runtime=updated)
         return updated
 
@@ -2485,6 +2593,8 @@ class Router:
             subrun["_ci_runtime_callback"] = lambda runtime: self.state.update(
                 key, runtime=runtime
             )
+            if item["kind"] == "cli":
+                subrun["_ci_deadline_fn"] = lambda: self._cli_run_deadline(key)
             if self.deployment is not None:
                 subrun["_ci_pipeline_folder"] = self.case_folder(key)
                 subrun["_ci_zone"] = getattr(self, "zone", self.worker)
@@ -2885,7 +2995,7 @@ class Router:
                             continue
                         exclude, clamp_sec, counted_same_bypass = plan
                         target_case = (
-                            _clamp_case_timeout(case, clamp_sec)
+                            _set_case_timeout(case, clamp_sec)
                             if clamp_sec is not None
                             else case
                         )
@@ -3129,6 +3239,15 @@ class Router:
             current = statuses[ident]
             if current is None:
                 continue
+            if run.get("_ci_provider") == CLI_PROVIDER:
+                self._sync_cli_timeout_state(
+                    key,
+                    r,
+                    current.get("admin_timeout_minute"),
+                    current.get("timeout_minute"),
+                    has_admin="admin_timeout_minute" in current,
+                    change_count=current.get("timeout_change_count"),
+                )
             superseded = current.get("run_attempt", r["run"].get("run_attempt", 1)) > r[
                 "run"
             ].get("run_attempt", 1)
