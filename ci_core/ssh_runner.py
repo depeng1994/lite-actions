@@ -51,6 +51,21 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = f"https://github.com/{MODEL_REPO}.git"
 VLLM = MODEL_REPO == "cann-framework/vllm-ascend"
 DEST_ROOT = DEFAULT_STAGE_ROOT
+GITCODE_SSH_KEY = "/root/.ssh/id_ed25519_gitcode"
+
+
+def _gitcode_ssh_env(env: dict[str, str]) -> dict[str, str] | None:
+    key = Path(env.get("LITE_ACTIONS_GITCODE_SSH_KEY") or GITCODE_SSH_KEY).expanduser()
+    try:
+        if not key.is_file():
+            return None
+    except OSError:
+        return None
+    command = (
+        f"ssh -i {shlex.quote(str(key))} -o IdentitiesOnly=yes -o BatchMode=yes "
+        "-o ConnectTimeout=30 -o StrictHostKeyChecking=accept-new"
+    )
+    return {**env, "GIT_SSH_COMMAND": command}
 
 
 class StageDiskLow(Exception):
@@ -757,6 +772,7 @@ def model_archive(
     # Nothing can answer a credential prompt here. A private repository is fetched with the
     # token of the Worker, scoped to github.com so that it follows no redirect elsewhere.
     git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    gitcode_ssh_env = _gitcode_ssh_env(git_env) if provider == "gitcode" else None
     if provider == "github":
         token = git_env.get("LITE_ACTIONS_GITHUB_TOKEN")
         if not token:
@@ -812,41 +828,52 @@ def model_archive(
             ],
             check=True,
         )
-        try:
-            subprocess.run(
-                ["git", "-C", str(repo), "fetch", "--depth=1", "-q", "origin", sha],
-                check=True,
-                timeout=180,
-                capture_output=True,
-                env=git_env,
+        attempts: list[tuple[str, str, dict[str, str]]] = []
+        if gitcode_ssh_env is not None:
+            attempts.append(
+                (f"git@gitcode.com:{source_repo}.git", sha, gitcode_ssh_env)
             )
-        except subprocess.CalledProcessError:
-            if source_pr is not None:
-                alternate, ref = "origin", f"refs/pull/{source_pr}/merge"
-            elif fallback_repo:
-                alternate, ref = (
+        attempts.append(("origin", sha, git_env))
+        if source_pr is not None:
+            attempts.append(("origin", f"refs/pull/{source_pr}/merge", git_env))
+        elif fallback_repo:
+            attempts.append(
+                (
                     f"https://{'gitcode.com' if provider == 'gitcode' else 'github.com'}/{fallback_repo}.git",
                     sha,
+                    git_env,
                 )
-            else:
-                raise
-            # The fallback is the source repository checked by PR admission.
-            subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(repo),
-                    "fetch",
-                    "--depth=1",
-                    "-q",
-                    alternate,
-                    ref,
-                ],
-                check=True,
-                timeout=180,
-                capture_output=True,
-                env=git_env,
             )
+        last_error = None
+        for url, ref, env in attempts:
+            try:
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(repo),
+                        "fetch",
+                        "--depth=1",
+                        "-q",
+                        url,
+                        ref,
+                    ],
+                    check=True,
+                    timeout=180,
+                    capture_output=True,
+                    env=env,
+                )
+                break
+            except subprocess.TimeoutExpired:
+                if env is not gitcode_ssh_env:
+                    raise
+                # A stalled SSH transfer must still allow the HTTPS attempt.
+                continue
+            except subprocess.CalledProcessError as exc:
+                last_error = exc
+        else:
+            assert last_error is not None
+            raise last_error
         actual = subprocess.check_output(
             ["git", "-C", str(repo), "rev-parse", "FETCH_HEAD"], text=True
         ).strip()
