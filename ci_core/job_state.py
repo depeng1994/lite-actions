@@ -11,6 +11,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 from ci_core.permissions import DIAGNOSTIC_DIR_MODE, DIAGNOSTIC_FILE_MODE
@@ -177,6 +178,78 @@ def _apply_fields(record, fields):
 def queue_identity(record):
     item = record.get("item", {})
     return item.get("target_pool"), item.get("kind")
+
+
+def duration_sample_key(
+    item: dict, run: dict | None = None, *, repo: str = ""
+) -> tuple[str, str, str, int, int] | None:
+    if not isinstance(item, dict) or item.get("kind") not in {"train", "npu_smoke"}:
+        return None
+    test_id = item.get("test_id")
+    pool = item.get("target_pool") or item.get("pool")
+    resources = item.get("resources") if isinstance(item.get("resources"), dict) else {}
+    nodes, devices = resources.get("nodes"), resources.get("devices_per_node")
+    if (
+        not isinstance(test_id, str)
+        or not test_id
+        or not isinstance(pool, str)
+        or not pool
+        or type(nodes) is not int
+        or nodes < 1
+        or type(devices) is not int
+        or devices < 1
+    ):
+        return None
+    raw_repo = (
+        repo
+        or (run or {}).get("_ci_repo")
+        or ((run or {}).get("repository") or {}).get("full_name")
+        or ""
+    )
+    model = str(raw_repo).rsplit("/", 1)[-1].strip().lower()
+    if not model:
+        return None
+    return (model, test_id, pool, nodes, devices)
+
+
+def extract_pass_duration(
+    record: dict,
+) -> tuple[tuple[str, str, str, int, int], int] | None:
+    if not isinstance(record, dict) or record.get("reconciled"):
+        return None
+    report = record.get("report")
+    if not isinstance(report, dict) or report.get("status") != "PASS":
+        return None
+    item = record.get("item")
+    if not isinstance(item, dict):
+        return None
+    worker = item.get("worker")
+    if isinstance(worker, str):
+        from ci_core.contract import parse_worker_identity
+
+        try:
+            if parse_worker_identity(worker)["is_test"]:
+                return None
+        except ValueError:
+            pass
+    key = duration_sample_key(
+        item,
+        record.get("run") if isinstance(record.get("run"), dict) else None,
+        repo=str(record.get("repo") or ""),
+    )
+    if key is None:
+        return None
+    pts = record.get("phase_timestamps")
+    if not isinstance(pts, dict):
+        return None
+    start = pts.get("RUNNING")
+    if not isinstance(start, (int, float)):
+        start = pts.get("RESERVED")
+    end = pts.get("FINISHED")
+    if not isinstance(start, (int, float)) or not isinstance(end, (int, float)):
+        return None
+    duration = int(end - start)
+    return (key, duration) if duration > 0 else None
 
 
 def workflow_identity(record):
@@ -850,6 +923,33 @@ class JobState:
                 k: json.loads(v)
                 for k, v in conn.execute("SELECT key, value_json FROM state_meta")
             }
+
+    def read_duration_samples(
+        self, *, limit_per_key: int = 10
+    ) -> dict[tuple[str, str, str, int, int], deque[int]]:
+        if not self._ensure_ready(create=False):
+            return {}
+        samples: dict[tuple[str, str, str, int, int], deque[int]] = {}
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT record_json FROM jobs WHERE phase = 'REPORTED' "
+                "ORDER BY reported_at ASC, rowid ASC"
+            ).fetchall()
+        for (record_json,) in rows:
+            try:
+                rec = json.loads(record_json)
+            except ValueError:
+                continue
+            extracted = extract_pass_duration(rec)
+            if extracted is None:
+                continue
+            key, duration = extracted
+            bucket = samples.get(key)
+            if bucket is None:
+                bucket = deque(maxlen=limit_per_key)
+                samples[key] = bucket
+            bucket.append(duration)
+        return samples
 
     def update(self, key: str, **fields) -> dict:
         if key == _META:

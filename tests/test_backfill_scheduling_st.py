@@ -916,6 +916,235 @@ class BackfillSchedulingST(unittest.TestCase):
                 )
             self.assertEqual(res["checked_at"], 100.0)
 
+    def _seed_reported(
+        self,
+        service: Service,
+        router: Router,
+        ident: int,
+        defn,
+        *,
+        status: str = "PASS",
+        duration: int = 360,
+        finished_at: float | None = None,
+    ) -> str:
+        end = int(finished_at if finished_at is not None else time.time() - 60)
+        key = self._admit(
+            service, router, ident, [defn], created="2026-01-01T00:00:00Z"
+        )[0]
+        router.state.update(
+            key,
+            phase="REPORTED",
+            published_at=end,
+            phase_timestamps=dict(RUNNING=end - duration, FINISHED=end),
+            report=dict(status=status),
+        )
+        return key
+
+    def test_st9_historical_p90_backfills_4h_train_and_bounds_inflight_smoke(self):
+        """Non-CLI PASS P90 enables 4h train backfill without clamping, bounds overrun smoke, and cold-starts safely."""
+        now = time.time()
+        # (a) 4h train with 5 historical PASS samples (~360..550s, P90=550s) + fast FAIL backfills
+        #     into a 20m window on a 2-node pool while preserving hard timeout=14400.
+        defs_a = [
+            _defn("hold_20m", nodes=1, timeout=1200),
+            _defn("head_16p", nodes=2, timeout=1800),
+            _defn("train_4h", nodes=1, timeout=14400),
+        ]
+        wroot_a, svc_a, seed_router = self._make_router(defs_a, "st9a", node_count=2)
+        for i, dur in enumerate((360, 390, 445, 530, 550)):
+            self._seed_reported(
+                svc_a,
+                seed_router,
+                200 + i,
+                defs_a[2],
+                duration=dur,
+                finished_at=now - 500 + i,
+            )
+        self._seed_reported(
+            svc_a,
+            seed_router,
+            209,
+            defs_a[2],
+            status="FAIL",
+            duration=15,
+            finished_at=now - 10,
+        )
+        seed_router.close()
+        # Fresh Router hydrates historical PASS samples directly from local JobState SQLite.
+        router_a = Router(wroot_a, "blue", svc_a, "reporter")
+        self.addCleanup(router_a.close)
+        seen_exec: dict = {}
+        done_a = threading.Event()
+
+        def exec_a(case, run, **_):
+            seen_exec.update(
+                test_id=run["_ci_test_id"],
+                timeout=case["execution_timeout_seconds"],
+                host=case["allocation"][0]["host_id"],
+            )
+            run["_ci_phase_callback"]("RUNNING")
+            done_a.set()
+            return completed_execution(wroot_a, case, run)
+
+        with ExitStack() as st:
+            self._hold_running(
+                st,
+                svc_a,
+                router_a,
+                210,
+                ["192.0.2.10:22"],
+                exec_sec=1200,
+                started_at=now,
+            )
+            h_keys = self._admit(
+                svc_a, router_a, 211, defs_a[1:2], created="2026-01-01T00:01:00Z"
+            )
+            t_keys = self._admit(
+                svc_a, router_a, 212, defs_a[2:3], created="2026-01-01T00:02:00Z"
+            )
+            self._order_ready(router_a, h_keys + t_keys, now - 10)
+            st.enter_context(svc_a.connected())
+            st.enter_context(patch("ci_core.router.execute", side_effect=exec_a))
+            pump_ready(router_a)
+            self.assertTrue(done_a.wait(10))
+            self._wait_done(router_a, t_keys[0])
+            self.assertEqual(seen_exec["test_id"], "train_4h")
+            self.assertEqual(seen_exec["host"], "192.0.2.11:22")
+            self.assertEqual(seen_exec["timeout"], 14400)
+            self.assertEqual(router_a.state.read()[h_keys[0]]["phase"], "QUEUED")
+            self.assertEqual(router_a.state.read()[h_keys[0]].get("bypass_count"), 1)
+
+        # (b) In-flight npu_smoke (hard timeout 3600s, historical P90 369s) that has already run 460s
+        #     must NOT inflate shadow_time to +52m and let a 15m follower jump ahead of the 16P head.
+        defs_b = [
+            _defn("smoke_prefill", kind="npu_smoke", nodes=1, timeout=3600),
+            _defn("head_16p", nodes=2, timeout=1800),
+            _defn("follower_15m", nodes=1, timeout=900),
+        ]
+        wroot_b, svc_b, seed_b = self._make_router(defs_b, "st9b", node_count=2)
+        for i, dur in enumerate((270, 291, 312, 369)):
+            self._seed_reported(
+                svc_b,
+                seed_b,
+                220 + i,
+                defs_b[0],
+                duration=dur,
+                finished_at=now - 600 + i,
+            )
+        seed_b.close()
+        router_b = Router(wroot_b, "blue", svc_b, "reporter")
+        self.addCleanup(router_b.close)
+        launched_b: list[str] = []
+        with ExitStack() as st:
+            alloc = [dict(host_id="192.0.2.10:22", devices=[0, 1])]
+            sm_key = self._admit(
+                svc_b, router_b, 230, defs_b[:1], created="2026-01-01T00:00:00Z"
+            )[0]
+            router_b.state.update(
+                sm_key,
+                phase="RUNNING",
+                allocation=alloc,
+                runtime=dict(execution_timeout_seconds=3600, lease_id="lease-smoke"),
+                phase_timestamps=dict(RUNNING=int(now - 460)),
+            )
+            st.enter_context(reserve(self.root / "leases/devices", alloc))
+            h_keys = self._admit(
+                svc_b, router_b, 231, defs_b[1:2], created="2026-01-01T00:01:00Z"
+            )
+            f_keys = self._admit(
+                svc_b, router_b, 232, defs_b[2:3], created="2026-01-01T00:02:00Z"
+            )
+            self._order_ready(router_b, h_keys + f_keys, now - 10)
+            st.enter_context(svc_b.connected())
+            st.enter_context(
+                patch(
+                    "ci_core.router.execute",
+                    side_effect=lambda c, r, **_: (
+                        launched_b.append(r["_ci_test_id"]),
+                        completed_execution(wroot_b, c, r),
+                    )[1],
+                )
+            )
+            pump_ready(router_b)
+            self.assertEqual(launched_b, [])
+            self.assertEqual(router_b.state.read()[f_keys[0]]["phase"], "QUEUED")
+
+        # (c) Cold-start (< 3 PASS samples) falls back strictly to hard timeout;
+        #     recording the 3rd PASS via finish() enables backfill incrementally without restart.
+        defs_c = [
+            _defn("hold_20m", nodes=1, timeout=1200),
+            _defn("head_16p", nodes=2, timeout=1800),
+            _defn("cold_train_4h", nodes=1, timeout=14400),
+        ]
+        wroot_c, svc_c, seed_c = self._make_router(defs_c, "st9c", node_count=2)
+        for i in range(2):
+            self._seed_reported(
+                svc_c,
+                seed_c,
+                240 + i,
+                defs_c[2],
+                duration=300,
+                finished_at=now - 500 + i,
+            )
+        for i in range(3):
+            self._seed_reported(
+                svc_c,
+                seed_c,
+                245 + i,
+                defs_c[2],
+                status="FAIL",
+                duration=20,
+                finished_at=now - 400 + i,
+            )
+        seed_c.close()
+        router_c = Router(wroot_c, "blue", svc_c, "reporter")
+        self.addCleanup(router_c.close)
+        done_c = threading.Event()
+        with ExitStack() as st:
+            self._hold_running(
+                st,
+                svc_c,
+                router_c,
+                250,
+                ["192.0.2.10:22"],
+                exec_sec=1200,
+                started_at=now,
+            )
+            h_keys = self._admit(
+                svc_c, router_c, 251, defs_c[1:2], created="2026-01-01T00:01:00Z"
+            )
+            c_keys = self._admit(
+                svc_c, router_c, 252, defs_c[2:3], created="2026-01-01T00:02:00Z"
+            )
+            self._order_ready(router_c, h_keys + c_keys, now - 10)
+            st.enter_context(svc_c.connected())
+            st.enter_context(
+                patch(
+                    "ci_core.router.execute",
+                    side_effect=lambda c, r, **_: (
+                        done_c.set(),
+                        completed_execution(wroot_c, c, r),
+                    )[1],
+                )
+            )
+            pump_ready(router_c)
+            # Only 2 PASS samples so far -> falls back to 14400s -> blocked.
+            self.assertFalse(done_c.is_set())
+            self.assertEqual(router_c.state.read()[c_keys[0]]["phase"], "QUEUED")
+            # Complete a 3rd PASS sample via finish() -> incremental cache activates backfill immediately.
+            third = self._admit(
+                svc_c, router_c, 253, defs_c[2:3], created="2026-01-01T00:00:30Z"
+            )[0]
+            router_c.state.update(
+                third,
+                phase="RUNNING",
+                phase_timestamps=dict(RUNNING=int(now - 320)),
+            )
+            router_c.finish(third, "PASS", 0, ["ok"], True, finished_at=int(now))
+            pump_ready(router_c)
+            self.assertTrue(done_c.wait(10))
+            self._wait_done(router_c, c_keys[0])
+
 
 if __name__ == "__main__":
     unittest.main()

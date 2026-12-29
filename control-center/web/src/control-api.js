@@ -95,7 +95,7 @@ function nodeFromIdentity(identity, worker, pool, deviceGroups = [], extra = {})
 function buildProjectionIndex(timeline) {
   const byTask = new Map();
   for (const projection of timeline?.projections || []) {
-    byTask.set(projection.task_uid, {projection, nodeId: null, groups: []});
+    byTask.set(projection.task_uid, {projection, nodeId: null, groups: [], rows: []});
   }
   for (const worker of timeline?.workers || []) {
     for (const pool of worker.pools || []) {
@@ -104,10 +104,13 @@ function buildProjectionIndex(timeline) {
         for (const group of node.device_groups || []) {
           const label = rangeLabel(group.devices);
           for (const block of group.dashed_blocks || []) {
-            const entry = byTask.get(block.task_uid) || {projection: block, nodeId: null, groups: []};
+            const entry = byTask.get(block.task_uid) || {projection: block, nodeId: null, groups: [], rows: []};
             entry.projection = block;
             entry.nodeId ??= nodeKey;
             if (label && !entry.groups.includes(label)) entry.groups.push(label);
+            if (nodeKey && label && !entry.rows.some((r) => r.nodeId === nodeKey && r.group === label)) {
+              entry.rows.push({nodeId: nodeKey, group: label});
+            }
             byTask.set(block.task_uid, entry);
           }
         }
@@ -265,6 +268,7 @@ function taskToCase(task, nodesByRef, projectionIndex, runKey, isHistory = false
     projectionStatus: projection?.projection_status || null,
     plannedNode: projected?.nodeId || node?.id || null,
     plannedGroups: projected?.groups?.length ? projected.groups : groups,
+    plannedRows: projected?.rows?.length ? projected.rows : null,
     storageTier: task.storage_tier || null,
     runUrl: task.run_url || null,
     archived: isHistory || task.storage_tier === "cold",
@@ -306,13 +310,18 @@ function runFromWorkflow(row, nodesByRef, projectionIndex, archived = false) {
   return run;
 }
 
-function cliTaskToCase(task, nodesByRef) {
+function cliTaskToCase(task, nodesByRef, projectionIndex) {
   const allocations = task.allocation || [];
   const first = allocations[0];
   const nodeId = first ? (nodesByRef.get(first.node_ref)?.id || first.node_ref || first.host_id || first.display_host_id || null) : null;
   const finished = task.finished_at != null && !IN_FLIGHT_CLI_STATUSES.has(task.status);
+  const uid = `cli:${task.task_id}`;
+  const projected = projectionIndex?.get(uid);
+  const projection = projected?.projection;
+  const scheduled = projection?.projection_status === "SCHEDULED";
+  const planned = scheduled ? minuteOfDay(projection.est_start) : null;
   return {
-    id: `cli:${task.task_id}`,
+    id: uid,
     isCli: true,
     cliTaskId: task.task_id,
     name: task.task_name || task.task_id,
@@ -325,6 +334,13 @@ function cliTaskToCase(task, nodesByRef) {
     timeoutMinute: task.timeout_minute ?? null,
     node: nodeId,
     allocations,
+    planned,
+    timelinePlanned: scheduled && projection.est_start != null ? projection.est_start / 60 : null,
+    timelinePlannedEnd: scheduled && projection.est_end != null ? projection.est_end / 60 : null,
+    projectionStatus: projection?.projection_status || null,
+    plannedNode: projected?.nodeId || nodeId,
+    plannedGroups: projected?.groups?.length ? projected.groups : [],
+    plannedRows: projected?.rows?.length ? projected.rows : null,
     timelineStarted: task.started_at == null ? null : task.started_at / 60,
     timelineFinished: finished ? task.finished_at / 60 : null,
     start: task.started_at == null ? null : task.started_at * 1000,
@@ -390,7 +406,7 @@ export async function loadControlCenter(access = "public") {
     const historyTasks = timeline.history_task_uids?.map((uid) => timeline.tasks_by_uid?.[uid]).filter(Boolean)
       ?? timeline.history_tasks ?? [];
     const timelineHistoryRuns = groupTimelineTasks(historyTasks.filter((task) => !caseIds.has(task.task_uid)), nodesByRef);
-    const timelineCliCases = (timeline.cli_tasks || []).map((task) => cliTaskToCase(task, nodesByRef));
+    const timelineCliCases = (timeline.cli_tasks || []).map((task) => cliTaskToCase(task, nodesByRef, projectionIndex));
     const timelineCases = [...cases, ...timelineHistoryRuns.flatMap((run) => run.cases), ...timelineCliCases];
     const repositories = modelTabs.map((model) => ({name: model.slug, sources: (model.repos || []).map((repo) => repo.repo)}));
     const workflowOrder = activeRuns

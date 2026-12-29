@@ -26,3 +26,19 @@ test("uses the worker's queue order and entire candidate combinations", () => {
     {projection: {task_uid: "D", projection_status: "WAITING_EXTERNAL"}, groupIndexes: []},
   ]);
 });
+
+test("EASY-backfill projects fitting short followers in pre-reservation gap while keeping over-window followers behind head", () => {
+  const now = 1000;
+  const idle = {state: "CONFIRMED_IDLE" as const, release_at: now, uncertain: false, paused: false, quarantined: false, offline: false};
+  const busy = {...idle, state: "LEASED" as const, release_at: now + 900, uncertain: true};
+  const results = projectSchedule([[
+    {task_uid: "cli:head16p", estimated_sec: 1800, backfill_sec: 1800, options: [[0, 1]]},
+    {task_uid: "train:over", estimated_sec: 400, backfill_sec: 850, options: [[0], [1]]},
+    {task_uid: "train:fit", estimated_sec: 360, backfill_sec: 400, options: [[0], [1]]},
+  ]], [idle, busy], now);
+  expect(results).toEqual([
+    {projection: {task_uid: "cli:head16p", projection_status: "SCHEDULED", est_start: now + 900, est_end: now + 2700, uncertain_release: true}, groupIndexes: [0, 1]},
+    {projection: {task_uid: "train:over", projection_status: "SCHEDULED", est_start: now + 2700, est_end: now + 3100, uncertain_release: true}, groupIndexes: [0]},
+    {projection: {task_uid: "train:fit", projection_status: "SCHEDULED", est_start: now, est_end: now + 360, uncertain_release: false}, groupIndexes: [0]},
+  ]);
+});

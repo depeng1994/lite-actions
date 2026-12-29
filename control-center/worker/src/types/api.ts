@@ -136,7 +136,7 @@ export interface TimelineCliTask {
   nnodes: number;
   ngpus_per_node: number;
   timeout_minute: number;
-  started_at: number;
+  started_at: number | null;
   finished_at: number | null;
   allocation: Allocation[];
 }

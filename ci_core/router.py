@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -10,10 +11,10 @@ import tempfile
 import threading
 import time
 import urllib.error
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 from pathlib import Path
 
@@ -40,7 +41,12 @@ from ci_core.contract import (
 )
 from ci_core.executor import ExternalNpuOccupancy, execute
 from ci_core.gitcode import RunChanged
-from ci_core.job_state import JobState, ordered_queued
+from ci_core.job_state import (
+    JobState,
+    duration_sample_key,
+    extract_pass_duration,
+    ordered_queued,
+)
 from ci_core.permissions import DIAGNOSTIC_DIR_MODE, DIAGNOSTIC_FILE_MODE
 from ci_core.plan import verify_definition
 from ci_core.reporting import (
@@ -235,6 +241,9 @@ PREWARM_NODE_LIMIT = 4
 RESOURCE_EXECUTION_SLOTS = 32
 BACKFILL_MAX_BYPASS = 3
 BACKFILL_BUFFER_SECONDS = 120
+BACKFILL_ESTIMATE_WINDOW = 10
+BACKFILL_ESTIMATE_MIN_SAMPLES = 3
+BACKFILL_ESTIMATE_PERCENTILE = 0.90
 _IN_FLIGHT_PHASES = ("RESERVED", "STAGING", "RUNNING", "CLEANING")
 
 
@@ -340,6 +349,12 @@ class Router:
                 self.release_sha = resolved_name
         self.next_discovery = 0.0
         self.state = JobState(self.root)
+        self._duration_lock = threading.Lock()
+        self._duration_samples = (
+            self.state.read_duration_samples(limit_per_key=BACKFILL_ESTIMATE_WINDOW)
+            if not self.is_test and hasattr(self.state, "read_duration_samples")
+            else {}
+        )
         self.quarantine_enabled = False
         self.supervisor = None
         self._supervisor_active = False
@@ -1364,6 +1379,66 @@ class Router:
         )
         return min(requested_min, limit_min) * 60
 
+    def _record_duration_sample(self, record):
+        if getattr(self, "is_test", False):
+            return
+        samples_map = getattr(self, "_duration_samples", None)
+        if samples_map is None:
+            return
+        extracted = extract_pass_duration(record)
+        if extracted is None:
+            return
+        sample_key, duration = extracted
+        lock = getattr(self, "_duration_lock", None)
+        with lock if lock is not None else nullcontext():
+            bucket = samples_map.get(sample_key)
+            if bucket is None:
+                bucket = deque(maxlen=BACKFILL_ESTIMATE_WINDOW)
+                samples_map[sample_key] = bucket
+            bucket.append(duration)
+
+    def _historical_duration_seconds(self, item, *, record=None):
+        samples_map = getattr(self, "_duration_samples", None)
+        if not samples_map:
+            return None
+        sample_key = duration_sample_key(
+            item,
+            (record or {}).get("run") if isinstance(record, dict) else None,
+            repo=str((record or {}).get("repo") or "")
+            if isinstance(record, dict)
+            else "",
+        )
+        if sample_key is None:
+            return None
+        lock = getattr(self, "_duration_lock", None)
+        with lock if lock is not None else nullcontext():
+            vals = list(samples_map.get(sample_key) or ())
+        if len(vals) < BACKFILL_ESTIMATE_MIN_SAMPLES:
+            return None
+        vals.sort()
+        idx = max(
+            0,
+            min(
+                len(vals) - 1,
+                math.ceil(BACKFILL_ESTIMATE_PERCENTILE * len(vals)) - 1,
+            ),
+        )
+        return int(vals[idx])
+
+    def _backfill_duration_seconds(self, case, pool_cfg, now, *, record=None):
+        raw = self._effective_execution_timeout_seconds(
+            case, pool_cfg, now, record=record
+        )
+        if case.get("kind") == "cli":
+            return raw
+        item = (
+            record.get("item")
+            if isinstance(record, dict) and isinstance(record.get("item"), dict)
+            else case
+        )
+        est = self._historical_duration_seconds(item, record=record)
+        return min(est, raw) if est is not None else raw
+
     def _record_end_time(self, record, pool_cfg, now):
         phase = record.get("phase")
         if phase == "CLEANING":
@@ -1375,13 +1450,18 @@ class Router:
             or item["execution_timeout_seconds"]
         )
         pts = record.get("phase_timestamps") or {}
-        if item.get("kind") == "cli" and phase in {"RESERVED", "STAGING"}:
-            exec_sec = self._effective_execution_timeout_seconds(
-                {"kind": "cli", "execution_timeout_seconds": exec_sec},
-                pool_cfg,
-                now,
-                record=record,
-            )
+        if item.get("kind") == "cli":
+            if phase in {"RESERVED", "STAGING"}:
+                exec_sec = self._effective_execution_timeout_seconds(
+                    {"kind": "cli", "execution_timeout_seconds": exec_sec},
+                    pool_cfg,
+                    now,
+                    record=record,
+                )
+        else:
+            est = self._historical_duration_seconds(item, record=record)
+            if est is not None:
+                exec_sec = min(est, exec_sec)
         start = (
             pts.get(phase)
             or (pts.get("STAGING") if phase == "RUNNING" else None)
@@ -1448,12 +1528,11 @@ class Router:
             >= BACKFILL_MAX_BYPASS
         ):
             return None
-        t_eff = self._effective_execution_timeout_seconds(
-            case, pool_cfg, now, record=record
-        )
-        if now + t_eff + BACKFILL_BUFFER_SECONDS > same.shadow_time:
+        t_est = self._backfill_duration_seconds(case, pool_cfg, now, record=record)
+        if now + t_est + BACKFILL_BUFFER_SECONDS > same.shadow_time:
             return None
-        return cross, t_eff, True
+        clamp_sec = t_est if case.get("kind") == "cli" else None
+        return cross, clamp_sec, True
 
     def _record_backfill_launch(
         self,
@@ -1874,13 +1953,15 @@ class Router:
         )
         if finished_at is not None:
             extra_fields["finished_at"] = finished_at
-        self.state.update(
+        updated = self.state.update(
             key,
             phase="PENDING_REPORT",
             quarantined=False,
             report=result,
             **extra_fields,
         )
+        if status == "PASS":
+            self._record_duration_sample(updated)
 
     def _approved_env(self, run, item, r, case, *, archive=None, validated=False):
         if "env_vars" in item:
