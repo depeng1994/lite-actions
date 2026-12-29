@@ -1510,23 +1510,24 @@ class TestBrokerAndWorkerSandboxTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            idle_busy_hosts = {("192.0.2.10:22", 0)}
             broker, sock, _ = self._make_broker(root)
             broker.enforce_peercred = False
-            broker.idle_busy_provider = lambda _pool, _now: set(idle_busy_hosts)
-            tried_hosts = []
-            mode = {"fail_all": True}
+            broker.idle_busy_provider = lambda _pool, _now: {("192.0.2.10:22", 0)}
+            tried_hosts, mode = [], {"state": "fail_all"}
 
             def fake_execute(case, subrun, *, root=None):
                 host_id = case["allocation"][0]["host_id"]
                 tried_hosts.append(host_id)
-                if mode["fail_all"]:
+                log = root / "run.log"
+                if mode["state"] == "fail_all":
                     raise ExternalNpuOccupancy(f"busy on {host_id}")
+                if mode["state"] == "prelaunch_busy":
+                    log.write_text("PRELAUNCH_BUSY\n", encoding="utf-8")
+                    return Execution(75, ["busy"], log, True, prelaunch_busy=True)
                 cb = subrun.get("_ci_phase_callback")
                 if cb is not None:
                     cb("LAUNCHING")
                     cb("RUNNING")
-                log = root / "run.log"
                 log.write_text("CASE_RESULT smoke_8p PASS 0\n", encoding="utf-8")
                 return Execution(0, ["OK"], log, True)
 
@@ -1555,16 +1556,14 @@ class TestBrokerAndWorkerSandboxTests(unittest.TestCase):
                     "execution_timeout_seconds": 90,
                     "env_vars": {"ASCEND_SET_ENV_PATH": "/usr/local/Ascend/set_env.sh"},
                 }
-
-                # 1) idle_busy_provider puts idle node (11) ahead of busy node (10),
-                #    retry_busy emits ZERO fake RUNNING callbacks, and second call
-                #    while both topologies are cooled down returns retry_busy immediately
-                #    without touching execute() again.
-                retry_phases = []
                 with (
                     patch("ci_core.test_broker.execute", side_effect=fake_execute),
                     patch("ci_core.test_broker.check_current", create=True),
                 ):
+                    # 1) idle_busy sorts idle node 11 ahead of busy node 10; prelaunch_busy
+                    #    and ExternalNpuOccupancy never leak LAUNCHING/RUNNING; cooled topologies
+                    #    return early remaining retry_after without re-running execute().
+                    retry_phases = []
                     r1 = client.request_run(
                         key="k-backoff",
                         run=run,
@@ -1577,6 +1576,13 @@ class TestBrokerAndWorkerSandboxTests(unittest.TestCase):
                     self.assertEqual(tried_hosts, ["192.0.2.11:22", "192.0.2.10:22"])
                     self.assertEqual(retry_phases, [])
 
+                    # Mixed cooled (node 11, 20s left) + newly failed (node 10) caps retry_after.
+                    broker._external_busy_until.clear()
+                    broker._mark_external_busy(
+                        [{"host_id": "192.0.2.11:22", "devices": list(range(8))}],
+                        time.time() + 20,
+                    )
+                    mode["state"] = "prelaunch_busy"
                     r2 = client.request_run(
                         key="k-backoff",
                         run=run,
@@ -1586,20 +1592,52 @@ class TestBrokerAndWorkerSandboxTests(unittest.TestCase):
                         on_phase=retry_phases.append,
                     )
                     self.assertTrue(r2.get("retry_busy"))
-                    self.assertEqual(len(tried_hosts), 2)
-                    self.assertGreaterEqual(r2["retry_after"], 5)
+                    self.assertLessEqual(r2["retry_after"], 21)
+                    self.assertEqual(retry_phases, [])
 
-                # 2) Test Worker Router (broker_active=True) MUST honor unavailable
-                #    backoff instead of zero-backoff spinning in pump().
+                    # 2) Real execution streams LAUNCHING+RUNNING with real allocation;
+                    #    legacy wire client (no stream_phases) receives 1 terminal JSON frame.
+                    mode["state"] = "pass"
+                    broker._external_busy_until.clear()
+                    live_phases, live_allocs = [], []
+                    r3 = client.request_run(
+                        key="k-stream",
+                        run=run,
+                        item=item,
+                        digest="8" * 64,
+                        defaults={},
+                        on_phase=live_phases.append,
+                        on_allocation=live_allocs.append,
+                    )
+                    self.assertEqual(r3["status"], "PASS")
+                    self.assertEqual(live_phases, ["LAUNCHING", "RUNNING"])
+                    self.assertEqual(live_allocs[-1][0]["host_id"], "192.0.2.11:22")
+
+                    legacy_req = {
+                        "op": "REQUEST_RUN",
+                        "payload": {
+                            "worker_id": "yellow-test-id77a1",
+                            "key": "k-legacy",
+                            "run": run,
+                            "item": item,
+                            "digest": "7" * 64,
+                            "defaults": {},
+                        },
+                    }
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as raw_sock:
+                        raw_sock.settimeout(10.0)
+                        raw_sock.connect(str(sock))
+                        raw_sock.sendall((json.dumps(legacy_req) + "\n").encode())
+                        raw_data = b"".join(iter(lambda: raw_sock.recv(65536), b""))
+                    lines = [ln for ln in raw_data.decode().splitlines() if ln.strip()]
+                    self.assertEqual(len(lines), 1)
+                    self.assertTrue(json.loads(lines[0])["ok"])
+
+                # 3) Test Worker Router (broker_active=True) honors unavailable backoff.
                 tw_root = root / "tw"
-                tw_root.mkdir()
-                (tw_root / "config").mkdir()
-                (tw_root / "config/pools.json").write_text(
-                    json.dumps(broker.pools), encoding="utf-8"
-                )
-                (tw_root / "config/workers.json").write_text(
-                    json.dumps(broker.workers), encoding="utf-8"
-                )
+                (tw_root / "config").mkdir(parents=True)
+                (tw_root / "config/pools.json").write_text(json.dumps(broker.pools))
+                (tw_root / "config/workers.json").write_text(json.dumps(broker.workers))
                 router = Router(
                     tw_root,
                     "yellow-test-id77a1",
@@ -1637,67 +1675,12 @@ class TestBrokerAndWorkerSandboxTests(unittest.TestCase):
                         for fut, _, _ in list(router.active.values()):
                             fut.result(5)
                         router.pump()
-                        # Immediate subsequent pump() during 60s backoff MUST NOT re-dispatch.
                         router.pump()
                         self.assertEqual(req_mock.call_count, 1)
-                        rec = router.state.get("k-spin")
-                        self.assertEqual(rec["phase"], "QUEUED")
-                        delay = router.next_wake_delay()
-                        self.assertIsNotNone(delay)
-                        self.assertGreater(delay, 30.0)
+                        self.assertEqual(router.state.get("k-spin")["phase"], "QUEUED")
+                        self.assertGreater(router.next_wake_delay(), 30.0)
                 finally:
                     router.close()
-
-                # 3) Real execution streams LAUNCHING + RUNNING with actual allocation
-                #    only after execute() triggers _ci_phase_callback; legacy client
-                #    without stream_phases gets only the single terminal JSON frame.
-                mode["fail_all"] = False
-                broker._external_busy_until.clear()
-                live_phases = []
-                live_allocs = []
-                with (
-                    patch("ci_core.test_broker.execute", side_effect=fake_execute),
-                    patch("ci_core.test_broker.check_current", create=True),
-                ):
-                    r3 = client.request_run(
-                        key="k-stream",
-                        run=run,
-                        item=item,
-                        digest="8" * 64,
-                        defaults={},
-                        on_phase=live_phases.append,
-                        on_allocation=live_allocs.append,
-                    )
-                    self.assertEqual(r3["status"], "PASS")
-                    self.assertEqual(live_phases, ["LAUNCHING", "RUNNING"])
-                    self.assertTrue(live_allocs)
-                    self.assertEqual(live_allocs[-1][0]["host_id"], "192.0.2.11:22")
-
-                    # Legacy wire check (no stream_phases flag => single line response).
-                    legacy_req = {
-                        "op": "REQUEST_RUN",
-                        "payload": {
-                            "worker_id": "yellow-test-id77a1",
-                            "key": "k-legacy",
-                            "run": run,
-                            "item": item,
-                            "digest": "7" * 64,
-                            "defaults": {},
-                        },
-                    }
-                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as raw_sock:
-                        raw_sock.settimeout(10.0)
-                        raw_sock.connect(str(sock))
-                        raw_sock.sendall((json.dumps(legacy_req) + "\n").encode())
-                        raw_data = b""
-                        while True:
-                            chunk = raw_sock.recv(65536)
-                            if not chunk:
-                                break
-                            raw_data += chunk
-                    lines = [ln for ln in raw_data.decode().splitlines() if ln.strip()]
-                    self.assertEqual(len(lines), 1)
-                    self.assertTrue(json.loads(lines[0])["ok"])
             finally:
                 broker.stop()
 

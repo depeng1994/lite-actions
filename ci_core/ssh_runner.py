@@ -1060,16 +1060,40 @@ def stage(
             + cache_update
             + "; }"
         )
+        from ci_core.transport import no_multiplex
+
         for attempt in range(2):
             try:
                 with archive.open("rb") as source:
-                    transport_run(
-                        host,
-                        upload_and_extract,
-                        stdin=source,
-                        timeout=900,
-                    )
-                break
+                    if attempt:
+                        with no_multiplex():
+                            res = transport_run(
+                                host,
+                                upload_and_extract,
+                                stdin=source,
+                                timeout=900,
+                                check=False,
+                            )
+                    else:
+                        res = transport_run(
+                            host,
+                            upload_and_extract,
+                            stdin=source,
+                            timeout=900,
+                            check=False,
+                        )
+                if res.returncode == 0:
+                    break
+                if res.returncode == 255 and not attempt:
+                    continue
+                detail = _format_stderr(
+                    res.stderr.decode("utf-8", errors="replace")
+                    if isinstance(res.stderr, bytes)
+                    else (res.stderr or "")
+                )
+                raise RuntimeError(
+                    f"verify and extract archive: exit={res.returncode} {detail}".rstrip()
+                )
             except subprocess.TimeoutExpired:
                 if attempt:
                     raise

@@ -552,12 +552,7 @@ class TestBrokerServer:
 
         class Handler(socketserver.StreamRequestHandler):
             def handle(self_handler):
-                def emit_phase(
-                    phase: str, allocation: list[dict] | None = None
-                ) -> None:
-                    frame: dict = {"event": "phase", "phase": phase}
-                    if allocation is not None:
-                        frame["allocation"] = _copy_allocation(allocation)
+                def send_frame(frame: dict) -> None:
                     try:
                         self_handler.wfile.write(
                             (
@@ -570,6 +565,14 @@ class TestBrokerServer:
                         self_handler.wfile.flush()
                     except OSError:
                         pass
+
+                def emit_phase(
+                    phase: str, allocation: list[dict] | None = None
+                ) -> None:
+                    frame: dict = {"event": "phase", "phase": phase}
+                    if allocation is not None:
+                        frame["allocation"] = _copy_allocation(allocation)
+                    send_frame(frame)
 
                 try:
                     broker._verify_peer(self_handler.request)
@@ -600,15 +603,7 @@ class TestBrokerServer:
                         "ok": False,
                         "error": f"{type(exc).__name__}: {str(exc)[:180]}",
                     }
-                try:
-                    encoded = (
-                        json.dumps(resp, ensure_ascii=False, separators=(",", ":"))
-                        + "\n"
-                    ).encode("utf-8")
-                    self_handler.wfile.write(encoded)
-                    self_handler.wfile.flush()
-                except OSError:
-                    pass
+                send_frame(resp)
 
         self._server = _ThreadedUnixServer(str(self.socket_path), Handler)
         sock_mode = (
@@ -1249,19 +1244,28 @@ class TestBrokerServer:
         alloc_keys = resource_keys(allocation)
         if not alloc_keys:
             return
-        with self._alloc_lock:
-            prev = self._external_busy_until.get(alloc_keys, 0.0)
-            if until > prev:
-                self._external_busy_until[alloc_keys] = until
+        from contextlib import nullcontext
+
+        with getattr(self, "_alloc_lock", None) or nullcontext():
+            busy = getattr(self, "_external_busy_until", None)
+            if busy is None:
+                busy = {}
+                self._external_busy_until = busy
+            if until > busy.get(alloc_keys, 0.0):
+                busy[alloc_keys] = until
 
     def _active_external_busy(
         self, now: float
     ) -> dict[frozenset[tuple[str, int]], float]:
-        with self._alloc_lock:
-            expired = [k for k, u in self._external_busy_until.items() if u <= now]
-            for k in expired:
-                self._external_busy_until.pop(k, None)
-            return dict(self._external_busy_until)
+        from contextlib import nullcontext
+
+        with getattr(self, "_alloc_lock", None) or nullcontext():
+            busy = getattr(self, "_external_busy_until", None)
+            if not busy:
+                return {}
+            for k in [k for k, u in busy.items() if u <= now]:
+                busy.pop(k, None)
+            return dict(busy)
 
     def _handle_request_run(self, payload: dict, *, on_phase=None) -> dict:
         if any(k in payload for k in FORBIDDEN_OVERRIDE_KEYS):
@@ -1393,9 +1397,10 @@ class TestBrokerServer:
             def iter_candidates():
                 now = time.time()
                 cooled = self._active_external_busy(now)
+                idle_provider = getattr(self, "idle_busy_provider", None)
                 idle_busy = (
-                    set(self.idle_busy_provider(case["pool"], now) or ())
-                    if self.idle_busy_provider is not None
+                    set(idle_provider(case["pool"], now) or ())
+                    if idle_provider is not None
                     else set()
                 )
                 attempt_busy = broker_busy()
@@ -1648,10 +1653,14 @@ class TestBrokerServer:
                     else:
                         self._set_active_allocation(key, None)
                     lease.close()
-            if skipped_cooled_until and last_busy == "RESOURCE_BUSY":
+            if skipped_cooled_until and last_busy in {
+                "RESOURCE_BUSY",
+                "EXTERNAL_OCCUPANCY",
+            }:
                 last_busy = "EXTERNAL_OCCUPANCY"
                 retry_after = max(
-                    5, int(math.ceil(min(skipped_cooled_until) - time.time()))
+                    5,
+                    min(60, int(math.ceil(min(skipped_cooled_until) - time.time()))),
                 )
             else:
                 retry_after = 60 if last_busy == "EXTERNAL_OCCUPANCY" else 15

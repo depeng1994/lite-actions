@@ -418,6 +418,7 @@ class ReclaimTests(unittest.TestCase):
             self.assertFalse(any(cmd.startswith("kill -9") for _, cmd in commands))
 
     def test_st_eight_pid_single_ssh_batch_reclaim_and_parallel_nodes(self):
+        import hashlib
         import io
         import os
         import shlex
@@ -428,51 +429,36 @@ class ReclaimTests(unittest.TestCase):
         from types import SimpleNamespace
         from unittest.mock import Mock, patch
 
-        from ci_core.executor import remote_preflight
+        from ci_core.executor import _bound_host_batch_signal, remote_preflight
 
         host_id_bytes = b"batch-reclaim-host-id"
-        import hashlib
-
         fp = hashlib.sha256(host_id_bytes).hexdigest()
-
-        def a3_table(pid_map):
-            header = (
-                "| NPU   Name | Health | Detail |\n"
-                "| Chip  Phy-ID | Bus-Id | Detail |\n"
-                "+===========================+===============+==================================+\n"
-            )
-            inv = "".join(
-                f"| {c} Ascend910 | OK | 100 |\n"
-                f"| {d} {c * 2 + d} | 0000:9{c}:00.{d} | 0 |\n"
+        inv_block = (
+            "| NPU   Name | Health | Detail |\n| Chip  Phy-ID | Bus-Id | Detail |\n"
+            "+===========================+===============+==================================+\n"
+            + "".join(
+                f"| {c} Ascend910 | OK | 100 |\n| {d} {c * 2 + d} | 0000:9{c}:00.{d} | 0 |\n"
                 "+---------------------------+---------------+----------------------------------+\n"
                 for c in range(4)
                 for d in range(2)
             )
-            proc_header = (
-                "+===========================+===============+==================================+\n"
-                "| NPU     Chip | Process id | Process name | Process memory(MB) | Process id in container |\n"
-                "+===========================+===============+==================================+\n"
-            )
+            + "+===========================+===============+==================================+\n"
+            "| NPU     Chip | Process id | Process name | Process memory(MB) | Process id in container |\n"
+            "+===========================+===============+==================================+\n"
+        )
+
+        def a3_table(pid_map):
             rows = []
             for c in range(4):
-                card_rows = []
-                for d in range(2):
-                    chip = c * 2 + d
-                    if chip in pid_map:
-                        card_rows.append(
-                            f"| {c} {d} | {pid_map[chip]} | python3 | 40000 | NA |\n"
-                        )
-                if card_rows:
-                    rows.extend(card_rows)
-                else:
-                    rows.append(f"| No running processes found in NPU {c} |\n")
-            return (
-                header
-                + inv
-                + proc_header
-                + "".join(rows)
-                + "+---------------------------+\n"
-            )
+                card_rows = [
+                    f"| {c} {d} | {pid_map[c * 2 + d]} | python3 | 40000 | NA |\n"
+                    for d in range(2)
+                    if (c * 2 + d) in pid_map
+                ]
+                rows.extend(
+                    card_rows or [f"| No running processes found in NPU {c} |\n"]
+                )
+            return inv_block + "".join(rows) + "+---------------------------+\n"
 
         busy_by_host = {
             "node0:22": {i: 1000 + i for i in range(8)},
@@ -481,9 +467,7 @@ class ReclaimTests(unittest.TestCase):
         scan_barrier = threading.Barrier(2, timeout=5)
         reclaim_barrier = threading.Barrier(2, timeout=5)
         exec_lock = threading.Lock()
-        batch_ssh_calls = []
-        signalled_pids = []
-        npu_smi_in_batch = []
+        batch_ssh_calls, signalled_pids, npu_smi_in_batch = [], [], []
 
         def fake_transport(host, command, *, timeout=60, check=False, stdin=None):
             if command == "npu-smi info":
@@ -499,37 +483,40 @@ class ReclaimTests(unittest.TestCase):
                 reclaim_barrier.wait()
                 batch_ssh_calls.append((host, command))
                 _, _, program, *args = shlex.split(command)
-                table_snapshot = a3_table(busy_by_host[host])
-                poller = Mock()
-                poller.poll.return_value = []
+                snapshot = a3_table(busy_by_host[host])
+                poller = Mock(poll=Mock(return_value=[]))
                 fd_to_pid = {}
-
-                def fake_open(pid, _flags):
-                    fd = 10000 + pid
-                    fd_to_pid[fd] = pid
-                    return fd
-
-                def fake_send(fd, sig):
-                    self.assertEqual(sig, signal.SIGKILL)
-                    signalled_pids.append((host, fd_to_pid[fd]))
-
-                def fake_subproc_run(argv, **_kw):
-                    npu_smi_in_batch.append((host, argv))
-                    return SimpleNamespace(returncode=0, stdout=table_snapshot)
-
                 out = io.StringIO()
                 with (
                     exec_lock,
                     patch.object(sys, "argv", ["-c", *args]),
-                    patch.object(os, "pidfd_open", side_effect=fake_open, create=True),
+                    patch.object(
+                        os,
+                        "pidfd_open",
+                        side_effect=lambda p, _f: (
+                            fd_to_pid.setdefault(10000 + p, p) and 10000 + p
+                        ),
+                        create=True,
+                    ),
                     patch.object(os, "close"),
                     patch.object(
-                        signal, "pidfd_send_signal", side_effect=fake_send, create=True
+                        signal,
+                        "pidfd_send_signal",
+                        side_effect=lambda fd, _s: signalled_pids.append(
+                            (host, fd_to_pid[fd])
+                        ),
+                        create=True,
                     ),
                     patch("select.poll", return_value=poller),
                     patch("pathlib.Path.read_bytes", return_value=host_id_bytes),
                     patch("pathlib.Path.read_text", side_effect=FileNotFoundError),
-                    patch("subprocess.run", side_effect=fake_subproc_run),
+                    patch(
+                        "subprocess.run",
+                        side_effect=lambda argv, **_kw: (
+                            npu_smi_in_batch.append((host, argv))
+                            or SimpleNamespace(returncode=0, stdout=snapshot)
+                        ),
+                    ),
                     redirect_stdout(out),
                 ):
                     exec(
@@ -564,8 +551,6 @@ class ReclaimTests(unittest.TestCase):
         with patch("ci_core.transport.run", side_effect=fake_transport):
             remote_preflight(case, {"p": pool}, prepare_nodes=False)
 
-        # 8 PIDs on node0 + 4 PIDs on node1 => exactly 2 batched SSH calls (1 per host)
-        # and exactly 1 npu-smi snapshot per host inside the batch helper.
         self.assertEqual(len(batch_ssh_calls), 2)
         self.assertEqual(len(npu_smi_in_batch), 2)
         self.assertEqual(
@@ -574,6 +559,37 @@ class ReclaimTests(unittest.TestCase):
                 [("node0:22", 1000 + i) for i in range(8)]
                 + [("node1:22", 2000 + i) for i in range(4)]
             ),
+        )
+
+        # Verify task_cgroup batch dedup never caches a transient "GONE" for live siblings.
+        cg_calls = []
+
+        def fake_cg_reclaim(pid, scope, _check, _open, _send):
+            cg_calls.append(pid)
+            return False if pid == 3000 else "TASK_SIGNALED"
+
+        poller = Mock(poll=Mock(return_value=[]))
+        cg_table = a3_table({0: 3000, 1: 3001, 2: 3002})
+        with (
+            patch.object(os, "pidfd_open", side_effect=lambda p, _f: p, create=True),
+            patch.object(os, "close"),
+            patch.object(signal, "pidfd_send_signal", create=True),
+            patch("select.poll", return_value=poller),
+            patch("pathlib.Path.read_bytes", return_value=host_id_bytes),
+            patch(
+                "subprocess.run",
+                return_value=SimpleNamespace(returncode=0, stdout=cg_table),
+            ),
+            patch("ci_core.executor.task_cgroup", return_value="/sys/fs/cgroup/t1"),
+            patch("ci_core.executor.reclaim_task_cgroup", side_effect=fake_cg_reclaim),
+        ):
+            statuses = _bound_host_batch_signal(
+                [3000, 3001, 3002], list(range(8)), fp, "card-die", list(range(8))
+            )
+        # PID 3000 returned GONE (not cached); PID 3001 ran TASK_SIGNALED (cached for 3002).
+        self.assertEqual(cg_calls, [3000, 3001])
+        self.assertEqual(
+            statuses, {"3000": "GONE", "3001": "TASK_SIGNALED", "3002": "TASK_SIGNALED"}
         )
 
 

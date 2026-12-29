@@ -65,7 +65,9 @@ def multiplex_options(*, multiplex: bool | None = None) -> list[str]:
         "-o",
         f"ControlPath={_control_dir()}/%C",
         "-o",
-        "ServerAliveCountMax=3",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=2",
     ]
 
 
@@ -97,33 +99,24 @@ def command(host, script, *, multiplex: bool | None = None):
     ]
 
 
-def run(
-    host,
-    script,
-    *,
-    timeout=90,
-    check=True,
-    stdin=None,
-    input=None,
-    multiplex: bool | None = None,
-):
+def run(host, script, *, timeout=90, check=True, stdin=None, input=None):
     is_text = (stdin is None and input is None) or isinstance(input, str)
     kwargs = {"capture_output": True, "text": is_text, "timeout": timeout}
     if stdin is not None:
         kwargs["stdin"] = stdin
     if input is not None:
         kwargs["input"] = input
-    use_mux = (
-        getattr(_THREAD_LOCAL, "multiplex", True) if multiplex is None else multiplex
-    )
-    result = subprocess.run(command(host, script, multiplex=use_mux), **kwargs)
-    if (
-        result.returncode == 255
-        and use_mux
-        and _control_persist() > 0
-        and stdin is None
-    ):
+    use_mux = getattr(_THREAD_LOCAL, "multiplex", True)
+    can_fallback = use_mux and _control_persist() > 0 and stdin is None
+    try:
+        result = subprocess.run(command(host, script, multiplex=use_mux), **kwargs)
+    except subprocess.TimeoutExpired:
+        if not can_fallback:
+            raise
         result = subprocess.run(command(host, script, multiplex=False), **kwargs)
+    else:
+        if result.returncode == 255 and can_fallback:
+            result = subprocess.run(command(host, script, multiplex=False), **kwargs)
     if check and result.returncode:
         raise RuntimeError(f"SSH operation failed on {host}: exit={result.returncode}")
     return result
