@@ -864,6 +864,11 @@ def model_archive(
                     env=env,
                 )
                 break
+            except subprocess.TimeoutExpired:
+                if env is not gitcode_ssh_env:
+                    raise
+                # A stalled SSH transfer must still allow the HTTPS attempt.
+                continue
             except subprocess.CalledProcessError as exc:
                 last_error = exc
         else:

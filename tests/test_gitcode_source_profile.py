@@ -609,30 +609,17 @@ class SourceProfileTests(unittest.TestCase):
         self.assertIn(str(key), command)
         self.assertIn("-o IdentitiesOnly=yes", command)
 
-    def test_gitcode_fetch_sets_non_git_user_agent(self):
-        source = self.root / "user-agent-source"
-        source.mkdir()
-        subprocess.run(["git", "init", "-q", str(source)], check=True)
-        (source / "marker").write_text("user-agent", encoding="utf-8")
-        subprocess.run(["git", "-C", str(source), "add", "marker"], check=True)
-        subprocess.run(
-            [
-                "git",
-                "-C",
-                str(source),
-                "-c",
-                "user.email=test@example.invalid",
-                "-c",
-                "user.name=Fixture",
-                "commit",
-                "-qm",
-                "fixture",
-            ],
-            check=True,
-        )
-        sha = subprocess.check_output(
-            ["git", "-C", str(source), "rev-parse", "HEAD"], text=True
-        ).strip()
+    def test_gitcode_ssh_timeout_retries_https_with_non_git_user_agent(self):
+        source, sha = self._local_commit("user-agent")
+        key = self.root / "id_ed25519_gitcode"
+        key.touch()
+        real_run = subprocess.run
+
+        def timeout_ssh(cmd, **kwargs):
+            if "fetch" in cmd and cmd[-2].startswith("git@gitcode.com:"):
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+            return real_run(cmd, **kwargs)
+
         work = self.root / "user-agent-work"
         work.mkdir()
         home = self.root / "user-agent-home"
@@ -650,15 +637,16 @@ class SourceProfileTests(unittest.TestCase):
         )
         env = {
             "HOME": str(home),
+            "LITE_ACTIONS_GITCODE_SSH_KEY": str(key),
             "XDG_CONFIG_HOME": str(home),
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_TERMINAL_PROMPT": "0",
             "GIT_CONFIG_COUNT": "0",
         }
         with (
-            patch.dict(os.environ, env),
+            patch.dict(os.environ, env, clear=True),
             patch("ci_core.ssh_runner.ROOT", self.root),
-            patch("ci_core.ssh_runner.subprocess.run", wraps=subprocess.run) as run,
+            patch("ci_core.ssh_runner.subprocess.run", side_effect=timeout_ssh) as run,
         ):
             archive = model_archive(
                 sha,
@@ -666,13 +654,9 @@ class SourceProfileTests(unittest.TestCase):
                 source_repo=self.client.repo,
                 provider="gitcode",
             )
-        fetch = next(
-            call
-            for call in run.call_args_list
-            if call.args
-            and call.args[0][:3] == ["git", "-C", str(work / "repo")]
-            and "fetch" in call.args[0]
-        )
+        ssh, fetch = [call for call in run.call_args_list if "fetch" in call.args[0]]
+        self.assertIn("GIT_SSH_COMMAND", ssh.kwargs["env"])
+        self.assertNotIn("GIT_SSH_COMMAND", fetch.kwargs["env"])
         child_env = fetch.kwargs["env"]
         self.assertEqual(
             child_env["GIT_CONFIG_VALUE_0"],
