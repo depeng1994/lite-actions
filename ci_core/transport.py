@@ -1,5 +1,7 @@
 """SSH transport: canonical aliases, optional trusted existing-container binding."""
 
+from __future__ import annotations
+
 import os
 import re
 import shlex
