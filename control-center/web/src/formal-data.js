@@ -160,6 +160,13 @@ export function flagFor(config, node, group) {
 export function plannedTime(item, config, nodes) {
   if (item.projectionStatus === "NO_ESTIMATE" || item.projectionStatus === "WAITING_EXTERNAL") return null;
   if (item.planned == null) return null;
+  if (item.plannedRows?.length) {
+    for (const {nodeId, group} of item.plannedRows) {
+      const node = nodes.find(({id}) => id === nodeId);
+      if (!node || flagFor(config, node, group)) return null;
+    }
+    return item.planned;
+  }
   if (!item.plannedNode) return item.planned;
   const node = nodes.find(({id}) => id === item.plannedNode);
   if (!node || item.plannedGroups?.some((group) => flagFor(config, node, group))) return null;

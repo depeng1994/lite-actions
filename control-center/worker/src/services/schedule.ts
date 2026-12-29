@@ -33,18 +33,38 @@ export function estimate(samples: number[], now: number, started?: number | null
     estimate_status: started != null && now - started > median ? "EXCEEDED" : "ESTIMATED"};
 }
 
-export type QueueTask = {task_uid: string; estimated_sec: number | null; options: number[][]};
+export const BACKFILL_BUFFER_SECONDS = 120;
+export const BACKFILL_MAX_BYPASS = 3;
+const BACKFILL_ESTIMATE_MIN_SAMPLES = 3;
+
+export function backfillEstimateSec(samples: number[]): number | null {
+  const sorted = samples.slice(0, 10).sort((a, b) => a - b);
+  return sorted.length < BACKFILL_ESTIMATE_MIN_SAMPLES
+    ? null
+    : sorted[Math.ceil(0.9 * sorted.length) - 1];
+}
+
+export type QueueTask = {
+  task_uid: string;
+  estimated_sec: number | null;
+  backfill_sec?: number | null;
+  options: number[][];
+};
 export type ProjectionRow = Pick<DeviceGroup, "state" | "paused" | "quarantined" | "offline"> &
   {release_at: number; uncertain: boolean; peers?: number[]};
+
+type Gap = {start: number; end: number; uncertain: boolean};
 
 export function projectSchedule(queues: QueueTask[][], groups: ProjectionRow[], now: number) {
   const free = groups.map(group => ({
     blocked: group.state === "UNKNOWN_BUSY" || group.paused || group.quarantined || group.offline,
     time: Math.max(group.release_at, now), uncertain: group.uncertain,
   }));
+  const gaps: (Gap | null)[] = free.map(() => null);
   const output: {projection: Projection; groupIndexes: number[]}[] = [];
   for (const queue of queues) {
     let noEstimate = false;
+    let bypassCount = 0;
     for (const task of queue) {
       const {task_uid, estimated_sec} = task;
       if (noEstimate || estimated_sec === null) {
@@ -52,24 +72,58 @@ export function projectSchedule(queues: QueueTask[][], groups: ProjectionRow[], 
         output.push({projection: {task_uid, projection_status: "NO_ESTIMATE"}, groupIndexes: []});
         continue;
       }
-      let best: {at: number; indexes: number[]; uncertain: boolean} | undefined;
-      for (const indexes of task.options) {
-        if (!indexes.length || indexes.some(index => !free[index] || free[index].blocked)) continue;
-        const at = Math.max(...indexes.map(index => free[index].time));
-        if (!best || at < best.at) best = {at, indexes, uncertain: indexes.some(index => free[index].uncertain)};
+      const backfillSec = task.backfill_sec === undefined ? estimated_sec : task.backfill_sec;
+      let chosen: {at: number; indexes: number[]; uncertain: boolean; isGap: boolean} | undefined;
+      if (backfillSec !== null && bypassCount < BACKFILL_MAX_BYPASS) {
+        for (const indexes of task.options) {
+          if (!indexes.length || indexes.some(index => !free[index] || free[index].blocked || !gaps[index])) continue;
+          const at = Math.max(...indexes.map(index => gaps[index]!.start));
+          const limit = Math.min(...indexes.map(index => gaps[index]!.end));
+          if (at + backfillSec + BACKFILL_BUFFER_SECONDS > limit) continue;
+          if (!chosen || at < chosen.at) {
+            chosen = {at, indexes, uncertain: indexes.some(index => gaps[index]!.uncertain), isGap: true};
+          }
+        }
       }
-      if (!best) {
+      if (!chosen) {
+        for (const indexes of task.options) {
+          if (!indexes.length || indexes.some(index => !free[index] || free[index].blocked)) continue;
+          const at = Math.max(...indexes.map(index => free[index].time));
+          if (!chosen || at < chosen.at) {
+            chosen = {at, indexes, uncertain: indexes.some(index => free[index].uncertain), isGap: false};
+          }
+        }
+      }
+      if (!chosen) {
         output.push({projection: {task_uid, projection_status: "WAITING_EXTERNAL"}, groupIndexes: []});
         continue;
       }
-      const end = best.at + estimated_sec;
-      const occupied = new Set(best.indexes.flatMap(index => [index, ...(groups[index].peers ?? [])]));
-      for (const index of occupied) {
-        free[index].time = Math.max(free[index].time, end);
-        free[index].uncertain ||= best.uncertain;
+      const end = chosen.at + estimated_sec;
+      const occupied = new Set(chosen.indexes.flatMap(index => [index, ...(groups[index].peers ?? [])]));
+      if (chosen.isGap) {
+        for (const index of occupied) {
+          const gap = gaps[index];
+          if (gap) {
+            gap.start = Math.max(gap.start, end);
+            gap.uncertain ||= chosen.uncertain;
+            if (gap.start >= gap.end) gaps[index] = null;
+          }
+        }
+        bypassCount += 1;
+      } else {
+        for (const index of occupied) {
+          if (!gaps[index] && free[index].time < chosen.at) {
+            gaps[index] = {start: free[index].time, end: chosen.at, uncertain: free[index].uncertain};
+          }
+          free[index].time = Math.max(free[index].time, end);
+          free[index].uncertain ||= chosen.uncertain;
+        }
       }
-      output.push({projection: {task_uid, projection_status: "SCHEDULED", est_start: best.at, est_end: end,
-        uncertain_release: best.uncertain}, groupIndexes: best.indexes});
+      output.push({
+        projection: {task_uid, projection_status: "SCHEDULED", est_start: chosen.at, est_end: end,
+          uncertain_release: chosen.uncertain},
+        groupIndexes: chosen.indexes,
+      });
     }
   }
   return output;

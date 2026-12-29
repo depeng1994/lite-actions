@@ -193,7 +193,9 @@ const LeaseBar = memo(function LeaseBar({ item, run, rows, config, nodes, clockS
   const ended = item.node && item.timelineFinished != null && ["成功", "失败", "超时", "已取消"].includes(item.status);
   const poolRows = rows.filter((row) => row.node && row.worker === item.worker && row.pool === item.pool);
   const resourceRowsList = queued
-    ? poolRows.filter((row) => row.node.id === item.plannedNode && item.plannedGroups?.includes(row.group))
+    ? item.plannedRows?.length
+      ? poolRows.filter((row) => item.plannedRows.some((entry) => entry.nodeId === row.node.id && entry.group === row.group))
+      : poolRows.filter((row) => row.node.id === item.plannedNode && item.plannedGroups?.includes(row.group))
     : poolRows.filter((row) => item.allocations?.some((allocation) => row.node.id === allocation.node_ref
         && row.node.groupDeviceIds[row.group].some((id) => allocation.devices.includes(id))));
   if (!resourceRowsList.length || (!queued && !actual && !ended)) return null;

@@ -11,6 +11,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 from ci_core.permissions import DIAGNOSTIC_DIR_MODE, DIAGNOSTIC_FILE_MODE
@@ -179,6 +180,71 @@ def queue_identity(record):
     return item.get("target_pool"), item.get("kind")
 
 
+def _is_test_worker(worker) -> bool:
+    if not isinstance(worker, str):
+        return False
+    from ci_core.contract import parse_worker_identity
+
+    try:
+        return bool(parse_worker_identity(worker)["is_test"])
+    except ValueError:
+        return False
+
+
+def duration_sample_key(
+    item: dict, run: dict | None = None, *, repo: str = ""
+) -> tuple[str, str, str, int, int] | None:
+    if item.get("kind") not in {"train", "npu_smoke"}:
+        return None
+    test_id = item.get("test_id")
+    pool = item.get("target_pool") or item.get("pool")
+    res = item.get("resources") or {}
+    nodes, devices = res.get("nodes"), res.get("devices_per_node")
+    if not (
+        test_id
+        and pool
+        and type(nodes) is int
+        and nodes > 0
+        and type(devices) is int
+        and devices > 0
+    ):
+        return None
+    raw_repo = (
+        repo
+        or (run or {}).get("_ci_repo")
+        or ((run or {}).get("repository") or {}).get("full_name")
+        or ""
+    )
+    model = str(raw_repo).rsplit("/", 1)[-1].strip().lower()
+    return (model, test_id, pool, nodes, devices) if model else None
+
+
+def extract_pass_duration(
+    record: dict,
+) -> tuple[tuple[str, str, str, int, int], int] | None:
+    if record.get("reconciled") or (record.get("report") or {}).get("status") != "PASS":
+        return None
+    item = record.get("item") or {}
+    if _is_test_worker(item.get("worker")):
+        return None
+    key = duration_sample_key(
+        item, record.get("run"), repo=str(record.get("repo") or "")
+    )
+    pts = record.get("phase_timestamps") or {}
+    start = pts.get("RUNNING")
+    if not isinstance(start, (int, float)):
+        start = pts.get("RESERVED")
+    end = pts.get("FINISHED")
+    if (
+        key is None
+        or not isinstance(start, (int, float))
+        or not isinstance(end, (int, float))
+    ):
+        return None
+    duration = int(end - start)
+    return (key, duration) if duration > 0 else None
+
+
 def workflow_identity(record):
     run = record.get("run", {})
     return ":".join(
@@ -206,19 +272,14 @@ def workflow_order_key(identity):
 
 def _skip_workflow_priority(record):
     item = record.get("item", {})
-    kind = item.get("kind")
-    if kind in {"worker_probe", "test_worker_deploy", "test_worker_cleanup", "cli"}:
+    if item.get("kind") in {
+        "worker_probe",
+        "test_worker_deploy",
+        "test_worker_cleanup",
+        "cli",
+    }:
         return True
-    worker = item.get("worker")
-    if isinstance(worker, str):
-        from ci_core.contract import parse_worker_identity
-
-        try:
-            if parse_worker_identity(worker)["is_test"]:
-                return True
-        except ValueError:
-            pass
-    return False
+    return _is_test_worker(item.get("worker"))
 
 
 def _queue_sort_key(kv):
@@ -850,6 +911,27 @@ class JobState:
                 k: json.loads(v)
                 for k, v in conn.execute("SELECT key, value_json FROM state_meta")
             }
+
+    def read_duration_samples(
+        self, *, limit_per_key: int = 10
+    ) -> dict[tuple[str, str, str, int, int], deque[int]]:
+        if not self._ensure_ready(create=False):
+            return {}
+        samples: dict[tuple[str, str, str, int, int], deque[int]] = {}
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT record_json FROM jobs WHERE phase = 'REPORTED' "
+                "ORDER BY reported_at ASC, rowid ASC"
+            ).fetchall()
+        for (record_json,) in rows:
+            try:
+                extracted = extract_pass_duration(json.loads(record_json))
+            except ValueError:
+                continue
+            if extracted is not None:
+                key, duration = extracted
+                samples.setdefault(key, deque(maxlen=limit_per_key)).append(duration)
+        return samples
 
     def update(self, key: str, **fields) -> dict:
         if key == _META:

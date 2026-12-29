@@ -4,9 +4,10 @@ import {type Context, HttpError} from "../router";
 import type {SqlStatement} from "../storage/sqlStore";
 import type {CaseKind, CliTaskStatus, DeviceGroup, ModelRepo, ModelTab, OccupancyBlock, OccupancyOccupant, Phase, Projection, Provider, TaskDetail, TaskSummary, Timeline, TimelineCliTask, WorkflowList, WorkflowResult, WorkflowRow, WorkerId} from "../types/api";
 import {pepper} from "./auth";
-import {aggregateHealth, type GroupRow, isPoolVisible, normalizeOccupants, occupantOwnerKey, offline, overlaps, parseOccupants, type Pools, projectDevice, type RawAllocation, type WorkerRow, workerStatus} from "./deviceState";
+import {aggregateHealth, type GroupRow, isPoolVisible, normalizeOccupants, occupantOwnerKey, offline, overlaps, parseOccupants, type Pool, type Pools, projectDevice, type RawAllocation, resolveNodeSchedulingMode, type WorkerRow, workerStatus} from "./deviceState";
 import {refreshWorkflowRuns, type WorkflowIdentity as IngestWorkflowIdentity} from "./ingest";
-import {durationKey, estimate, estimates, projectSchedule, type ProjectionRow, type QueueTask} from "./schedule";
+import {backfillEstimateSec, durationKey, estimate, estimates, projectSchedule, type ProjectionRow, type QueueTask} from "./schedule";
+import {resolveEffectiveTimeoutLimitMin} from "./tasks";
 import {base64url} from "../utils/crypto";
 import {blobBuffer, gunzip} from "../utils/gzip";
 import {nodeIdentity} from "../utils/mask";
@@ -43,8 +44,8 @@ function repoVisible(context: Context, provider: string, repo: string): boolean 
   return Boolean(context.principal) || isPublicRepo(provider as Provider, repo);
 }
 
-async function summaries(context: Context, rows: TaskRow[]): Promise<TaskSummary[]> {
-  const samples = await estimates(context.env.DB, rows);
+async function summaries(context: Context, rows: TaskRow[], preloadedSamples?: Map<string, number[]>): Promise<TaskSummary[]> {
+  const samples = preloadedSamples ?? await estimates(context.env.DB, rows);
   const nodes = new Map<string, ReturnType<typeof nodeIdentity>>();
   const node = (host: string) => {
     let result = nodes.get(host);
@@ -499,10 +500,124 @@ function shouldCoalesceOccupancy(prev: OccupancyBlock, next: OccupancyBlock): bo
 type CliTimelineRow = {
   task_id: string; task_name: string; user_id: string; gitea_repo: string; pool: string;
   status: CliTaskStatus; nnodes: number; ngpus_per_node: number; timeout_minute: number;
+  requested_timeout_minute?: number | null;
   allocated_nodes_json: string; created_at: number;
   started_at: number | null; finished_at: number | null;
 };
 type CliLease = CliTimelineRow & {allocated_hosts: string[]};
+
+function cliCandidateOptions(
+  pool: Pool,
+  physical: RawAllocation[],
+  nnodes: number,
+  ngpus: number,
+): number[][] {
+  if (nnodes < 1 || ngpus < 1 || !physical.length) return [];
+  const eligibleHosts = new Set(
+    pool.nodes
+      .filter(node => resolveNodeSchedulingMode(pool, node) === "lite-actions"
+        && (!Array.isArray(node.capabilities) || node.capabilities.includes("cli")))
+      .map(node => node.host_id),
+  );
+  const byHost = new Map<string, number[]>();
+  const indexByKey = new Map<string, number>();
+  for (let idx = 0; idx < physical.length; idx += 1) {
+    const {host_id, devices} = physical[idx];
+    if (!eligibleHosts.has(host_id)) continue;
+    indexByKey.set(JSON.stringify([host_id, devices]), idx);
+    if (devices.length === ngpus) (byHost.get(host_id) ?? (byHost.set(host_id, []), byHost.get(host_id)!)).push(idx);
+  }
+  if (nnodes === 1) {
+    const single = [...byHost.values()].flat().slice(0, 64).map(idx => [idx]);
+    if (single.length) return single;
+    // Fallback to whole-node multi-group aggregation matching ci_core/scheduler.py.
+    const whole: number[][] = [];
+    for (const hostId of eligibleHosts) {
+      const idxs = physical.flatMap((alloc, idx) => alloc.host_id === hostId ? [idx] : []);
+      if (idxs.length >= 2 && new Set(idxs.flatMap(idx => physical[idx].devices)).size === ngpus) {
+        whole.push(idxs);
+      }
+    }
+    return whole.slice(0, 64);
+  }
+  const verified = pool.verified_multinode_allocations ?? [];
+  if (verified.length) {
+    return verified
+      .filter(alloc => alloc.length === nnodes && alloc.every(entry => entry.devices.length === ngpus))
+      .map(alloc => alloc.map(entry => indexByKey.get(JSON.stringify([entry.host_id, entry.devices.slice().sort((a, b) => a - b)]))))
+      .filter((idxs): idxs is number[] => idxs.every((idx): idx is number => idx !== undefined))
+      .slice(0, 64);
+  }
+  const hosts = [...byHost.values()];
+  const out: number[][] = [];
+  const walk = (start: number, picked: number[]) => {
+    if (out.length >= 32) return;
+    if (picked.length === nnodes) { out.push([...picked]); return; }
+    for (let i = start; i <= hosts.length - (nnodes - picked.length); i += 1) {
+      for (const idx of hosts[i]) {
+        picked.push(idx);
+        walk(i + 1, picked);
+        picked.pop();
+        if (out.length >= 32) return;
+      }
+    }
+  };
+  if (hosts.length >= nnodes) walk(0, []);
+  return out;
+}
+
+function mergeOrderedStreams(
+  trainStream: Array<{at: number; task: QueueTask}>,
+  cliStream: Array<{at: number; task: QueueTask}>,
+): QueueTask[] {
+  // Mirror ordered_queued() in-place slot replacement when move_up reorders within a stream.
+  const trainSlots = trainStream.map(entry => entry.at).sort((a, b) => a - b);
+  const cliSlots = cliStream.map(entry => entry.at).sort((a, b) => a - b);
+  const merged: QueueTask[] = [];
+  let ti = 0;
+  let ci = 0;
+  while (ti < trainStream.length && ci < cliStream.length) {
+    merged.push(trainSlots[ti] <= cliSlots[ci] ? trainStream[ti++].task : cliStream[ci++].task);
+  }
+  while (ti < trainStream.length) merged.push(trainStream[ti++].task);
+  while (ci < cliStream.length) merged.push(cliStream[ci++].task);
+  return merged;
+}
+
+function collectQueuedCliStream(
+  zone: WorkerId,
+  poolName: string,
+  pool: Pool,
+  physical: RawAllocation[],
+  queuedCliRows: CliTimelineRow[],
+  cliTimelineMap: Map<string, TimelineCliTask>,
+  now: number,
+): Array<{at: number; task: QueueTask}> {
+  if (pool.observe_only) return [];
+  const limitMin = resolveEffectiveTimeoutLimitMin(pool.qrun_policy, now);
+  const stream: Array<{at: number; task: QueueTask}> = [];
+  for (const cli of queuedCliRows) {
+    if (cli.pool !== poolName) continue;
+    const effectiveMin = Math.max(1, Math.min(cli.requested_timeout_minute ?? cli.timeout_minute, limitMin));
+    stream.push({
+      at: cli.created_at,
+      task: {
+        task_uid: `cli:${cli.task_id}`,
+        estimated_sec: effectiveMin * 60,
+        backfill_sec: effectiveMin * 60,
+        options: cliCandidateOptions(pool, physical, cli.nnodes, cli.ngpus_per_node),
+      },
+    });
+    if (!cliTimelineMap.has(cli.task_id)) {
+      cliTimelineMap.set(cli.task_id, {
+        task_id: cli.task_id, task_name: cli.task_name, user_id: cli.user_id, gitea_repo: cli.gitea_repo,
+        worker_id: zone, pool: cli.pool, status: cli.status, nnodes: cli.nnodes, ngpus_per_node: cli.ngpus_per_node,
+        timeout_minute: effectiveMin, started_at: null, finished_at: null, allocation: [],
+      });
+    }
+  }
+  return stream;
+}
 
 function parseAllocatedHosts(raw: string | null | undefined): string[] {
   if (!raw || raw === "[]") return [];
@@ -562,10 +677,16 @@ export async function timeline(context: Context): Promise<Timeline> {
     db.prepare("SELECT * FROM queue_orders ORDER BY worker_id,pool_name,kind,queue_pos,task_uid"),
     db.prepare("SELECT worker_id,scope,pool_name,host_id,devices_json FROM cluster_drain_targets"),
     db.prepare(`SELECT task_id,task_name,user_id,gitea_repo,pool,status,nnodes,ngpus_per_node,timeout_minute,
-        allocated_nodes_json,created_at,started_at,finished_at
+        requested_timeout_minute,allocated_nodes_json,created_at,started_at,finished_at
       FROM cli_tasks
       WHERE status IN ('staging','running','cancelling') AND allocated_nodes_json != '[]'
       ORDER BY COALESCE(started_at,created_at) ASC, task_id ASC`),
+    db.prepare(`SELECT task_id,task_name,user_id,gitea_repo,pool,status,nnodes,ngpus_per_node,timeout_minute,
+        requested_timeout_minute,allocated_nodes_json,created_at,started_at,finished_at
+      FROM cli_tasks
+      WHERE status='queued'
+      ORDER BY queue_priority ASC, created_at ASC, task_id ASC
+      LIMIT 200`),
   ];
   if (historyHours > 0) {
     const since = context.now - historyHours * 3600;
@@ -591,16 +712,16 @@ export async function timeline(context: Context): Promise<Timeline> {
       LIMIT 2000`).bind(since, context.now));
   }
   const results = await db.batch(statements);
-  const [health, versions, activeRows, observations, queueRows, drains, activeCliRows] = results.slice(0, 7).map(result => result.results ?? []) as unknown as
-    [WorkerRow[], Revision[], TaskRow[], GroupRow[], QueueRow[], Array<{worker_id: WorkerId; scope: string; pool_name: string; host_id: string | null; devices_json: string | null}>, CliTimelineRow[]];
+  const [health, versions, activeRows, observations, queueRows, drains, activeCliRows, queuedCliRows] = results.slice(0, 8).map(result => result.results ?? []) as unknown as
+    [WorkerRow[], Revision[], TaskRow[], GroupRow[], QueueRow[], Array<{worker_id: WorkerId; scope: string; pool_name: string; host_id: string | null; devices_json: string | null}>, CliTimelineRow[], CliTimelineRow[]];
   // The tasks of a repository marked authenticated stay with signed-in readers.
   const visible = (rows: TaskRow[]) => rows.filter(task => repoVisible(context, task.provider, task.repo));
   const tasks = visible(activeRows);
-  const historyTasks = historyHours > 0 ? visible((results[7]?.results ?? []) as unknown as TaskRow[]) : [];
-  const occupancyRows = (results[8]?.results ?? []) as unknown as Array<OccupancyBlock & {
+  const historyTasks = historyHours > 0 ? visible((results[8]?.results ?? []) as unknown as TaskRow[]) : [];
+  const occupancyRows = (results[9]?.results ?? []) as unknown as Array<OccupancyBlock & {
     worker_id: WorkerId; pool_name: string; host_id: string; devices_json: string; occupants_json?: string | null;
   }>;
-  const historyCliRows = historyHours > 0 ? ((results[9]?.results ?? []) as unknown as CliTimelineRow[]) : [];
+  const historyCliRows = historyHours > 0 ? ((results[10]?.results ?? []) as unknown as CliTimelineRow[]) : [];
   const toCliLeases = (rows: CliTimelineRow[]): CliLease[] => rows
     .map(row => ({...row, allocated_hosts: parseAllocatedHosts(row.allocated_nodes_json)}))
     .filter(row => row.allocated_hosts.length > 0);
@@ -625,7 +746,8 @@ export async function timeline(context: Context): Promise<Timeline> {
   }
   const latest = versions.at(-1)?.revision ?? 0;
   const latestPools = JSON.parse(versions.at(-1)?.config_json ?? "{}") as Pools;
-  const details = await summaries(context, tasks);
+  const activeSamples = await estimates(db, tasks);
+  const details = await summaries(context, tasks, activeSamples);
   const historyDetails = historyTasks.length ? await summaries(context, historyTasks) : [];
   const byUid = new Map(tasks.map((task, i) => [task.task_uid, {task, detail: details[i], allocation: allocation(task)}]));
   const activeLeases = [...byUid.values()].filter(lease => lease.allocation.length && lease.task.phase !== "QUEUED");
@@ -738,6 +860,10 @@ export async function timeline(context: Context): Promise<Timeline> {
             release_at = Math.max(release_at, ending);
             uncertain ||= detail.estimated_sec === null || ending <= context.now || task.phase === "CLEANING";
           }
+          for (const cli of activeCliForGroup) {
+            const ending = (cli.started_at ?? cli.created_at) + cli.timeout_minute * 60;
+            if (ending > context.now) release_at = Math.max(release_at, ending);
+          }
           for (const {task, allocation: allocatedNodes} of [...activeForGroup, ...historyLeases.filter(matchesGroup)]) {
             const start_at = task.running_at ?? task.reserved_at ?? task.started_at ?? context.now;
             const related = blocks.get(task.task_uid) ?? [];
@@ -795,18 +921,33 @@ export async function timeline(context: Context): Promise<Timeline> {
         const {host_id, devices} = physical[index];
         states[index].peers = physical.flatMap((other, i) => i !== index && overlaps(host_id, devices, [other]) ? [i] : []);
       }
-      const queues = new Map<CaseKind, QueueTask[]>();
+      const trainStream: Array<{at: number; task: QueueTask}> = [];
+      const smokeQueue: QueueTask[] = [];
       for (const queued of queueRows) {
         if (queued.worker_id !== zone || queued.pool_name !== pool_name) continue;
         const entry = byUid.get(queued.task_uid);
         if (!entry || entry.task.phase !== "QUEUED") continue;
         const candidates = JSON.parse(queued.candidate_group_idxs_json) as {rev: number; options: number[][]};
         if (candidates.rev !== (worker?.applied_rev ?? 0)) continue;
-        const queue = queues.get(queued.kind) ?? [];
-        queues.set(queued.kind, queue);
-        queue.push({task_uid: queued.task_uid, estimated_sec: entry.detail.estimated_sec, options: candidates.options});
+        const shapeSamples = activeSamples.get(durationKey(entry.detail)) ?? [];
+        const qTask: QueueTask = {
+          task_uid: queued.task_uid,
+          estimated_sec: entry.detail.estimated_sec,
+          backfill_sec: backfillEstimateSec(shapeSamples),
+          options: candidates.options,
+        };
+        if (queued.kind === "npu_smoke") {
+          smokeQueue.push(qTask);
+        } else {
+          trainStream.push({at: entry.task.queued_at ?? 0, task: qTask});
+        }
       }
-      for (const {projection, groupIndexes} of projectSchedule([...queues.values()], states, context.now)) {
+      const nonSmokeQueue = mergeOrderedStreams(
+        trainStream,
+        collectQueuedCliStream(zone, pool_name, pool, physical, queuedCliRows, cliTimelineMap, context.now),
+      );
+      const scheduleQueues = [nonSmokeQueue, smokeQueue].filter(q => q.length > 0);
+      for (const {projection, groupIndexes} of projectSchedule(scheduleQueues, states, context.now)) {
         projections.push(projection);
         for (const index of groupIndexes) rows[index].dashed_blocks.push(projection);
       }
