@@ -126,6 +126,9 @@ test("public queue endpoints expose all repositories and real node hosts while k
   expect(uidsOf(Object.values(publicTimeline.queued_by_pool).flat())).toContain("t_private");
   const publicHistory = await timeline("/public/timeline?visibility=1&history_hours=72");
   expect(uidsOf(publicHistory.history_tasks ?? [])).toContain("t_private_done");
+  const timelineTask = publicHistory.history_tasks?.find(t => t.task_uid === "t_private_done");
+  expect(timelineTask?.allocation[0].display_host_id).toBe("198.xxx.xxx.1:22");
+  expect(timelineTask?.allocation[0].host_id).toBeUndefined();
   const pubDetail = await request("/public/tasks/t_private_done");
   expect(pubDetail.status).toBe(200);
   expect((await pubDetail.json<{allocation: {host_id?: string}[]}>()).allocation[0].host_id).toBe("198.51.100.1:22");

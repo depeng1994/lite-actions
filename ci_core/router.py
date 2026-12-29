@@ -260,12 +260,6 @@ def _set_case_timeout(case, target_seconds):
     return updated
 
 
-def _clamp_case_timeout(case, max_seconds):
-    if case["execution_timeout_seconds"] <= max_seconds:
-        return case
-    return _set_case_timeout(case, max_seconds)
-
-
 def queue_timeout(kind):
     return {
         "train": TRAIN_QUEUE_TIMEOUT_SECONDS,
@@ -907,7 +901,7 @@ class Router:
                 return
             is_cli = r["run"].get("_ci_provider") == CLI_PROVIDER
             try:
-                extra_state = {}
+                cli_resp = None
                 if getattr(self, "_broker_active", False) is True:
                     ident = self.broker.post_progress(
                         r["run"],
@@ -930,17 +924,7 @@ class Router:
                         return
                     ident = r.get("progress_id") or f"cli:{r['run']['id']}"
                     if isinstance(resp, dict):
-                        cc_to = resp.get("timeout_minute")
-                        if type(cc_to) is int and 1 <= cc_to <= CLI_MAX_TIMEOUT_MINUTES:
-                            extra_state["cli_effective_timeout_minute"] = cc_to
-                        if "admin_timeout_minute" in resp:
-                            admin_to = resp.get("admin_timeout_minute")
-                            extra_state["cli_admin_timeout_minute"] = (
-                                admin_to
-                                if type(admin_to) is int
-                                and 1 <= admin_to <= CLI_MAX_TIMEOUT_MINUTES
-                                else None
-                            )
+                        cli_resp = resp
                 else:
                     ident = progress(
                         self.client_for(r["run"]),
@@ -958,9 +942,19 @@ class Router:
                     updates["progress_id"] = ident
                 if not async_delivery or latest.get("phase") == phase:
                     updates["last_sent_phase"] = phase
-                    updates.update(extra_state)
                 if updates:
                     self.state.update(key, **updates)
+                if cli_resp is not None and (
+                    not async_delivery or latest.get("phase") == phase
+                ):
+                    self._sync_cli_timeout_state(
+                        key,
+                        latest,
+                        cli_resp.get("admin_timeout_minute"),
+                        cli_resp.get("timeout_minute"),
+                        has_admin="admin_timeout_minute" in cli_resp,
+                        change_count=cli_resp.get("timeout_change_count"),
+                    )
             except urllib.error.HTTPError as exc:
                 if is_cli and exc.code == 409 and not async_delivery:
                     raise
@@ -1159,11 +1153,30 @@ class Router:
         return raw if type(raw) is int and 1 <= raw <= CLI_MAX_TIMEOUT_MINUTES else None
 
     def _sync_cli_timeout_state(
-        self, key, record, raw_admin, raw_effective=None, *, has_admin: bool = True
+        self,
+        key,
+        record,
+        raw_admin,
+        raw_effective=None,
+        *,
+        has_admin: bool = True,
+        change_count=None,
     ):
         if record is None or (record.get("item") or {}).get("kind") != "cli":
             return
+        cur_count = record.get("cli_timeout_change_count")
+        incoming_count = (
+            change_count if type(change_count) is int and change_count >= 0 else None
+        )
+        if (
+            incoming_count is not None
+            and type(cur_count) is int
+            and incoming_count < cur_count
+        ):
+            return
         updates = {}
+        if incoming_count is not None and incoming_count != cur_count:
+            updates["cli_timeout_change_count"] = incoming_count
         if has_admin:
             admin_min = self._valid_cli_timeout_minute(raw_admin)
             if record.get("cli_admin_timeout_minute") != admin_min:
@@ -1245,6 +1258,9 @@ class Router:
                 )
                 if raw_admin is not None:
                     entry_record["cli_admin_timeout_minute"] = raw_admin
+                raw_cnt = ci_task.get("timeout_change_count")
+                if type(raw_cnt) is int and raw_cnt >= 0:
+                    entry_record["cli_timeout_change_count"] = raw_cnt
             entries.append((key, entry_record))
         if (
             run.get("_ci_provider") == "gitcode"
@@ -1298,6 +1314,7 @@ class Router:
                             ci_task.get("admin_timeout_minute"),
                             ci_task.get("timeout_minute"),
                             has_admin=has_admin,
+                            change_count=ci_task.get("timeout_change_count"),
                         )
         if primary_pending:
             if getattr(self, "_broker_active", False) is True:
@@ -2978,7 +2995,7 @@ class Router:
                             continue
                         exclude, clamp_sec, counted_same_bypass = plan
                         target_case = (
-                            _clamp_case_timeout(case, clamp_sec)
+                            _set_case_timeout(case, clamp_sec)
                             if clamp_sec is not None
                             else case
                         )
@@ -3229,6 +3246,7 @@ class Router:
                     current.get("admin_timeout_minute"),
                     current.get("timeout_minute"),
                     has_admin="admin_timeout_minute" in current,
+                    change_count=current.get("timeout_change_count"),
                 )
             superseded = current.get("run_attempt", r["run"].get("run_attempt", 1)) > r[
                 "run"

@@ -125,7 +125,6 @@ export function App() {
   const [cliTasks, setCliTasks] = useState([]);
   const [cliTasksError, setCliTasksError] = useState("");
   const [busyCliTaskId, setBusyCliTaskId] = useState(null);
-  const [cliDetailRevision, setCliDetailRevision] = useState(0);
   const [locateTaskId, setLocateTaskId] = useState(null);
   const [timelineCases, setTimelineCases] = useState(initialCases);
   const [workflowOrder, setWorkflowOrder] = useState(initialQueueOrder);
@@ -630,7 +629,6 @@ export function App() {
 
   const saveCliTaskTimeout = (task, timeoutMinute) => runCliTaskAction(task, async () => {
     const response = await apiSetCliTaskTimeout(task.task_id, timeoutMinute);
-    setCliDetailRevision((rev) => rev + 1);
     if (response?.status === "NOOP") return "最终超时未发生变化";
     return timeoutMinute === null
       ? `已清除任务 ${task.task_name} 的管理员超时设置`
@@ -672,7 +670,7 @@ export function App() {
     {route.page === "queue" && <QueueView key={`${route.model}:${route.source}`} {...viewProps}
       model={route.model} initialSource={route.source} locateTaskId={locateTaskId}
       onLocateHandled={() => setLocateTaskId(null)}
-      cliTasks={cliTasks} cliTasksError={cliTasksError} busyCliTaskId={busyCliTaskId} cliDetailRevision={cliDetailRevision} onMoveUpCliTask={moveUpCliTask}
+      cliTasks={cliTasks} cliTasksError={cliTasksError} busyCliTaskId={busyCliTaskId} onMoveUpCliTask={moveUpCliTask}
       onHistoryFiltersChange={(next) => setCustomHistoryFilters({ page: route.page, routeModel: route.model, filters: next })}
       cancellations={cancellations} priorities={priorities} queue={queue} />}
     {route.page === "efficiency" && <EfficiencyView initialPool={route.pool} cliTasks={cliTasks} cliTasksError={cliTasksError}

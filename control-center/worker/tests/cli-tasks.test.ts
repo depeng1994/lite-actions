@@ -196,7 +196,7 @@ test("E07 cancel transitions queued immediately and keeps running in cancelling 
     data: {status: "running"},
     now: BASE_NOW + 4,
   }, envConfig);
-  expect(await midReport.json()).toEqual({ok: true, status: "cancelling", cancel_requested: true, timeout_minute: 30, admin_timeout_minute: null});
+  expect(await midReport.json()).toEqual({ok: true, status: "cancelling", cancel_requested: true, timeout_minute: 30, admin_timeout_minute: null, timeout_change_count: 0});
 
   // Terminal worker report completes cancellation.
   const finalReport = await request("/worker/tasks/t-cancel-r/report", {
@@ -204,7 +204,7 @@ test("E07 cancel transitions queued immediately and keeps running in cancelling 
     data: {status: "cancelled", exit_codes: {"0": 130, "1": 130}},
     now: BASE_NOW + 5,
   }, envConfig);
-  expect(await finalReport.json()).toEqual({ok: true, status: "cancelled", cancel_requested: false, timeout_minute: 30, admin_timeout_minute: null});
+  expect(await finalReport.json()).toEqual({ok: true, status: "cancelled", cancel_requested: false, timeout_minute: 30, admin_timeout_minute: null, timeout_change_count: 0});
 });
 
 test("E15 admin move-up swaps adjacent queued tasks and returns NOOP at queue head", async () => {
@@ -757,9 +757,13 @@ test("admin final timeout overrides busy policy & user timeout, restores on clea
   const auditCount = await db.prepare("SELECT COUNT(*) AS c FROM audit_logs WHERE action='SET_TASK_TIMEOUT' AND target_id='t-adm-to-1'").first<number>("c");
   expect(auditCount).toBe(3);
 
-  // 7. Terminal task rejects timeout edits with 409 TASK_STATE_CONFLICT.
+  // 7. Cancelling and terminal tasks reject timeout edits with 409 TASK_STATE_CONFLICT.
+  await request("/tasks/t-adm-to-1/cancel", {method: "POST", cookie: adminCookie, now: busyNow + 680}, envConfig);
+  expect((await request("/admin/tasks/t-adm-to-1/timeout", {
+    method: "POST", cookie: adminCookie, data: {timeout_minute: 90}, now: busyNow + 685,
+  }, envConfig)).status).toBe(409);
   await request("/worker/tasks/t-adm-to-1/report", {
-    headers: workerHeaders("blue"), data: {status: "passed"}, now: busyNow + 700,
+    headers: workerHeaders("blue"), data: {status: "cancelled"}, now: busyNow + 700,
   }, envConfig);
   expect((await request("/admin/tasks/t-adm-to-1/timeout", {
     method: "POST", cookie: adminCookie, data: {timeout_minute: 90}, now: busyNow + 710,

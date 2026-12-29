@@ -40,13 +40,18 @@ function canCancel(context: Context, provider: Provider, repo: string): boolean 
   return supportsCancel(context.env, provider, repo);
 }
 
-async function summaries(context: Context, rows: TaskRow[], preloadedSamples?: Map<string, number[]>): Promise<TaskSummary[]> {
+async function summaries(
+  context: Context,
+  rows: TaskRow[],
+  preloadedSamples?: Map<string, number[]>,
+  revealHost = true,
+): Promise<TaskSummary[]> {
   const samples = preloadedSamples ?? await estimates(context.env.DB, rows);
   const nodes = new Map<string, ReturnType<typeof nodeIdentity>>();
   const node = (host: string) => {
     let result = nodes.get(host);
     if (!result) {
-      result = nodeIdentity(pepper(context), host, true);
+      result = nodeIdentity(pepper(context), host, revealHost);
       nodes.set(host, result);
     }
     return result;
@@ -734,8 +739,9 @@ export async function timeline(context: Context): Promise<Timeline> {
   const latest = versions.at(-1)?.revision ?? 0;
   const latestPools = JSON.parse(versions.at(-1)?.config_json ?? "{}") as Pools;
   const activeSamples = await estimates(db, tasks);
-  const details = await summaries(context, tasks, activeSamples);
-  const historyDetails = historyTasks.length ? await summaries(context, historyTasks) : [];
+  const revealTimelineHosts = Boolean(context.principal);
+  const details = await summaries(context, tasks, activeSamples, revealTimelineHosts);
+  const historyDetails = historyTasks.length ? await summaries(context, historyTasks, undefined, revealTimelineHosts) : [];
   const byUid = new Map(tasks.map((task, i) => [task.task_uid, {task, detail: details[i], allocation: allocation(task)}]));
   const activeLeases = [...byUid.values()].filter(lease => lease.allocation.length && lease.task.phase !== "QUEUED");
   const historyLeases = historyTasks.map(task => ({task, allocation: allocation(task)}));

@@ -41,6 +41,9 @@ from ci_core.permissions import DIAGNOSTIC_DIR_MODE, DIAGNOSTIC_FILE_MODE
 from ci_core.ssh_runner import StageDiskLow, stage_root_for
 from ci_core.task_cgroup import reclaim_task_cgroup, task_cgroup
 
+_CANCEL_RETRY_INTERVAL_SEC = 15.0
+_CANCEL_ABORT_GRACE_SEC = 90.0
+
 BASE = Path(__file__).resolve().parents[1]
 CHIP_PROCESS = re.compile(r"^\|\s*(\d+)\s*([01])\s*\|\s*(\d+)\s*\|")
 MARKER_START = "RESULT_LAST_20_LINES_BEGIN"
@@ -1643,14 +1646,18 @@ def _execute_via_agent(case: dict, run: dict, *, root: Path = BASE) -> Execution
 
             exec_timeout = int(case["execution_timeout_seconds"])
             invoke_timeout = (
-                exec_timeout + 60
+                exec_timeout
                 if is_ci
-                else max(exec_timeout, CLI_MAX_TIMEOUT_MINUTES * 60) + 60
-            )
-            deadline_fn = run.get("_ci_deadline_fn") if not is_ci else None
-            cancel_dispatched = cancelled_by_control = timed_out_by_control = False
+                else max(exec_timeout, CLI_MAX_TIMEOUT_MINUTES * 60)
+            ) + 60
+            deadline_fn = None if is_ci else run.get("_ci_deadline_fn")
+            cancel_reason: str | None = None
+            cancelled_by_control = timed_out_by_control = forced_abort = False
+            cancel_at = last_retry_at = 0.0
+            release_attempts = 0
             timeout_info: tuple[int, str] | None = None
-            with ThreadPoolExecutor(max_workers=len(nodes)) as run_exec:
+            run_exec = ThreadPoolExecutor(max_workers=len(nodes))
+            try:
                 pending = {
                     run_exec.submit(
                         sr.agent_invoke, n, "run", _run_pl(n), timeout=invoke_timeout
@@ -1684,32 +1691,57 @@ def _execute_via_agent(case: dict, run: dict, *, root: Path = BASE) -> Execution
                             first_error = (hid, int(nrc))
                     if not pending:
                         break
-                    if cancel is not None and cancel.is_set():
-                        reason_now = "cancelled"
-                        cancelled_by_control = True
-                    elif first_error is not None:
-                        reason_now = "sibling_failed"
-                    elif deadline_fn is not None:
-                        dl = deadline_fn()
-                        if dl is not None and time.time() >= dl[0]:
-                            reason_now = "timed_out"
-                            timed_out_by_control = True
-                            timeout_info = (dl[1], dl[2])
-                        else:
-                            reason_now = None
-                    else:
-                        reason_now = None
-                    if reason_now and not cancel_dispatched:
-                        cancel_dispatched = True
-                        if timed_out_by_control and timeout_info is not None:
-                            stream.write(
-                                f"RUNTIME_LIMIT_EXCEEDED limit={timeout_info[0]}m source={timeout_info[1]}\n"
+                    if cancel_reason is None:
+                        if cancel is not None and cancel.is_set():
+                            cancel_reason, cancelled_by_control = "cancelled", True
+                        elif first_error is not None:
+                            cancel_reason = "sibling_failed"
+                        elif (
+                            deadline_fn
+                            and (dl := deadline_fn())
+                            and time.time() >= dl[0]
+                        ):
+                            cancel_reason, timed_out_by_control, timeout_info = (
+                                "timed_out",
+                                True,
+                                (dl[1], dl[2]),
                             )
-                        stream.write(
-                            f"PROPAGATE_CANCEL reason={reason_now} task={task_id}\n"
-                        )
-                        stream.flush()
-                        _release(reason_now, targets=nodes, stream=stream)
+                        if cancel_reason:
+                            cancel_at = last_retry_at = time.monotonic()
+                            release_attempts = 1
+                            if timeout_info:
+                                stream.write(
+                                    f"RUNTIME_LIMIT_EXCEEDED limit={timeout_info[0]}m source={timeout_info[1]}\n"
+                                )
+                            stream.write(
+                                f"PROPAGATE_CANCEL reason={cancel_reason} task={task_id}\n"
+                            )
+                            stream.flush()
+                            _release(cancel_reason, targets=nodes, stream=stream)
+                    else:
+                        now_mono = time.monotonic()
+                        if now_mono - cancel_at >= _CANCEL_ABORT_GRACE_SEC:
+                            forced_abort = True
+                            stream.write(
+                                f"PROPAGATE_CANCEL_TIMEOUT reason={cancel_reason} task={task_id} pending={len(pending)}\n"
+                            )
+                            stream.flush()
+                            break
+                        if (
+                            release_attempts < 3
+                            and now_mono - last_retry_at >= _CANCEL_RETRY_INTERVAL_SEC
+                        ):
+                            targets = [
+                                n
+                                for n in pending.values()
+                                if n["ssh"] not in all_revoked
+                            ]
+                            if targets:
+                                release_attempts += 1
+                                last_retry_at = now_mono
+                                _release(cancel_reason, targets=targets, stream=stream)
+            finally:
+                run_exec.shutdown(wait=not forced_abort, cancel_futures=True)
 
             _fill_missing_codes(
                 130 if cancelled_by_control else (124 if timed_out_by_control else 125)

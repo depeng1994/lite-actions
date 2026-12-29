@@ -5,7 +5,6 @@ import type {
   CliTaskView,
   CliTimeoutChange,
   QrunPolicy,
-  Role,
   StageTimingKey,
   StageTimingStats,
   TaskTimingsSummary,
@@ -367,19 +366,7 @@ async function loadTimeoutChanges(db: SqlStore, taskId: string): Promise<CliTime
     ORDER BY change_id ASC
     LIMIT ?
   `).bind(taskId, MAX_TIMEOUT_CHANGES).all<CliTimeoutChange>();
-  return results.map(row => ({
-    change_id: Number(row.change_id),
-    task_id: row.task_id,
-    actor_username: row.actor_username,
-    actor_role: row.actor_role as Role,
-    task_status: row.task_status as CliTaskStatus,
-    from_admin_minute: row.from_admin_minute ?? null,
-    to_admin_minute: row.to_admin_minute ?? null,
-    from_effective_minute: Number(row.from_effective_minute),
-    to_effective_minute: Number(row.to_effective_minute),
-    elapsed_sec: row.elapsed_sec == null ? null : Number(row.elapsed_sec),
-    created_at: Number(row.created_at),
-  }));
+  return results;
 }
 
 function formatTaskRow(
@@ -548,7 +535,7 @@ export async function submitCliTask(context: Context, input: Record<string, unkn
   return {created, task: await formatSingleTask(db, row, context)};
 }
 
-export async function listCliTasks(context: Context, options: {publicView?: boolean; defaultStatus?: string | null} = {}) {
+export async function listCliTasks(context: Context, options: {defaultStatus?: string | null} = {}) {
   const params = context.url.searchParams;
   const userParam = params.get("user_id");
   const poolParam = params.get("pool");
@@ -607,7 +594,7 @@ export async function listCliTasks(context: Context, options: {publicView?: bool
   return {tasks, now: context.now};
 }
 
-export async function getCliTask(context: Context, taskId: string, _options: {publicView?: boolean} = {}) {
+export async function getCliTask(context: Context, taskId: string) {
   const id = string(taskId, "task_id", 128, RUN_ID);
   const db = context.env.DB;
   const [row, pools] = await Promise.all([
@@ -789,8 +776,8 @@ export async function setCliTaskTimeout(context: Context, taskId: string, input:
   for (let attempt = 0; attempt < REPORT_CAS_ATTEMPTS; attempt += 1) {
     const task = await db.prepare("SELECT * FROM cli_tasks WHERE task_id=?").bind(id).first<CliTaskRow>();
     if (!task) throw new HttpError(404, "TASK_NOT_FOUND");
-    if (TERMINAL_STATUSES.has(task.status)) {
-      throw new HttpError(409, "TASK_STATE_CONFLICT", `Task ${id} is already in terminal state ${task.status}`);
+    if (TERMINAL_STATUSES.has(task.status) || task.status === "cancelling") {
+      throw new HttpError(409, "TASK_STATE_CONFLICT", `Task ${id} cannot change timeout in state ${task.status}`);
     }
 
     const prevAdmin = task.admin_timeout_minute ?? null;
@@ -805,23 +792,17 @@ export async function setCliTaskTimeout(context: Context, taskId: string, input:
     const requestedMin = task.requested_timeout_minute ?? task.timeout_minute;
     const poolCfg = Object.hasOwn(pools, task.pool) ? pools[task.pool] : undefined;
     const inFlight = RUNNING_STATUSES.has(task.status);
-    let fromEffective: number;
-    let toEffective: number;
-    let nextTimeoutMinute: number;
-    let elapsedSec: number | null;
-    if (inFlight) {
-      fromEffective = prevAdmin ?? task.timeout_minute;
-      const fallbackMin = Math.min(requestedMin, resolveEffectiveTimeoutLimitMin(poolCfg?.qrun_policy, task.started_at ?? context.now));
-      toEffective = targetAdmin ?? fallbackMin;
-      nextTimeoutMinute = toEffective;
-      elapsedSec = task.started_at != null ? Math.max(0, context.now - task.started_at) : null;
-    } else {
-      const policyLimit = resolveEffectiveTimeoutLimitMin(poolCfg?.qrun_policy, context.now);
-      fromEffective = prevAdmin ?? Math.min(requestedMin, policyLimit);
-      toEffective = targetAdmin ?? Math.min(requestedMin, policyLimit);
-      nextTimeoutMinute = task.timeout_minute;
-      elapsedSec = null;
-    }
+    const policyLimit = resolveEffectiveTimeoutLimitMin(
+      poolCfg?.qrun_policy,
+      inFlight ? (task.started_at ?? context.now) : context.now,
+    );
+    const fallbackMin = Math.min(requestedMin, policyLimit);
+    const fromEffective = inFlight ? (prevAdmin ?? task.timeout_minute) : (prevAdmin ?? fallbackMin);
+    const toEffective = targetAdmin ?? fallbackMin;
+    const nextTimeoutMinute = inFlight ? toEffective : task.timeout_minute;
+    const elapsedSec = task.status === "running" && task.started_at != null
+      ? Math.max(0, context.now - task.started_at)
+      : null;
 
     const prevCount = Number(task.timeout_change_count ?? 0);
     const nextAdminBy = targetAdmin === null ? null : actor.username;
@@ -971,6 +952,7 @@ export async function reportWorkerCliTask(context: Context, taskId: string, inpu
         cancel_requested: nextStatus === "cancelling",
         timeout_minute: nextTimeoutMinute,
         admin_timeout_minute: adminMin,
+        timeout_change_count: prevChangeCount,
       };
     }
 

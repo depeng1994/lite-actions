@@ -144,6 +144,9 @@ class FakeControlServer:
         with self.lock:
             task = self.tasks[task_id]
             task["admin_timeout_minute"] = timeout_minute
+            task["timeout_change_count"] = (
+                int(task.get("timeout_change_count") or 0) + 1
+            )
             if timeout_minute is not None and task["status"] in {
                 "staging",
                 "running",
@@ -179,6 +182,7 @@ class FakeControlServer:
                     "ok": True,
                     "status": task["status"],
                     "cancel_requested": task["cancel_requested"],
+                    "timeout_change_count": int(task.get("timeout_change_count") or 0),
                 }
                 if "admin_timeout_minute" in task:
                     resp["admin_timeout_minute"] = task["admin_timeout_minute"]
@@ -1049,35 +1053,32 @@ class CliTaskDispatchST(unittest.TestCase):
                 finally:
                     router.close()
 
-    def test_admin_timeout_shorten_while_running_triggers_timed_out_not_cancelled(
-        self,
-    ) -> None:
-        """ST: admin shortening a running CLI task triggers TIMED_OUT (rc=124), not CANCELLED."""
-        busy_ts = 1797470520.0
-        clock = [busy_ts]
-        task = {
-            **_sample_cli_task("20261229-100001-a00888888-sh01", nnodes=1),
-            "commands": {"0": "sleep 3600"},
-            "env": {"global": {}, "nodes": {}},
-            "timeout_minute": 60,
-        }
-        in_run = threading.Event()
-        stop_run = threading.Event()
+    def _run_live_cli_timeout_scenario(
+        self, task: dict, *, qrun_policy: dict | None = None, on_running=None
+    ) -> tuple[dict, FakeControlServer, list[int], list[int], list[str]]:
+        """Run a 1-node CLI task with controllable virtual clock until remote cancel/report."""
+        clock = [1797470520.0]  # 2026-12-17 09:22 +08:00 (Thursday busy hour)
+        in_run, stop_run = threading.Event(), threading.Event()
+        prep_timeouts: list[int] = []
+        run_timeouts: list[int] = []
         cancel_reasons: list[str] = []
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            _configure_pools(root, assets_groups=("209", "209"))
+            _configure_pools(
+                root, assets_groups=("209", "209"), qrun_policy=qrun_policy
+            )
             server = FakeControlServer([task])
 
             def fake_run(host, script, timeout=90, check=True, stdin=None):
                 action, payload = _parse_agent_cmd(script)
                 if action == "prepare":
+                    prep_timeouts.append(payload["timeout_seconds"])
                     return _ssh_json({"stage_a_ms": 20})
                 if action == "run":
+                    run_timeouts.append(payload["timeout_seconds"])
                     in_run.set()
                     stop_run.wait(timeout=5.0)
-                    # Container killed by remote cancel exits non-124 (e.g. 137); Router must still report TIMED_OUT/124.
                     return _ssh_json({"exit_code": 137, "stage_b_ms": 20}, rc=137)
                 if action == "cancel":
                     cancel_reasons.append(str(payload.get("reason")))
@@ -1110,28 +1111,50 @@ class CliTaskDispatchST(unittest.TestCase):
                         router.tick()
                         time.sleep(0.02)
                     self.assertTrue(in_run.is_set())
-
-                    # Admin shortens running task to 1m and virtual clock advances past 1m.
-                    server.set_admin_timeout(task["task_id"], 1)
-                    router.poll_external()
-                    clock[0] += 65.0
-
+                    if on_running is not None:
+                        on_running(router, server, clock, cancel_reasons)
                     rec = _drive_until_reported(router, timeout=6.0)
                 finally:
                     stop_run.set()
                     router.close()
+        return rec, server, prep_timeouts, run_timeouts, cancel_reasons
 
-            self.assertIn("timed_out", cancel_reasons)
-            self.assertEqual(rec["report"]["status"], "TIMED_OUT")
-            self.assertEqual(rec["report"]["exit_code"], 124)
-            self.assertEqual(server.tasks[task["task_id"]]["status"], "timed_out")
-            self.assertTrue(
-                any(
-                    "RUNTIME_LIMIT_EXCEEDED limit=1m source=admin" in line
-                    for line in rec["report"]["last_20_lines"]
-                ),
-                rec["report"]["last_20_lines"],
+    def test_admin_timeout_shorten_while_running_triggers_timed_out_not_cancelled(
+        self,
+    ) -> None:
+        """ST: admin shortening a running CLI task triggers TIMED_OUT (rc=124) and ignores stale async progress replies."""
+        task = {
+            **_sample_cli_task("20261229-100001-a00888888-sh01", nnodes=1),
+            "commands": {"0": "sleep 3600"},
+            "env": {"global": {}, "nodes": {}},
+            "timeout_minute": 60,
+        }
+
+        def shorten(router, server, clock, _cancel_reasons):
+            server.set_admin_timeout(task["task_id"], 1)
+            router.poll_external()
+            # A stale async progress response with an older timeout_change_count (0 < 1) must NOT clobber 1m.
+            key, rec = next(iter(router.state.read().items()))
+            router._sync_cli_timeout_state(
+                key, rec, None, 60, has_admin=True, change_count=0
             )
+            self.assertEqual(router.state.get(key)["cli_admin_timeout_minute"], 1)
+            clock[0] += 65.0
+
+        rec, server, _, _, cancel_reasons = self._run_live_cli_timeout_scenario(
+            task, on_running=shorten
+        )
+        self.assertIn("timed_out", cancel_reasons)
+        self.assertEqual(rec["report"]["status"], "TIMED_OUT")
+        self.assertEqual(rec["report"]["exit_code"], 124)
+        self.assertEqual(server.tasks[task["task_id"]]["status"], "timed_out")
+        self.assertTrue(
+            any(
+                "RUNTIME_LIMIT_EXCEEDED limit=1m source=admin" in line
+                for line in rec["report"]["last_20_lines"]
+            ),
+            rec["report"]["last_20_lines"],
+        )
 
     def test_admin_timeout_extend_beyond_busy_ceiling_survives_policy_and_expires_at_admin_limit(
         self,
@@ -1143,8 +1166,6 @@ class CliTaskDispatchST(unittest.TestCase):
             "night_start_hour": 22,
             "night_end_hour": 9,
         }
-        busy_ts = 1797470520.0  # 2026-12-17 09:22 +08:00 (busy -> 30m ceiling)
-        clock = [busy_ts]
         task = {
             **_sample_cli_task("20261229-100002-a00888888-ex01", nnodes=1),
             "commands": {"0": "sleep 7200"},
@@ -1152,89 +1173,32 @@ class CliTaskDispatchST(unittest.TestCase):
             "timeout_minute": 60,
             "admin_timeout_minute": 90,
         }
-        in_run = threading.Event()
-        stop_run = threading.Event()
-        seen_prepare_timeouts: list[int] = []
-        seen_run_timeouts: list[int] = []
-        cancel_reasons: list[str] = []
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _configure_pools(root, assets_groups=("209", "209"), qrun_policy=policy)
-            server = FakeControlServer([task])
+        def advance(router, _server, clock, cancel_reasons):
+            live_rec = next(iter(router.state.read().values()))
+            self.assertEqual(live_rec["runtime"]["execution_timeout_seconds"], 90 * 60)
+            # Past 30m busy ceiling (at 45m): must NOT be terminated.
+            clock[0] += 45 * 60.0
+            time.sleep(0.7)
+            self.assertEqual(cancel_reasons, [])
+            # Past 90m admin limit (at 91m): must terminate as TIMED_OUT.
+            clock[0] += 46 * 60.0
 
-            def fake_run(host, script, timeout=90, check=True, stdin=None):
-                action, payload = _parse_agent_cmd(script)
-                if action == "prepare":
-                    seen_prepare_timeouts.append(payload["timeout_seconds"])
-                    return _ssh_json({"stage_a_ms": 20})
-                if action == "run":
-                    seen_run_timeouts.append(payload["timeout_seconds"])
-                    in_run.set()
-                    stop_run.wait(timeout=5.0)
-                    return _ssh_json({"exit_code": 137, "stage_b_ms": 20}, rc=137)
-                if action == "cancel":
-                    cancel_reasons.append(str(payload.get("reason")))
-                    stop_run.set()
-                    return _ssh_json({"lease_released": True})
-                if action == "finalize":
-                    return _ssh_json(
-                        {
-                            "lease_released": True,
-                            "stage_c_ms": 20,
-                            "result_dir": "/tmp/out/node0",
-                        }
-                    )
-                return _ssh_json({"ok": True})
-
-            with (
-                patch.dict(
-                    os.environ,
-                    {"LITE_ACTIONS_RESOURCE_LOCK_ROOT": str(root / "locks")},
-                ),
-                patch("ci_core.transport.run", side_effect=fake_run),
-                patch("ci_core.router.time.time", side_effect=lambda: clock[0]),
-                patch("ci_core.executor.time.time", side_effect=lambda: clock[0]),
-                patch("ci_core.config.time.time", side_effect=lambda: clock[0]),
-            ):
-                router = _make_router(root, server)
-                try:
-                    deadline = time.monotonic() + 5.0
-                    while not in_run.is_set() and time.monotonic() < deadline:
-                        router.tick()
-                        time.sleep(0.02)
-                    self.assertTrue(in_run.is_set())
-                    live_rec = next(iter(router.state.read().values()))
-                    self.assertEqual(
-                        live_rec["runtime"]["execution_timeout_seconds"], 90 * 60
-                    )
-
-                    # Past 30m busy ceiling (at 45m): must NOT be terminated.
-                    clock[0] += 45 * 60.0
-                    time.sleep(0.7)
-                    self.assertEqual(cancel_reasons, [])
-
-                    # Past 90m admin limit (at 91m): must terminate as TIMED_OUT.
-                    clock[0] += 46 * 60.0
-                    rec = _drive_until_reported(router, timeout=6.0)
-                finally:
-                    stop_run.set()
-                    router.close()
-
-            self.assertEqual(
-                seen_prepare_timeouts, [CLI_MAX_TIMEOUT_MINUTES * 60 + 780]
-            )
-            self.assertEqual(seen_run_timeouts, [CLI_MAX_TIMEOUT_MINUTES * 60])
-            self.assertIn("timed_out", cancel_reasons)
-            self.assertEqual(rec["report"]["status"], "TIMED_OUT")
-            self.assertEqual(rec["report"]["exit_code"], 124)
-            self.assertTrue(
-                any(
-                    "RUNTIME_LIMIT_EXCEEDED limit=90m source=admin" in line
-                    for line in rec["report"]["last_20_lines"]
-                ),
-                rec["report"]["last_20_lines"],
-            )
+        rec, _, prep_to, run_to, cancel_reasons = self._run_live_cli_timeout_scenario(
+            task, qrun_policy=policy, on_running=advance
+        )
+        self.assertEqual(prep_to, [CLI_MAX_TIMEOUT_MINUTES * 60 + 780])
+        self.assertEqual(run_to, [CLI_MAX_TIMEOUT_MINUTES * 60])
+        self.assertIn("timed_out", cancel_reasons)
+        self.assertEqual(rec["report"]["status"], "TIMED_OUT")
+        self.assertEqual(rec["report"]["exit_code"], 124)
+        self.assertTrue(
+            any(
+                "RUNTIME_LIMIT_EXCEEDED limit=90m source=admin" in line
+                for line in rec["report"]["last_20_lines"]
+            ),
+            rec["report"]["last_20_lines"],
+        )
 
     def test_admin_timeout_survives_requeue_and_is_not_clamped_by_backfill(
         self,

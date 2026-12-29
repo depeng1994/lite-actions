@@ -73,17 +73,13 @@ function compareActiveEntries(a, b) {
   return (a.submitted ?? 0) - (b.submitted ?? 0) || a.key.localeCompare(b.key);
 }
 
+const posInt = (value) => (Number.isInteger(value) && value > 0 ? value : null);
+
 function resolveCliTimeoutInfo(task, nowMs) {
-  const adminMin = Number.isInteger(task.admin_timeout_minute) && task.admin_timeout_minute > 0
-    ? task.admin_timeout_minute
-    : null;
-  const requestedMin = Number.isInteger(task.requested_timeout_minute) && task.requested_timeout_minute > 0
-    ? task.requested_timeout_minute
-    : (Number.isInteger(task.timeout_minute) && task.timeout_minute > 0 ? task.timeout_minute : null);
-  const poolLimitMin = Number.isInteger(task.pool_timeout_limit_minute) && task.pool_timeout_limit_minute > 0
-    ? task.pool_timeout_limit_minute
-    : null;
-  const inFlight = IN_FLIGHT_CLI_STATUSES.has(task.status);
+  const adminMin = posInt(task.admin_timeout_minute);
+  const rawTimeout = posInt(task.timeout_minute);
+  const requestedMin = posInt(task.requested_timeout_minute) ?? rawTimeout;
+  const poolLimitMin = posInt(task.pool_timeout_limit_minute);
   const isQueued = task.status === "queued";
 
   let timeoutMinute = null;
@@ -97,15 +93,14 @@ function resolveCliTimeoutInfo(task, nowMs) {
       timeoutSource = poolLimitMin < requestedMin ? "policy" : "user";
     } else {
       timeoutMinute = requestedMin;
-      timeoutSource = "user";
     }
   } else {
-    timeoutMinute = Number.isInteger(task.timeout_minute) && task.timeout_minute > 0 ? task.timeout_minute : requestedMin;
+    timeoutMinute = rawTimeout ?? requestedMin;
     timeoutSource = requestedMin != null && timeoutMinute != null && timeoutMinute < requestedMin ? "policy" : "user";
   }
 
   let remainingMinutes = null;
-  if (inFlight && task.started_at != null && timeoutMinute != null) {
+  if (task.status === "running" && task.started_at != null && timeoutMinute != null) {
     const elapsedMin = Math.max(0, (nowMs - task.started_at * 1000) / 60000);
     remainingMinutes = Math.max(0, Math.ceil(timeoutMinute - elapsedMin));
   }
