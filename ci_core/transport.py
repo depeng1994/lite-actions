@@ -91,9 +91,9 @@ def command(host, script, *, multiplex: bool | None = None):
         "StrictHostKeyChecking=yes",
         "-o",
         "ConnectTimeout=30",
+        *multiplex_options(multiplex=multiplex),
         "-o",
         "ServerAliveInterval=25",
-        *multiplex_options(multiplex=multiplex),
         alias,
         remote,
     ]
