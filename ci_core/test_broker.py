@@ -45,6 +45,7 @@ from ci_core.plan import verify_definition
 from ci_core.registry import approve_case_environment
 from ci_core.reporting import case_passed, post, progress, report
 from ci_core.resources import ResourceBusy
+from ci_core.router import _filter_pool_nodes
 from ci_core.scheduler import busy_resources_for_pool, candidates
 from ci_core.ssh_runner import (
     OffCardImageResolver,
@@ -1326,10 +1327,13 @@ class TestBrokerServer:
                 )
 
             def iter_candidates():
+                target_pools, _ = _filter_pool_nodes(
+                    case, self.pools, include_paused=True, limit=1
+                )
                 attempt_busy = broker_busy()
                 for _ in range(4):
                     options = candidates(
-                        case, self.pools, exclude_resources=attempt_busy, limit=32
+                        case, target_pools, exclude_resources=attempt_busy, limit=32
                     )
                     if not options:
                         return
