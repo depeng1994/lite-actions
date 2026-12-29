@@ -522,6 +522,71 @@ def selected_processes(
 
 def _bound_host_signal(pid, devices, fingerprint, indexing, coverage_devices):
     """Verify a host PID while holding a pidfd, then signal that process only."""
+    status = _bound_host_batch_signal(
+        [pid], devices, fingerprint, indexing, coverage_devices
+    ).get(str(pid), "GONE")
+    if status == "SIGNALED":
+        return True
+    if status == "GONE":
+        return False
+    return status
+
+
+def _build_bound_host_command(
+    pid_arg, devices, fingerprint, indexing, coverage_devices, *, batch: bool
+):
+    from inspect import getsource
+
+    tail = (
+        "\nresult = _bound_host_batch_signal(json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3], sys.argv[4], json.loads(sys.argv[5]))\n"
+        "print(json.dumps(result, sort_keys=True))\n"
+        if batch
+        else "\n"
+        + getsource(_bound_host_signal)
+        + "\nresult = _bound_host_signal(int(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3], sys.argv[4], json.loads(sys.argv[5]))\n"
+        "print(result if isinstance(result, str) else ('SIGNALED' if result else 'GONE'))\n"
+    )
+    program = (
+        "from __future__ import annotations\n"
+        "import json,re,sys,os,time\nfrom pathlib import Path\n"
+        "class ExternalNpuOccupancy(RuntimeError): pass\n"
+        + "CHIP_PROCESS = re.compile("
+        + repr(CHIP_PROCESS.pattern)
+        + ")\n"
+        + "\n".join(
+            getsource(fn)
+            for fn in (
+                _process_table_header,
+                _verified_inventory,
+                _process_rows,
+                task_cgroup,
+                reclaim_task_cgroup,
+                _bound_host_batch_signal,
+            )
+        )
+        + tail
+    )
+    return " ".join(
+        [
+            "python3 -c",
+            shlex.quote(program),
+            shlex.quote(json.dumps(list(pid_arg))) if batch else str(pid_arg),
+            shlex.quote(json.dumps(devices)),
+            shlex.quote(fingerprint),
+            shlex.quote(indexing),
+            shlex.quote(json.dumps(coverage_devices)),
+        ]
+    )
+
+
+def _bound_host_command(pid, devices, fingerprint, indexing, coverage_devices):
+    return _build_bound_host_command(
+        pid, devices, fingerprint, indexing, coverage_devices, batch=False
+    )
+
+
+def _bound_host_batch_signal(pids, devices, fingerprint, indexing, coverage_devices):
+    """Verify multiple host PIDs with one npu-smi snapshot while holding pidfds."""
     import errno as errno_mod
     import hashlib
     import os
@@ -573,167 +638,173 @@ def _bound_host_signal(pid, devices, fingerprint, indexing, coverage_devices):
                 ctypes.c_uint(0),
             )
 
-    try:
-        pidfd = open_pidfd(pid)
-    except ProcessLookupError:
-        return False
-    except OSError as exc:
-        if exc.errno != errno_mod.EINVAL:
-            raise
-        # Linux pidfd_open returns EINVAL when the PID is a non-leader thread
-        # or already tearing down; fall back to its Tgid or treat as exited so
-        # the outer preflight loop re-verifies NPU idleness.
+    def try_open(pid):
         try:
-            status_text = Path(f"/proc/{pid}/status").read_text()
-        except (FileNotFoundError, ProcessLookupError, PermissionError):
-            return False
-        tgid = None
-        for line in status_text.splitlines():
-            if line.startswith("Tgid:"):
-                parts = line.split()
-                if len(parts) == 2 and parts[1].isdecimal():
-                    tgid = int(parts[1])
-                break
-        if tgid is None or tgid <= 1 or tgid == pid:
-            return False
-        try:
-            pidfd = open_pidfd(tgid)
+            return open_pidfd(pid)
         except ProcessLookupError:
-            return False
-        except OSError as exc2:
-            if exc2.errno == errno_mod.EINVAL:
-                return False
-            raise
-    try:
-        poller = select.poll()
-        poller.register(pidfd, select.POLLIN)
-
-        if poller.poll(0):
-            return False
-        try:
-            found = None
-            for retry in range(3):
-                probe = subprocess.run(
-                    ["npu-smi", "info"], capture_output=True, text=True, timeout=40
-                )
-                try:
-                    if probe.returncode:
-                        raise RuntimeError("host NPU confirmation failed")
-                    found = _process_rows(
-                        probe.stdout,
-                        devices,
-                        indexing=indexing,
-                        host_pids=True,
-                        coverage_devices=coverage_devices,
-                        require_end=True,
-                    )
+            return None
+        except OSError as exc:
+            if exc.errno != errno_mod.EINVAL:
+                raise
+            try:
+                status_text = Path(f"/proc/{pid}/status").read_text()
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                return None
+            tgid = None
+            for line in status_text.splitlines():
+                if line.startswith("Tgid:"):
+                    parts = line.split()
+                    if len(parts) == 2 and parts[1].isdecimal():
+                        tgid = int(parts[1])
                     break
-                except (RuntimeError, ValueError, ExternalNpuOccupancy) as exc:
-                    if poller.poll(0):
-                        return False
-                    msg = str(exc)
-                    if (
-                        "spans allocated" in msg
-                        or "unsafe NPU process PID" in msg
-                        or retry == 2
-                    ):
-                        raise
-                    time.sleep(1)
-            if not found or not any(current == pid for _, current, _ in found):
-                return False
-            # pidfd remains bound to the process opened above, even if the
-            # numeric PID is reused after the NPU probe.
+            if tgid is None or tgid <= 1 or tgid == pid:
+                return None
+            try:
+                return open_pidfd(tgid)
+            except ProcessLookupError:
+                return None
+            except OSError as exc2:
+                if exc2.errno == errno_mod.EINVAL:
+                    return None
+                raise
+
+    statuses = {}
+    opened = {}
+    pollers = {}
+    try:
+        for pid in pids:
+            fd = try_open(pid)
+            if fd is None:
+                statuses[str(pid)] = "GONE"
+                continue
+            poller = select.poll()
+            poller.register(fd, select.POLLIN)
             if poller.poll(0):
-                return False
-            scope = task_cgroup(pid)
-            if scope is not None:
+                os.close(fd)
+                statuses[str(pid)] = "GONE"
+                continue
+            opened[pid] = fd
+            pollers[pid] = poller
 
-                def check_task_devices(members):
-                    if poller.poll(0):
-                        return False
-                    snapshot = subprocess.run(
-                        ["npu-smi", "info"], capture_output=True, text=True, timeout=40
-                    )
-                    if snapshot.returncode:
-                        raise RuntimeError("task NPU confirmation failed")
-                    rows = _process_rows(
-                        snapshot.stdout,
-                        coverage_devices,
-                        indexing=indexing,
-                        host_pids=True,
-                        coverage_devices=coverage_devices,
-                        require_end=True,
-                    )
-                    selected = set(devices)
-                    return (
-                        not poller.poll(0)
-                        and any(chip in selected and p == pid for chip, p, _ in rows)
-                        and not any(
-                            chip not in selected
-                            and (p in members or task_cgroup(p) == scope)
-                            for chip, p, _ in rows
-                        )
-                    )
+        if not opened:
+            return statuses
 
-                return reclaim_task_cgroup(
-                    pid, scope, check_task_devices, open_pidfd, send_pidfd
+        found = None
+        for retry in range(3):
+            probe = subprocess.run(
+                ["npu-smi", "info"], capture_output=True, text=True, timeout=40
+            )
+            try:
+                if probe.returncode:
+                    raise RuntimeError("host NPU confirmation failed")
+                found = _process_rows(
+                    probe.stdout,
+                    devices,
+                    indexing=indexing,
+                    host_pids=True,
+                    coverage_devices=coverage_devices,
+                    require_end=True,
                 )
-            send_pidfd(pidfd)
-        except (FileNotFoundError, ProcessLookupError):
-            return False
-        return True
+                break
+            except (RuntimeError, ValueError, ExternalNpuOccupancy) as exc:
+                if all(p.poll(0) for p in pollers.values()):
+                    for pid in opened:
+                        statuses[str(pid)] = "GONE"
+                    return statuses
+                msg = str(exc)
+                if (
+                    "spans allocated" in msg
+                    or "unsafe NPU process PID" in msg
+                    or retry == 2
+                ):
+                    raise
+                time.sleep(1)
+
+        active_pids = {current for _, current, _ in (found or ())}
+        handled_scopes = {}
+        selected = set(devices)
+
+        for pid, pidfd in opened.items():
+            poller = pollers[pid]
+            if poller.poll(0) or pid not in active_pids:
+                statuses[str(pid)] = "GONE"
+                continue
+            try:
+                scope = task_cgroup(pid)
+                if scope is not None:
+                    if scope in handled_scopes:
+                        statuses[str(pid)] = handled_scopes[scope]
+                        continue
+
+                    def check_task_devices(
+                        members, _pid=pid, _poller=poller, _scope=scope
+                    ):
+                        if _poller.poll(0):
+                            return False
+                        snapshot = subprocess.run(
+                            ["npu-smi", "info"],
+                            capture_output=True,
+                            text=True,
+                            timeout=40,
+                        )
+                        if snapshot.returncode:
+                            raise RuntimeError("task NPU confirmation failed")
+                        rows = _process_rows(
+                            snapshot.stdout,
+                            coverage_devices,
+                            indexing=indexing,
+                            host_pids=True,
+                            coverage_devices=coverage_devices,
+                            require_end=True,
+                        )
+                        return (
+                            not _poller.poll(0)
+                            and any(
+                                chip in selected and p == _pid for chip, p, _ in rows
+                            )
+                            and not any(
+                                chip not in selected
+                                and (p in members or task_cgroup(p) == _scope)
+                                for chip, p, _ in rows
+                            )
+                        )
+
+                    res = reclaim_task_cgroup(
+                        pid, scope, check_task_devices, open_pidfd, send_pidfd
+                    )
+                    status = (
+                        res if isinstance(res, str) else ("SIGNALED" if res else "GONE")
+                    )
+                    if status in ("TASK_SIGNALED", "TASK_DEFERRED"):
+                        handled_scopes[scope] = status
+                    statuses[str(pid)] = status
+                else:
+                    send_pidfd(pidfd)
+                    statuses[str(pid)] = "SIGNALED"
+            except (FileNotFoundError, ProcessLookupError):
+                statuses[str(pid)] = "GONE"
+        return statuses
     finally:
-        os.close(pidfd)
+        for fd in opened.values():
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
-def _bound_host_command(pid, devices, fingerprint, indexing, coverage_devices):
-    from inspect import getsource
-
-    program = (
-        "from __future__ import annotations\n"
-        "import json,re,sys,os,time\nfrom pathlib import Path\n"
-        "class ExternalNpuOccupancy(RuntimeError): pass\n"
-        + "CHIP_PROCESS = re.compile("
-        + repr(CHIP_PROCESS.pattern)
-        + ")\n"
-        + getsource(_process_table_header)
-        + "\n"
-        + getsource(_verified_inventory)
-        + "\n"
-        + getsource(_process_rows)
-        + "\n"
-        + getsource(task_cgroup)
-        + "\n"
-        + getsource(reclaim_task_cgroup)
-        + "\n"
-        + getsource(_bound_host_signal)
-        + "\nresult = _bound_host_signal(int(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3], sys.argv[4], json.loads(sys.argv[5]))\n"
-        + "print(result if isinstance(result, str) else ('SIGNALED' if result else 'GONE'))\n"
-    )
-    return (
-        "python3 -c "
-        + shlex.quote(program)
-        + " "
-        + str(pid)
-        + " "
-        + shlex.quote(json.dumps(devices))
-        + " "
-        + shlex.quote(fingerprint)
-        + " "
-        + shlex.quote(indexing)
-        + " "
-        + shlex.quote(json.dumps(coverage_devices))
+def _bound_host_batch_command(pids, devices, fingerprint, indexing, coverage_devices):
+    return _build_bound_host_command(
+        pids, devices, fingerprint, indexing, coverage_devices, batch=True
     )
 
 
 def _for_each_node(nodes, fn):
     if not nodes:
-        return
+        return []
     if len(nodes) == 1:
-        fn(nodes[0])
-        return
+        return [fn(nodes[0])]
     with ThreadPoolExecutor(max_workers=len(nodes)) as pool:
-        list(pool.map(fn, nodes))
+        return list(pool.map(fn, nodes))
 
 
 def _container_event_sink(evidence):
@@ -750,6 +821,10 @@ def _container_event_sink(evidence):
     return record
 
 
+class _ReclaimAborted(Exception):
+    """Internal signal to stop sibling reclaim threads once another node fails."""
+
+
 def remote_preflight(
     case: dict,
     pools: dict,
@@ -760,6 +835,8 @@ def remote_preflight(
     cancel=None,
     start_containers: bool = False,
     verify_only: bool = False,
+    prepare_nodes: bool = True,
+    wait_only: bool = False,
 ) -> None:
     """Check all selected nodes before applying their occupancy policies."""
     if not case.get("allocation"):
@@ -777,7 +854,16 @@ def remote_preflight(
     if indexing not in ("card", "card-die"):
         raise ValueError("NPU process index mode must be configured")
 
+    on_container_event = _container_event_sink(evidence)
+    abort = threading.Event()
+
+    def write_evidence(line: str) -> None:
+        if on_container_event is not None:
+            on_container_event(line.rstrip("\n"))
+
     def check_cancel(*, signalling=False):
+        if abort.is_set():
+            raise _ReclaimAborted()
         if cancel is not None and cancel.is_set():
             if cleanup and signalling:
                 raise ExternalNpuOccupancy("cancelled cleanup cannot preempt")
@@ -789,14 +875,13 @@ def remote_preflight(
     if ascend_env:
         # The same prefix that launches a case: a missing setup is named, not silenced.
         command = toolkit_setup(ascend_env) + command
-    targets = []
-    on_container_event = _container_event_sink(evidence)
-    for request in case["allocation"]:
+
+    def _build_target(request):
         check_cancel()
         node = by_host[request["host_id"]]
         legacy_a5 = legacy_reclaim(pool, node)
-        reclaim = node_preempts(pool, node)
-        if reclaim and legacy_a5 and pool.get("type") == "ascend-a5":
+        node_reclaim = node_preempts(pool, node)
+        if node_reclaim and legacy_a5 and pool.get("type") == "ascend-a5":
             devices = node.get("device_ids")
             if (
                 isinstance(node.get("machine_fingerprint"), str)
@@ -810,15 +895,15 @@ def remote_preflight(
                 # verified identity required by the explicit preempt policy.
                 legacy_a5 = False
         if cleanup and (not legacy_a5 or (cancel is not None and cancel.is_set())):
-            reclaim = False
-        host_pids = reclaim and not legacy_a5
+            node_reclaim = False
+        host_pids = node_reclaim and not legacy_a5
         if host_pids and not set(request["devices"]).issubset(node["device_ids"]):
             raise ValueError("allocation outside verified node devices")
         probe_host = node.get("ssh")
         if not isinstance(probe_host, str) or not probe_host:
             raise ValueError("NPU preflight host SSH is not configured")
         kill_host = None
-        if reclaim:
+        if node_reclaim:
             kill_host = (
                 node["ssh"] if host_pids else node.get("host_ssh") or node["ssh"]
             )
@@ -829,11 +914,11 @@ def remote_preflight(
             probe_host = execution_node(
                 node,
                 case["docker"],
-                start_if_stopped=start_containers and not cleanup,
+                start_if_stopped=prepare_nodes and start_containers and not cleanup,
                 on_event=on_container_event,
                 stage_root=stage_root,
             )["ssh"]
-        if not cleanup and not verify_only:
+        if prepare_nodes and not cleanup and not verify_only:
             from ci_core.config import DEFAULT_STAGE_RETENTION_DAYS
             from ci_core.ssh_runner import check_stage_disk
 
@@ -848,18 +933,18 @@ def remote_preflight(
         # Explicit preemption is bound to the execution host and its PID table.
         if host_pids:
             probe_host = kill_host
-        targets.append((request, probe_host, kill_host, reclaim, host_pids, legacy_a5))
-        if evidence is not None:
-            evidence.write(
-                f"OCCUPANCY_POLICY host={request['host_id']} "
-                f"policy={'preempt' if reclaim else 'wait'} "
-                f"phase={'cleanup' if cleanup else 'preflight'}\n"
-            )
-            evidence.flush()
+        write_evidence(
+            f"OCCUPANCY_POLICY host={request['host_id']} "
+            f"policy={'preempt' if node_reclaim else 'wait'} "
+            f"phase={'cleanup' if cleanup else 'preflight'}\n"
+        )
+        return (request, probe_host, kill_host, node_reclaim, host_pids, legacy_a5)
+
+    targets = _for_each_node(list(case["allocation"]), _build_target)
     targets.sort(key=lambda target: target[3])
 
     def inspect(target, round_number, stage):
-        request, probe_host, _, reclaim, host_pids, legacy_a5 = target
+        request, probe_host, _, node_reclaim, host_pids, legacy_a5 = target
         check_cancel()
         probe_command = "npu-smi info" if host_pids else command
         try:
@@ -880,7 +965,7 @@ def remote_preflight(
             proc.stdout,
             request["devices"],
             indexing=indexing,
-            require_exclusive=reclaim or legacy_a5,
+            require_exclusive=node_reclaim or legacy_a5,
             host_pids=host_pids,
             coverage_devices=by_host[request["host_id"]]["device_ids"]
             if host_pids
@@ -898,13 +983,12 @@ def remote_preflight(
                     for chip, pid, container_pid in found
                 ]
             )
-            evidence.write(
+            write_evidence(
                 f"RECLAIM_EVIDENCE host={request['host_id']} "
                 f"round={round_number} stage={stage} "
                 f"allocated={request['devices']} "
                 f"processes={json.dumps(details, sort_keys=True)}\n"
             )
-            evidence.flush()
         return found
 
     def wait_if_busy(target, found):
@@ -915,136 +999,206 @@ def remote_preflight(
                 f"{[(chip, pid) for chip, pid, _ in found][:3]}"
             )
 
+    def _inspect_and_check_busy(group, round_number, stage):
+        for target, found in zip(
+            group,
+            _for_each_node(group, lambda target: inspect(target, round_number, stage)),
+        ):
+            wait_if_busy(target, found)
+
     # A blocked/invalid node must be discovered before any other node is killed.
     if verify_only:
-        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
-            observed = list(
-                pool.map(lambda target: inspect(target, 0, "prelaunch"), targets)
-            )
-        for target, found in zip(targets, observed):
-            wait_if_busy(target, found)
+        _inspect_and_check_busy(targets, 0, "prelaunch")
         return
-    observed = []
-    for target in targets:
-        found = inspect(target, 0, "scan")
-        if not target[3]:
-            wait_if_busy(target, found)
-        observed.append(found)
-    for target, initial in zip(targets, observed):
-        request, _, kill_host, reclaim, host_pids, _ = target
-        if not reclaim:
-            continue
-        for attempt in range(4):
-            found = initial if attempt == 0 else inspect(target, attempt, "scan")
-            if not found:
-                break
-            for waiting in targets:
-                if not waiting[3]:
-                    wait_if_busy(waiting, inspect(waiting, attempt, "preempt_gate"))
-            confirmed = inspect(target, attempt, "confirm")
-            stable = {(chip, pid) for chip, pid, _ in found} & {
-                (chip, pid) for chip, pid, _ in confirmed
-            }
-            for pid in sorted({pid for _, pid in stable}):
-                chips = sorted(chip for chip, p in stable if p == pid)
-                container_pids = sorted(
-                    {cp for chip, p, cp in confirmed if p == pid and chip in chips}
-                )
-                signal_command = (
-                    _bound_host_command(
-                        pid,
-                        request["devices"],
-                        by_host[request["host_id"]]["machine_fingerprint"],
-                        indexing,
-                        by_host[request["host_id"]]["device_ids"],
-                    )
-                    if host_pids
-                    else "kill -9 -- " + str(pid)
-                )
-                check_cancel(signalling=True)
-                result = transport_run(
-                    kill_host,
-                    signal_command,
-                    timeout=60 if host_pids else 20,
-                    check=False,
-                )
-                if host_pids and result.returncode == 255:
-                    check_cancel(signalling=True)
-                    result = transport_run(
-                        kill_host,
-                        signal_command,
-                        timeout=60,
-                        check=False,
-                    )
-                if host_pids and (
-                    result.returncode
-                    or result.stdout.strip()
-                    not in ("SIGNALED", "GONE", "TASK_SIGNALED", "TASK_DEFERRED")
-                ):
-                    detail = (
-                        (getattr(result, "stderr", "") or result.stdout or "")
-                        .strip()
-                        .replace("\n", " ")[:240]
-                    )
-                    if evidence is not None:
-                        evidence.write(
-                            f"RECLAIM_UNVERIFIED host={request['host_id']} "
-                            f"ssh={kill_host} chips={chips} host_pid={pid} "
-                            f"rc={result.returncode} detail={detail}\n"
+    waiting_targets = [target for target in targets if not target[3]]
+    if wait_only:
+        if waiting_targets:
+            _inspect_and_check_busy(waiting_targets, 0, "scan")
+        return
+    if waiting_targets:
+        _inspect_and_check_busy(waiting_targets, 0, "scan")
+
+    preempt_targets = [target for target in targets if target[3]]
+    reclaim_pairs = list(
+        zip(
+            preempt_targets,
+            _for_each_node(preempt_targets, lambda target: inspect(target, 0, "scan")),
+        )
+    )
+
+    def _emit_reclaim_rows(host_id, kill_host, pids, stable, confirmed, rc, action_for):
+        for pid in pids:
+            action = action_for(pid)
+            if action is None:
+                continue
+            chips = sorted(chip for chip, p in stable if p == pid)
+            container_pids = sorted(
+                {cp for chip, p, cp in confirmed if p == pid and chip in chips}
+            )
+            write_evidence(
+                f"RECLAIM_{action} host={host_id} ssh={kill_host} chips={chips} "
+                f"host_pid={pid} container_pids={container_pids} rc={rc}"
+            )
+
+    def _reclaim_one(pair):
+        target, initial = pair
+        request, _, kill_host, _, host_pids, _ = target
+        try:
+            for attempt in range(4):
+                found = initial if attempt == 0 else inspect(target, attempt, "scan")
+                if not found:
+                    break
+                if waiting_targets:
+                    _inspect_and_check_busy(waiting_targets, attempt, "preempt_gate")
+                confirmed = inspect(target, attempt, "confirm")
+                stable = {(chip, pid) for chip, pid, _ in found} & {
+                    (chip, pid) for chip, pid, _ in confirmed
+                }
+                pids = sorted({pid for _, pid in stable})
+                if pids:
+                    if host_pids:
+                        batch_mode = len(pids) > 1
+                        signal_command = (
+                            _bound_host_batch_command(
+                                pids,
+                                request["devices"],
+                                by_host[request["host_id"]]["machine_fingerprint"],
+                                indexing,
+                                by_host[request["host_id"]]["device_ids"],
+                            )
+                            if batch_mode
+                            else _bound_host_command(
+                                pids[0],
+                                request["devices"],
+                                by_host[request["host_id"]]["machine_fingerprint"],
+                                indexing,
+                                by_host[request["host_id"]]["device_ids"],
+                            )
                         )
-                        evidence.flush()
-                    suffix = (
-                        f" (rc={result.returncode}: {detail})"
-                        if detail
-                        else f" (rc={result.returncode})"
-                    )
-                    raise RuntimeError(
-                        "PID-bound host reclaim could not be verified" + suffix
-                    )
-                if host_pids and result.stdout.strip() == "TASK_DEFERRED":
-                    detail = f"task cgroup reclaim deferred on {request['host_id']} pid={pid}"
-                    if evidence is not None:
-                        evidence.write(f"RECLAIM_DEFER {detail}\n")
-                        evidence.flush()
-                    raise ExternalNpuOccupancy(detail)
-                if evidence is not None:
-                    action = (
-                        "TASK_KILL"
-                        if host_pids and result.stdout.strip() == "TASK_SIGNALED"
-                        else "KILL"
-                        if not host_pids or result.stdout.strip() == "SIGNALED"
-                        else "SKIP"
-                    )
-                    evidence.write(
-                        f"RECLAIM_{action} host={request['host_id']} "
-                        f"ssh={kill_host} chips={chips} host_pid={pid} "
-                        f"container_pids={container_pids} rc={result.returncode}\n"
-                    )
-                    evidence.flush()
-                if result.returncode != 0:
-                    remaining = inspect(target, attempt, "post_kill_nonzero")
-                    if any(host_pid == pid for _, host_pid, _ in remaining):
-                        raise RuntimeError(
-                            f"NPU reclaim kill failed on {request['host_id']} "
-                            f"host_pid={pid}"
+                        check_cancel(signalling=True)
+                        result = transport_run(
+                            kill_host, signal_command, timeout=60, check=False
                         )
-            if attempt == 3:
-                remaining = inspect(target, attempt, "final")
-                if remaining:
-                    detail = (
-                        f"NPU reclaim not idle on {request['host_id']}: "
-                        f"{[(chip, pid) for chip, pid, _ in remaining]}"
-                    )
-                    if evidence is not None:
-                        evidence.write(f"RECLAIM_DEFER {detail}\n")
-                        evidence.flush()
-                    raise ExternalNpuOccupancy(detail)
-                break
+                        if result.returncode == 255:
+                            check_cancel(signalling=True)
+                            result = transport_run(
+                                kill_host, signal_command, timeout=60, check=False
+                            )
+                        valid_states = (
+                            "SIGNALED",
+                            "GONE",
+                            "TASK_SIGNALED",
+                            "TASK_DEFERRED",
+                        )
+                        statuses = None
+                        if result.returncode == 0:
+                            raw_out = (result.stdout or "").strip()
+                            if batch_mode:
+                                try:
+                                    parsed = json.loads(raw_out)
+                                    if isinstance(parsed, dict) and all(
+                                        parsed.get(str(p)) in valid_states for p in pids
+                                    ):
+                                        statuses = {p: parsed[str(p)] for p in pids}
+                                except ValueError:
+                                    statuses = None
+                            elif raw_out in valid_states:
+                                statuses = {pids[0]: raw_out}
+                        if statuses is None:
+                            detail = (
+                                (getattr(result, "stderr", "") or result.stdout or "")
+                                .strip()
+                                .replace("\n", " ")[:240]
+                            )
+                            write_evidence(
+                                f"RECLAIM_UNVERIFIED host={request['host_id']} "
+                                f"ssh={kill_host} chips={sorted({c for c, _ in stable})} "
+                                f"host_pid={pids[0] if len(pids) == 1 else pids} "
+                                f"rc={result.returncode} detail={detail}"
+                            )
+                            suffix = (
+                                f" (rc={result.returncode}: {detail})"
+                                if detail
+                                else f" (rc={result.returncode})"
+                            )
+                            raise RuntimeError(
+                                "PID-bound host reclaim could not be verified" + suffix
+                            )
+                        deferred_pid = next(
+                            (p for p in pids if statuses[p] == "TASK_DEFERRED"), None
+                        )
+                        _emit_reclaim_rows(
+                            request["host_id"],
+                            kill_host,
+                            pids,
+                            stable,
+                            confirmed,
+                            result.returncode,
+                            lambda p: (
+                                None
+                                if statuses[p] == "TASK_DEFERRED"
+                                else "TASK_KILL"
+                                if statuses[p] == "TASK_SIGNALED"
+                                else "KILL"
+                                if statuses[p] == "SIGNALED"
+                                else "SKIP"
+                            ),
+                        )
+                        if deferred_pid is not None:
+                            detail = f"task cgroup reclaim deferred on {request['host_id']} pid={deferred_pid}"
+                            write_evidence(f"RECLAIM_DEFER {detail}")
+                            raise ExternalNpuOccupancy(detail)
+                    else:
+                        signal_command = "kill -9 -- " + " ".join(str(p) for p in pids)
+                        check_cancel(signalling=True)
+                        result = transport_run(
+                            kill_host, signal_command, timeout=20, check=False
+                        )
+                        _emit_reclaim_rows(
+                            request["host_id"],
+                            kill_host,
+                            pids,
+                            stable,
+                            confirmed,
+                            result.returncode,
+                            lambda _p: "KILL",
+                        )
+                        if result.returncode != 0:
+                            remaining = inspect(target, attempt, "post_kill_nonzero")
+                            surviving = [
+                                p
+                                for p in pids
+                                if any(host_pid == p for _, host_pid, _ in remaining)
+                            ]
+                            if surviving:
+                                raise RuntimeError(
+                                    f"NPU reclaim kill failed on {request['host_id']} "
+                                    f"host_pid={surviving[0]}"
+                                )
+                if attempt == 3:
+                    remaining = inspect(target, attempt, "final")
+                    if remaining:
+                        detail = (
+                            f"NPU reclaim not idle on {request['host_id']}: "
+                            f"{[(chip, pid) for chip, pid, _ in remaining]}"
+                        )
+                        write_evidence(f"RECLAIM_DEFER {detail}")
+                        raise ExternalNpuOccupancy(detail)
+                    break
+        except _ReclaimAborted:
+            return
+        except BaseException:
+            abort.set()
+            raise
+
+    if reclaim_pairs:
+        _for_each_node(reclaim_pairs, _reclaim_one)
 
     # A node can become busy while another node is being reclaimed.
-    if len(targets) > 1 and any(target[3] for target in targets):
-        for target in targets:
-            wait_if_busy(target, inspect(target, 0, "recheck"))
+    if len(targets) > 1 and reclaim_pairs:
+        for group in (waiting_targets, preempt_targets):
+            if group:
+                _inspect_and_check_busy(group, 0, "recheck")
 
 
 def check_a5_multinode_rootinfo(case: dict, pools: dict, *, evidence=None) -> None:
@@ -1759,6 +1913,9 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                 raise InterruptedError("cancelled before launch")
             check_a5_multinode_rootinfo(case, pools, evidence=stream)
             reclaim_started = True
+            # Prepare containers, verify stage disk, and fail fast on busy wait-only
+            # nodes; defer destructive reclaim on preemptible nodes until ssh_runner
+            # completes source staging so external loops get no multi-minute respawn window.
             remote_preflight(
                 case,
                 pools,
@@ -1766,6 +1923,7 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                 evidence=stream,
                 cancel=cancel,
                 start_containers=True,
+                wait_only=True,
             )
             if cancel is not None and cancel.is_set():
                 raise InterruptedError("cancelled before launch")
@@ -1790,8 +1948,6 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                     }
                     for n in allocated_nodes(case, pools)
                 ]
-                lease_obj.mark_launching(remote_nodes=remote_nodes_meta)
-            callback("LAUNCHING")
             proc = subprocess.Popen(
                 command,
                 cwd=root,
@@ -1824,7 +1980,9 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                         )
                         if ranks_dispatching:
                             if lease_obj is not None:
+                                lease_obj.mark_launching(remote_nodes=remote_nodes_meta)
                                 lease_obj.mark_active()
+                            callback("LAUNCHING")
                             callback("RUNNING")
                             exec_budget = max(
                                 case["execution_timeout_seconds"] + 90, 180
@@ -1889,6 +2047,7 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
             defer_revoke = bool(run.get("_ci_defer_lease_revoke"))
             launched_lease = (
                 not defer_revoke
+                and not prelaunch_busy
                 and bool(case.get("lease_id"))
                 and (
                     child_started

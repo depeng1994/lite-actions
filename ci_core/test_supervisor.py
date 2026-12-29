@@ -286,6 +286,7 @@ class TestSupervisor:
         enforce_peercred: bool = True,
         quarantine_enabled: bool = False,
         ready_timeout: float = 45.0,
+        idle_busy_provider=None,
     ):
         self.zone = zone
         self.main_root = Path(main_root)
@@ -324,6 +325,7 @@ class TestSupervisor:
         self.enforce_peercred = enforce_peercred
         self.quarantine_enabled = quarantine_enabled
         self.ready_timeout = ready_timeout
+        self.idle_busy_provider = idle_busy_provider
         self._brokers: dict[str, TestBrokerServer] = {}
         self._op_mutex = threading.RLock()
         self._last_watchdog_remote_check = 0.0
@@ -986,6 +988,7 @@ class TestSupervisor:
                     execution_code_dir=code_dir,
                     quarantine_enabled=self.quarantine_enabled,
                     runs_provider=self.get_cached_runs,
+                    idle_busy_provider=self.idle_busy_provider,
                 )
                 broker.start()
                 self._brokers[target_worker] = broker

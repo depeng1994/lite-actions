@@ -138,10 +138,18 @@ def pythonpath_export(node: dict) -> str:
 
 
 def ssh(
-    host: str, command: str, *, timeout: int = 90, check: bool = True
+    host: str,
+    command: str,
+    *,
+    timeout: int = 90,
+    check: bool = True,
+    multiplex: bool = True,
 ) -> subprocess.CompletedProcess:
-    from ci_core.transport import run
+    from ci_core.transport import no_multiplex, run
 
+    if not multiplex:
+        with no_multiplex():
+            return run(host, command, timeout=timeout, check=check)
     return run(host, command, timeout=timeout, check=check)
 
 
@@ -958,28 +966,13 @@ def stage(
     checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
     cache_file = f"{cache_dir}/{sha}.{checksum[:12]}.tar.gz"
 
-    def checked_step(phase, command):
-        result = ssh(host, command, check=False)
-        if result.returncode:
-            lines = [
-                line.strip()
-                for line in sanitized_lines([result.stderr or ""])
-                if line.strip()
-            ]
-            detail = (lines[-1] if lines else "")[:140]
-            raise RuntimeError(f"{phase}: exit={result.returncode} {detail}".rstrip())
-
-    # A late occupancy requeue can return to this node with the same case
-    # identity. Only prelaunch workspaces can be staged again.
-    prep_cmd = f"mkdir -p -- {q(dest)} {q(cache_dir)}"
-    if check_unlaunched:
-        prep_cmd += (
-            f" && cd {q(dest)} && "
-            "if test -e job.intent || test -e run.log; then "
-            "echo 'workspace already launched' >&2; exit 1; fi"
-        )
-    checked_step("prepare workspace", prep_cmd)
-    from ci_core.transport import run as transport_run
+    def _format_stderr(stderr_text: str) -> str:
+        lines = [
+            line.strip()
+            for line in sanitized_lines([stderr_text or ""])
+            if line.strip()
+        ]
+        return (lines[-1] if lines else "")[:140]
 
     def _extract_cmd(archive_expr: str) -> str:
         # Use explicit dest-relative paths without cd so both absolute and relative base paths work.
@@ -997,52 +990,57 @@ def stage(
             + f"printf '%s\\n' {q(sha)} > {q(dest + '/source_sha.txt')}"
         )
 
-    cache_hit = False
-    try:
-        cache_res = ssh(
-            host,
-            f"test -f {q(cache_file)} && "
-            f"test {q(checksum)} = \"$(sha256sum {q(cache_file)} | cut -d ' ' -f1)\" || exit 42; "
-            + _extract_cmd(q(cache_file)),
-            timeout=90,
-            check=False,
+    # A late occupancy requeue can return to this node with the same case
+    # identity. Only prelaunch workspaces can be staged again.
+    # Combine workspace preparation, unlaunched guard, and verified cache extraction
+    # into a single SSH round-trip (exit 43 = prep error, exit 42 = cache miss).
+    prep_cmd = f"mkdir -p -- {q(dest)} {q(cache_dir)}"
+    if check_unlaunched:
+        prep_cmd += (
+            f" && (cd {q(dest)} && "
+            "if test -e job.intent || test -e run.log; then "
+            "echo 'workspace already launched' >&2; exit 1; fi)"
         )
+    merged_cache_cmd = (
+        f"{{ {prep_cmd}; }} || exit 43; "
+        f"test -f {q(cache_file)} && "
+        f"test {q(checksum)} = \"$(sha256sum {q(cache_file)} | cut -d ' ' -f1)\" || exit 42; "
+        + _extract_cmd(q(cache_file))
+    )
+    from ci_core.transport import run as transport_run
+
+    cache_hit = False
+    prep_done = False
+    try:
+        cache_res = ssh(host, merged_cache_cmd, timeout=90, check=False)
         if cache_res.returncode == 0:
             cache_hit = True
-        elif cache_res.returncode not in (42, 255):
-            lines = [
-                line.strip()
-                for line in sanitized_lines([cache_res.stderr or ""])
-                if line.strip()
-            ]
-            detail = (lines[-1] if lines else "")[:140]
+            prep_done = True
+        elif cache_res.returncode == 42:
+            prep_done = True
+        elif cache_res.returncode == 43:
+            detail = _format_stderr(cache_res.stderr or "")
+            raise RuntimeError(f"prepare workspace: exit=1 {detail}".rstrip())
+        elif cache_res.returncode != 255:
+            detail = _format_stderr(cache_res.stderr or "")
             raise RuntimeError(
                 f"extract archive: exit={cache_res.returncode} {detail}".rstrip()
             )
     except (OSError, subprocess.TimeoutExpired):
         cache_hit = False
     except RuntimeError as exc:
-        if "extract archive:" in str(exc):
+        if "prepare workspace:" in str(exc) or "extract archive:" in str(exc):
             raise
         cache_hit = False
 
     if not cache_hit:
-        for attempt in range(2):
-            try:
-                with archive.open("rb") as source:
-                    transport_run(
-                        host,
-                        "cat > " + q(dest + "/source.tar.gz"),
-                        stdin=source,
-                        timeout=900,
-                    )
-                break
-            except subprocess.TimeoutExpired:
-                if attempt:
-                    raise
-            except RuntimeError as exc:
-                if attempt or "exit=255" not in str(exc):
-                    raise
+        if not prep_done:
+            prep_res = ssh(host, prep_cmd, check=False)
+            if prep_res.returncode:
+                detail = _format_stderr(prep_res.stderr or "")
+                raise RuntimeError(
+                    f"prepare workspace: exit={prep_res.returncode} {detail}".rstrip()
+                )
         cache_tmp = f"{cache_dir}/.{sha}.{os.getpid()}.{node['position']}.tmp"
         cache_update = (
             f"(cp {q(dest + '/source.tar.gz')} {q(cache_tmp)} && "
@@ -1050,9 +1048,9 @@ def stage(
             f"ls -1t {q(cache_dir)}/*.tar.gz 2>/dev/null | tail -n +11 | xargs -r rm -f) "
             ">/dev/null 2>&1 || true"
         )
-        checked_step(
-            "verify and extract archive",
-            "test "
+        upload_and_extract = (
+            f"cat > {q(dest + '/source.tar.gz')} && "
+            + "test "
             + q(checksum)
             + ' = "$(sha256sum '
             + q(dest + "/source.tar.gz")
@@ -1060,8 +1058,48 @@ def stage(
             + _extract_cmd(q(dest + "/source.tar.gz"))
             + " && { "
             + cache_update
-            + "; }",
+            + "; }"
         )
+        from ci_core.transport import no_multiplex
+
+        for attempt in range(2):
+            try:
+                with archive.open("rb") as source:
+                    if attempt:
+                        with no_multiplex():
+                            res = transport_run(
+                                host,
+                                upload_and_extract,
+                                stdin=source,
+                                timeout=900,
+                                check=False,
+                            )
+                    else:
+                        res = transport_run(
+                            host,
+                            upload_and_extract,
+                            stdin=source,
+                            timeout=900,
+                            check=False,
+                        )
+                if res.returncode == 0:
+                    break
+                if res.returncode == 255 and not attempt:
+                    continue
+                detail = _format_stderr(
+                    res.stderr.decode("utf-8", errors="replace")
+                    if isinstance(res.stderr, bytes)
+                    else (res.stderr or "")
+                )
+                raise RuntimeError(
+                    f"verify and extract archive: exit={res.returncode} {detail}".rstrip()
+                )
+            except subprocess.TimeoutExpired:
+                if attempt:
+                    raise
+            except RuntimeError as exc:
+                if attempt or "exit=255" not in str(exc):
+                    raise
     print(f"STAGED: {node['host_id']} SHA={sha[:12]} dir={dest}", flush=True)
     return dest
 
@@ -1796,8 +1834,9 @@ def run(
             case["native_source"],
             check_run=True,
         )
-    # Source staging can take minutes after the worker's initial reclaim.
-    # Check again before dispatching any rank; never launch into new occupancy.
+    # Reclaim preemptible nodes and verify wait-only nodes RIGHT AFTER source
+    # staging completes so external auto-restart loops have virtually zero window
+    # to re-occupy NPUs before rank dispatch.
     from ci_core.executor import remote_preflight
 
     remote_preflight(
@@ -1805,7 +1844,7 @@ def run(
         pools,
         ascend_env=case["verified_env"]["ASCEND_SET_ENV_PATH"],
         evidence=sys.stdout,
-        verify_only=True,
+        prepare_nodes=False,
     )
     print(RANK_DISPATCH_MARKER, flush=True)
     # Preserve a trusted log locator if cancellation interrupts the rank wait.
@@ -1842,6 +1881,7 @@ def run(
                         cmd,
                         timeout=case["timeout_seconds"] - 30,
                         check=False,
+                        multiplex=False,
                     )
                 ] = node
             try:
