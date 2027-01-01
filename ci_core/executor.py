@@ -162,6 +162,81 @@ def task_dir(run: dict, root: Path) -> Path:
     )
 
 
+def _gitcode_path_component(value: object, *, name: str, limit: int = 64) -> str:
+    """Bound a GitCode naming component to a safe, non-empty path fragment."""
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise ValueError(f"invalid GitCode {name}")
+    text = str(value)
+    if len(text) > limit or not text.isascii() or not text.isdigit():
+        raise ValueError(f"invalid GitCode {name}")
+    return text
+
+
+def _gitcode_hardware_tag(run: dict) -> str:
+    """Server type prefix for a GitCode execution folder: ``a3``/``a5``/``a2``/``a6``.
+
+    Taken from the target pool name (``a3_shared_yellow``) or the case device
+    hint. Unknown pools omit the prefix instead of inventing one.
+    """
+    for value in (run.get("_ci_pool"), run.get("_ci_device"), run.get("_ci_hardware")):
+        if isinstance(value, str):
+            match = re.match(r"(a[2-6])(?![0-9])", value.strip().lower())
+            if match:
+                return match.group(1)
+    return ""
+
+
+def _gitcode_run_path_identity(run: dict) -> str | None:
+    """Readable GitCode execution folder: ``a3_<repo>_<pr>_<run_number>``.
+
+    The GitCode run id is a random UUID, so paths built from it are not
+    human-readable. The workflow run_number (``#77``) plus the PR number
+    identify one run within a repository; the PR number is only present for
+    PR-triggered runs, so it is omitted otherwise. Append the rerun attempt
+    and the test ID only when needed to keep paths distinct. Returns ``None``
+    when the run cannot be described this way (no positive run_number) and the
+    legacy UUID-based name must be kept instead.
+    """
+    provider = run.get("_ci_provider")
+    if provider != "gitcode":
+        return None
+    number = run.get("run_number")
+    if type(number) is not int or number < 1:
+        return None
+    repo = run.get("_ci_repo", "")
+    if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        return None
+    repo_name = repo.rsplit("/", 1)[-1]
+    repo_slug = re.sub(r"[^A-Za-z0-9_]+", "_", repo_name)
+    parts = []
+    hardware = _gitcode_hardware_tag(run)
+    if hardware:
+        parts.append(hardware)
+    parts.append(repo_slug)
+    try:
+        pr_number = run.get("_ci_pr_number")
+        if pr_number is not None:
+            parts.append(_gitcode_path_component(pr_number, name="PR number"))
+        parts.append(_gitcode_path_component(number, name="run_number", limit=12))
+        attempt = run.get("run_attempt", 1)
+        attempt = _gitcode_path_component(attempt, name="run_attempt", limit=9)
+    except ValueError:
+        return None
+    if attempt != "1":
+        parts.append(f"attempt-{attempt}")
+    test_id = run.get("_ci_test_id")
+    if isinstance(test_id, str) and test_id:
+        from ci_core.registry import SELECTOR
+
+        if not SELECTOR.fullmatch(test_id):
+            raise ValueError("invalid CI test ID")
+        parts.append(f"test-{test_id}")
+    name = "_".join(parts)
+    if len(name) > 200:
+        return None
+    return name
+
+
 def remote_task_name(run: dict) -> str:
     """Human-readable execution-node folder: time + workflow + run_number.
 
@@ -171,6 +246,32 @@ def remote_task_name(run: dict) -> str:
     """
     name = run.get("name")
     instance = _case_instance_token(run)
+    if run.get("_ci_provider") == "gitcode":
+        readable = _gitcode_run_path_identity(run)
+        if readable is not None:
+            # GitCode runs are named by PR + workflow run_number, not the random UUID.
+            return f"{readable}_case-{instance}" if instance is not None else readable
+        # Legacy GitCode path for runs without a positive run_number.
+        attempt = run.get("run_attempt", 1)
+        if type(attempt) is not int or attempt < 1:
+            raise ValueError("GitHub run_attempt must be a positive integer")
+        repo = run.get("_ci_repo", "").replace("/", "_")
+        run_id = str(run["id"])
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", run_id) or not re.fullmatch(
+            r"[A-Za-z0-9_-]+", repo
+        ):
+            raise ValueError("invalid GitCode remote identity")
+        if instance is not None:
+            return f"gitcode_{repo[:32]}_{run_id[:24]}_case-{instance}"
+        suffix = f"_attempt-{attempt}"
+        if "_ci_test_id" in run:
+            from ci_core.registry import SELECTOR
+
+            test_id = run["_ci_test_id"]
+            if not isinstance(test_id, str) or not SELECTOR.fullmatch(test_id):
+                raise ValueError("invalid CI test ID")
+            suffix += f"_test-{test_id}"
+        return f"gitcode_{repo}_{run_id}{suffix}"
     if (
         not isinstance(name, str)
         or not 1 <= len(name) <= 256
@@ -196,21 +297,7 @@ def remote_task_name(run: dict) -> str:
         if not isinstance(test_id, str) or not SELECTOR.fullmatch(test_id):
             raise ValueError("invalid CI test ID")
         suffix += f"_test-{test_id}"
-    prefix = (
-        "gitcode_"
-        if run.get("_ci_provider") == "gitcode"
-        else ("vllm_" if run.get("_ci_repo") == VLLM_REPO else "")
-    )
-    if run.get("_ci_provider") == "gitcode":
-        repo = run.get("_ci_repo", "").replace("/", "_")
-        run_id = str(run["id"])
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", run_id) or not re.fullmatch(
-            r"[A-Za-z0-9_-]+", repo
-        ):
-            raise ValueError("invalid GitCode remote identity")
-        if instance is not None:
-            return f"{prefix}{repo[:32]}_{run_id[:24]}_case-{instance}"
-        return f"{prefix}{repo}_{run_id}_attempt-{attempt}{suffix}"
+    prefix = "vllm_" if run.get("_ci_repo") == VLLM_REPO else ""
     if instance is not None:
         return f"{prefix}{local:%Y-%m-%d_%H-%M-%S}_run_{name[:32]}_{str(number)[:20]}_case-{instance}"
     if len(name) > 64:

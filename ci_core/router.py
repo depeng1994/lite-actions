@@ -462,7 +462,11 @@ class Router:
                 if runtime.get("agent_runtime") and item.get("docker") is None and run:
                     from ci_core.executor import _agent_task_id, remote_task_name
 
-                    subrun = {**run, "_ci_test_id": item.get("test_id")}
+                    subrun = {
+                        **run,
+                        "_ci_test_id": item.get("test_id"),
+                        "_ci_pool": item.get("target_pool") or "",
+                    }
                     if rec.get("use_instance_id") or run.get("_ci_dispatch_id"):
                         subrun["_ci_case_id"] = item.get("case_id")
                     try:
@@ -2576,6 +2580,7 @@ class Router:
                 "_ci_test_id": item["test_id"],
                 "_ci_cancel_event": cancel,
                 "_ci_async_finalize": True,
+                "_ci_pool": case.get("pool") or item.get("target_pool") or "",
             }
             if r.get("use_instance_id") or run.get("_ci_dispatch_id"):
                 subrun["_ci_case_id"] = item["case_id"]
